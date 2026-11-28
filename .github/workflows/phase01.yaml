@@ -66,15 +66,19 @@ jobs:
           assert_data_config() {
             docker compose --env-file .env.example "$@" config --format json |
               jq -ce '
-                select(.networks.data.internal == true) |
-                select(all(.services.postgres, .services.redis;
-                  (.ports // [] | length) == 0 and (.networks | keys) == ["data"])) |
-                select(any(.services.postgres.volumes[];
-                  .source == "postgres-data" and .target == "/var/lib/postgresql")) |
-                select(any(.services.redis.volumes[];
-                  .source == "redis-data" and .target == "/data")) |
-                [.services.postgres.image, .services.redis.image] |
-                select(all(.[]; test(":[0-9]+\\.[0-9]+\\.[0-9]+@sha256:[0-9a-f]{64}$")))
+                def require($ok; $message):
+                  if $ok then . else error($message) end;
+                def service($name; $target):
+                  .services[$name] |
+                  require(. != null; "Missing service: " + $name) |
+                  require((.ports // []) == []; "Unexpected host ports: " + $name) |
+                  require((.networks | keys) == ["data"]; "Unexpected networks: " + $name) |
+                  require(any(.volumes[]; .type == "volume" and (.source // "") != "" and .target == $target);
+                    "Missing named volume at " + $target) |
+                  .image |
+                  require(test(":[0-9]+[.][0-9]+[.][0-9]+@sha256:[0-9a-f]{64}$"); "Unpinned image: " + $name);
+                require(.networks.data.internal == true; "Data network must be internal") |
+                [service("postgres"; "/var/lib/postgresql"), service("redis"; "/data")]
               '
           }
           base=$(assert_data_config -f compose.yaml)
@@ -82,4 +86,5 @@ jobs:
           production=$(assert_data_config -f compose.production.yaml)
           [[ "$base" == "$local" && "$base" == "$production" ]]
       - name: Verify database isolation, persistence and recovery
+        if: ${{ !cancelled() }}
         run: bash scripts/data-smoke.sh
