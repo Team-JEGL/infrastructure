@@ -64,8 +64,7 @@ jobs:
           KAFKA_SECRET_DIR: /tmp/phase01-secrets
         run: |
           assert_data_config() {
-            docker compose --env-file .env.example "$@" config --format json |
-              jq -ce '
+            jq -ce '
                 def require($ok; $message):
                   if $ok then . else error($message) end;
                 def service($name; $target):
@@ -76,15 +75,35 @@ jobs:
                   require(any(.volumes[]; .type == "volume" and (.source // "") != "" and .target == $target);
                     "Missing named volume at " + $target) |
                   .image |
-                  require(test(":[0-9]+[.][0-9]+[.][0-9]+@sha256:[0-9a-f]{64}$"); "Unpinned image: " + $name);
+                  require(test(":[0-9]+[.][0-9]+([.][0-9]+)?@sha256:[0-9a-f]{64}$"); "Unpinned image: " + $name);
                 require(.networks.data.internal == true; "Data network must be internal") |
                 [service("postgres"; "/var/lib/postgresql"), service("redis"; "/data")]
               '
           }
-          base=$(assert_data_config -f compose.yaml)
-          local=$(assert_data_config -f compose.yaml -f compose.local.yaml)
-          production=$(assert_data_config -f compose.production.yaml)
+          render_config() {
+            docker compose --env-file .env.example "$@" config --format json
+          }
+          base_config=$(render_config -f compose.yaml)
+          local_config=$(render_config -f compose.yaml -f compose.local.yaml)
+          production_config=$(render_config -f compose.production.yaml)
+          base=$(assert_data_config <<< "$base_config")
+          local=$(assert_data_config <<< "$local_config")
+          production=$(assert_data_config <<< "$production_config")
           [[ "$base" == "$local" && "$base" == "$production" ]]
+
+          image=$(jq -er '.services.postgres.image' <<< "$base_config")
+          for invalid in "postgres:latest@${image##*@}" "${image%@*}"; do
+            invalid_config=$(jq --arg image "$invalid" '.services.postgres.image = $image' <<< "$base_config")
+            if result=$(assert_data_config <<< "$invalid_config" 2>&1); then
+              echo "Image guard unexpectedly accepted $invalid" >&2
+              exit 1
+            fi
+            if [[ "$result" != *"Unpinned image: postgres"* ]]; then
+              printf '%s\n' "$result" >&2
+              exit 1
+            fi
+            printf 'Image guard rejected %s\n' "$invalid"
+          done
       - name: Verify database isolation, persistence and recovery
         if: ${{ !cancelled() }}
         run: bash scripts/data-smoke.sh
