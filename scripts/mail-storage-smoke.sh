@@ -6,7 +6,8 @@ umask 077
 work=$(mktemp -d)
 export SEAWEED_S3_CONFIG="$work/seaweed-s3.json"
 export MAILPIT_SMTP_PORT=11025 MAILPIT_HTTP_PORT=18025 SEAWEED_S3_PORT=18333
-compose=(docker compose -f compose.mail-storage.yaml -p "mail-storage-${work##*.}")
+project_suffix=${work##*.}
+compose=(docker compose -f compose.mail-storage.yaml -p "mail-storage-${project_suffix,,}")
 
 cleanup() {
   local result=$?
