@@ -6,11 +6,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 project="phase02-$(cat /proc/sys/kernel/random/uuid)"
 scratch=$(mktemp -d)
-source=(docker compose --env-file .env.example -p "$project" -f compose.yaml -f compose.local.yaml)
-target=(docker compose --env-file .env.example -p "$project-restore" -f compose.yaml)
+source=(docker compose --env-file .env.example -p "$project" -f compose.data.yaml)
+target=(docker compose --env-file .env.example -p "$project-restore" -f compose.data.yaml -f compose.data.production.yaml)
 services=(auth user reward challenge badge notification)
 export DATA_SECRET_DIR="$scratch/secrets"
-export KAFKA_NETWORK_NAME="$project-network"
 
 cleanup() {
   local status=$?
@@ -56,6 +55,26 @@ check_access() {
   done
 }
 
+check_admin_access() {
+  local host failure
+  [[ $(timeout 30 "${active[@]}" exec -T --user postgres postgres \
+    psql -X -U postgres -d postgres -Atc 'SELECT current_user') == postgres ]]
+  for host in postgres 127.0.0.1; do
+    # Use the real fixture password so an authentication failure cannot pass.
+    # shellcheck disable=SC2016
+    if failure=$(timeout 30 "${active[@]}" exec -T postgres sh -ec '
+      PGPASSWORD=$(cat /run/secrets/postgres.password)
+      export PGPASSWORD
+      exec psql -X -h "$1" -U postgres -d postgres -Atc "SELECT 1"
+    ' _ "$host" 2>&1); then
+      echo "Unexpected postgres superuser TCP access through $host" >&2
+      return 1
+    fi
+    [[ $failure == *"pg_hba.conf rejects connection"* && $failure == *'user "postgres"'* ]] ||
+      { echo "$failure" >&2; return 1; }
+  done
+}
+
 redis() {
   timeout 30 "${source[@]}" exec -T redis sh -ec '
     IFS= read -r REDISCLI_AUTH
@@ -75,6 +94,7 @@ check_rows() {
 active=("${source[@]}")
 timeout 180 "${source[@]}" up -d --wait --wait-timeout 150 postgres redis
 check_access
+check_admin_access
 for role in "${services[@]}"; do
   pg "$role" "${role}_db" "CREATE TABLE smoke (value text NOT NULL); INSERT INTO smoke VALUES ('$project-$role');"
 done
@@ -91,14 +111,19 @@ for service in postgres redis; do
 done
 check_rows
 [[ $(redis GET phase02:smoke) == "$project" ]]
+timeout 60 env KAFKA_NETWORK_NAME="$project-kafka-only" docker compose \
+  --env-file .env.example -p "$project" -f compose.yaml -f compose.local.yaml down --volumes
+check_rows
+[[ $(redis GET phase02:smoke) == "$project" ]]
 echo 'Database access matrix, authenticated Redis and volume persistence passed.'
+echo 'Kafka cleanup left the PostgreSQL and Redis volumes intact.'
 
-timeout 180 scripts/postgres-backup.sh "$scratch/backup" --env-file .env.example -p "$project" -f compose.yaml -f compose.local.yaml
-export KAFKA_NETWORK_NAME="$project-restore-network"
+timeout 180 scripts/postgres-backup.sh "$scratch/backup" --env-file .env.example -p "$project" -f compose.data.yaml
 timeout 180 "${target[@]}" up -d --wait --wait-timeout 150 postgres
 active=("${target[@]}")
 [[ $(pg auth auth_db "SELECT to_regclass('public.smoke') IS NULL") == t ]]
-timeout 180 scripts/postgres-restore.sh "$scratch/backup" --env-file .env.example -p "$project-restore" -f compose.yaml
+timeout 180 scripts/postgres-restore.sh "$scratch/backup" --env-file .env.example -p "$project-restore" -f compose.data.yaml -f compose.data.production.yaml
 check_rows
 check_access
+check_admin_access
 echo 'All six PostgreSQL databases restored to a fresh project with data, ownership and isolation.'

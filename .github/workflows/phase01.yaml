@@ -33,7 +33,12 @@ jobs:
           compose=(docker compose --env-file .env.example)
           kafka_digest() {
             "${compose[@]}" "$@" config --format json |
-              jq -er '.services.kafka.image | capture("@(?<digest>sha256:[0-9a-f]{64})$").digest // error("Kafka image must be pinned by digest")'
+              jq -er '
+                if (.volumes | keys) != ["kafka-data"] or ((.secrets // {}) | length) != 0 then
+                  error("Kafka configuration must own only the Kafka volume and must not require Compose secrets")
+                else
+                  .services.kafka.image | capture("@(?<digest>sha256:[0-9a-f]{64})$").digest
+                end'
           }
           base_digest=$(kafka_digest -f compose.yaml)
           local_digest=$(kafka_digest -f compose.yaml -f compose.local.yaml)
@@ -58,10 +63,6 @@ jobs:
       - name: Lint data scripts
         run: shellcheck scripts/data-smoke.sh scripts/postgres-{init,backup,restore}.sh
       - name: Check image pins, volume mounts and internal networking
-        env:
-          KAFKA_CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
-          KAFKA_CONFIG_DIR: /tmp/phase01-config
-          KAFKA_SECRET_DIR: /tmp/phase01-secrets
         run: |
           assert_data_config() {
             jq -ce '
@@ -83,13 +84,20 @@ jobs:
           render_config() {
             docker compose --env-file .env.example "$@" config --format json
           }
-          base_config=$(render_config -f compose.yaml)
-          local_config=$(render_config -f compose.yaml -f compose.local.yaml)
-          production_config=$(render_config -f compose.production.yaml)
+          production_files=(-f compose.data.yaml -f compose.data.production.yaml)
+          if result=$(DATA_SECRET_DIR= render_config "${production_files[@]}" 2>&1); then
+            echo "Production data configuration accepted an empty DATA_SECRET_DIR" >&2
+            exit 1
+          fi
+          if [[ "$result" != *"Set DATA_SECRET_DIR for production data services"* ]]; then
+            printf '%s\n' "$result" >&2
+            exit 1
+          fi
+          base_config=$(render_config -f compose.data.yaml)
+          production_config=$(DATA_SECRET_DIR=/tmp/phase02-secrets render_config "${production_files[@]}")
           base=$(assert_data_config <<< "$base_config")
-          local=$(assert_data_config <<< "$local_config")
           production=$(assert_data_config <<< "$production_config")
-          [[ "$base" == "$local" && "$base" == "$production" ]]
+          [[ "$base" == "$production" ]]
 
           image=$(jq -er '.services.postgres.image' <<< "$base_config")
           for invalid in "postgres:latest@${image##*@}" "${image%@*}"; do

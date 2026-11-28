@@ -104,7 +104,11 @@ Git으로 이관한 뒤 로컬 Gitleaks가 있다면 `gitleaks git --redact .`�
 
 ## Phase 02 PostgreSQL 및 Redis
 
-Base와 Production은 `compose.data.yaml`을 포함합니다. Local은 Base에 `compose.local.yaml`을 추가합니다. Compose v2.20 이상이 필요합니다. 데이터 서비스에는 호스트 포트 매핑이 없습니다. 같은 Docker 호스트의 승인된 서비스는 인프라 기동 후 `<Compose 프로젝트 이름>_data`를 외부 네트워크로 선언해 `postgres:5432`, `redis:6379`에 연결합니다. 이 데이터 네트워크는 `internal: true`이며 Kafka 네트워크와 별개입니다.
+Local과 Development는 `compose.data.yaml`을 사용하고, Production은 `compose.data.production.yaml`을 추가합니다. 데이터 스택에는 `platform-data-local`처럼 Kafka와 별도의 프로젝트 이름을 사용합니다. Kafka는 기존 Compose 파일과 기동 명령을 사용하며 PostgreSQL·Redis 비밀 파일 없이 시작할 수 있습니다.
+
+데이터 서비스에는 호스트 포트 매핑이 없습니다. 같은 Docker 호스트의 승인된 서비스는 `<데이터 프로젝트 이름>_data`를 외부 네트워크로 선언해 `postgres:5432`, `redis:6379`에 연결합니다. 데이터 네트워크는 `internal: true`입니다.
+
+**데이터 삭제 주의.** 데이터 Compose 파일로 `down --volumes`를 실행하면 해당 프로젝트의 PostgreSQL·Redis 볼륨이 영구 삭제됩니다. 일반 종료에는 `down`을 사용합니다. 이전 통합 구성을 실행한 경우 기존 볼륨을 이어 쓰려면 데이터 Compose에 기존 프로젝트 이름을 전달합니다.
 
 | PostgreSQL DB | 접속 계정 |
 | --- | --- |
@@ -115,16 +119,17 @@ Base와 Production은 `compose.data.yaml`을 포함합니다. Local은 Base에 `
 | `badge_db` | `badge_service` |
 | `notification_db` | `notification_service` |
 
-서비스 계정은 자신의 DB에만 접속할 수 있고, 해당 DB의 `public` 스키마에서 Flyway 마이그레이션을 실행할 수 있습니다. DB 소유자와 백업·복구 관리자는 `postgres`입니다. 관리 스크립트는 Docker 접근 권한과 컨테이너 내 PostgreSQL OS 사용자로 소켓의 peer 인증을 사용합니다. 서비스는 내부 네트워크에서 SCRAM으로 인증합니다.
+서비스 계정은 자신의 DB에만 접속할 수 있고, 해당 DB의 `public` 스키마에서 Flyway 마이그레이션을 실행할 수 있습니다. 내부 네트워크의 서비스 계정은 SCRAM으로 인증합니다. DB 소유자와 백업·복구 관리자인 `postgres`의 TCP 접속은 `config/postgres/pg_hba.conf`가 거부합니다. 관리 스크립트는 컨테이너 안에서 PostgreSQL OS 사용자로 실행하고 Unix 소켓의 peer 인증을 사용합니다.
 
 ### 비밀 파일과 실행
 
 접근이 제한된 디렉터리에 `postgres.password`, `auth.password`, `user.password`, `reward.password`, `challenge.password`, `badge.password`, `notification.password`, `redis.acl`을 준비합니다. PostgreSQL 파일마다 별도의 고엔트로피 비밀번호 한 줄을 넣습니다. Redis는 고엔트로피 비밀번호의 SHA-256 해시를 사용해 ACL에 `user default on #<64자리 SHA-256 해시> ~* &* +@all -@dangerous`를 지정할 수 있습니다. 해시 입력에는 줄바꿈을 넣지 않습니다. Redis 헬스체크는 익명 `PING`이 `NOAUTH`로 거부되는지 검사하고, 애플리케이션에는 ACL 사용자에 대응하는 원본 비밀번호를 별도로 전달합니다.
 
-Local 기본 경로는 Git에서 제외한 `./secrets/data`입니다. Production 환경 파일의 `DATA_SECRET_DIR`에는 접근이 제한된 절대 경로를 지정합니다. Compose는 파일을 읽기 전용으로 마운트하므로 PostgreSQL·Redis 컨테이너 실행 사용자가 읽을 수 있게 권한을 부여합니다. Linux에서는 호스트 디렉터리를 `0700`으로 제한하고 DAC 권한과 컨테이너 UID 매핑을 확인합니다. Windows에서는 디렉터리에 제한된 NTFS 권한을 적용합니다. 비밀 값은 환경 파일과 Git에 넣지 않습니다.
+Local 기본 경로는 Git에서 제외한 `./secrets/data`입니다. Production 오버라이드에는 `DATA_SECRET_DIR`이 필수입니다. 운영 환경 파일에 접근이 제한된 절대 경로를 지정하고 아래 두 번째 명령으로 구성을 확인합니다. Compose는 파일을 읽기 전용으로 마운트하므로 PostgreSQL·Redis 컨테이너 실행 사용자가 읽을 수 있게 권한을 부여합니다. Linux에서는 호스트 디렉터리를 `0700`으로 제한하고 DAC 권한과 컨테이너 UID 매핑을 확인합니다. Windows에서는 디렉터리에 제한된 NTFS 권한을 적용합니다. 비밀 값은 환경 파일과 Git에 넣지 않습니다.
 
 ```sh
-docker compose --env-file .env.example -p platform-local -f compose.yaml -f compose.local.yaml up -d --wait --wait-timeout 150 postgres redis
+docker compose --env-file .env.example -p platform-data-local -f compose.data.yaml up -d --wait --wait-timeout 150
+docker compose --env-file /secure/path/platform.env -p platform-data-prod -f compose.data.yaml -f compose.data.production.yaml config --quiet
 ```
 
 PostgreSQL 18.7 볼륨은 `/var/lib/postgresql`에 마운트합니다. 초기화 스크립트는 신규 볼륨에서 한 번 실행되며 설치 완료 표식은 헬스체크에 사용됩니다. 기존 역할의 비밀번호를 변경할 때는 DB에서 역할 비밀번호를 변경하고 앱 설정을 함께 갱신합니다. 초기화가 실패해 표식이 없는 경우 로그를 조사하고, 새 테스트 볼륨 또는 검증된 백업에서 진행합니다. Redis 8.10.3은 `/data`의 AOF로 영속성을 유지합니다. Redis 8 서버는 AGPLv3, RSALv2, SSPLv1 중 선택할 수 있으며, 이 구성에서는 AGPLv3 조건을 기준으로 사용합니다. [Redis 라이선스](https://redis.io/legal/licenses/)
@@ -136,9 +141,9 @@ PostgreSQL 18.7 볼륨은 `/var/lib/postgresql`에 마운트합니다. 초기화
 Bash에서 저장소 루트를 기준으로 실행합니다. 백업은 6개 DB의 custom archive와 체크섬을 접근 제한된 새 디렉터리에 작성합니다. 각 DB는 독립 스냅샷이므로 여러 DB의 동일 시점이 필요할 때는 쓰기를 먼저 중지합니다. 글로벌 역할과 비밀번호는 신규 인스턴스에서 비밀 파일과 초기화 스크립트로 제공하고, Redis AOF는 이 PostgreSQL 백업에 포함되지 않습니다.
 
 ```sh
-scripts/postgres-backup.sh /secure/path/new-backup -p platform-local -f compose.yaml -f compose.local.yaml
-KAFKA_NETWORK_NAME=restore-kafka docker compose -p platform-restore -f compose.yaml up -d --wait postgres
-KAFKA_NETWORK_NAME=restore-kafka scripts/postgres-restore.sh /secure/path/new-backup -p platform-restore -f compose.yaml
+scripts/postgres-backup.sh /secure/path/new-backup -p platform-data-local -f compose.data.yaml
+docker compose -p platform-data-restore -f compose.data.yaml up -d --wait postgres
+scripts/postgres-restore.sh /secure/path/new-backup -p platform-data-restore -f compose.data.yaml
 ```
 
 별도 프로젝트의 새 PostgreSQL 볼륨에 복구합니다. 스크립트는 복구 전에 파일 체크섬을 대조하고, 각 DB를 단일 트랜잭션으로 복구합니다. 일부 DB 복구 후 실패하면 실패한 대상의 로그를 조사하고 새 대상에서 다시 검증합니다. `SHA256SUMS`가 없는 디렉터리는 백업 작업이 완료되지 않은 상태입니다. 백업 주기·보존 기간·RPO/RTO는 미확정이며 예약 작업을 구성하지 않습니다.

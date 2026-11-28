@@ -5,6 +5,7 @@ services:
     environment:
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres.password
       POSTGRES_INITDB_ARGS: --auth-local=peer --auth-host=scram-sha-256
+    command: [postgres, -c, hba_file=/etc/postgresql/pg_hba.conf]
     secrets:
       - source: postgres_password
         target: postgres.password
@@ -23,6 +24,12 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql
       - type: bind
+        source: ./config/postgres/pg_hba.conf
+        target: /etc/postgresql/pg_hba.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
         source: ./scripts/postgres-init.sh
         target: /docker-entrypoint-initdb.d/10-platform.sh
         read_only: true
@@ -30,7 +37,7 @@ services:
           create_host_path: false
     networks: [data]
     healthcheck:
-      test: [CMD-SHELL, 'test -f "$$PGDATA/.platform-initialized" && pg_isready -h 127.0.0.1 -U postgres -d postgres']
+      test: [CMD-SHELL, 'test -f "$$PGDATA/.platform-initialized" && pg_isready -h 127.0.0.1 -U auth_service -d auth_db']
       interval: 5s
       timeout: 3s
       retries: 12
