@@ -1,0 +1,50 @@
+name: Phase 01 Kafka checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan Git history with Gitleaks
+        run: |
+          docker run --rm -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo -v "$PWD:/repo:ro" \
+            zricethezav/gitleaks:v8.24.3@sha256:e1b35e12a8c6fa8901f060459cfb6b2fc4c484d3afbe3b029733a3bbfab07055 \
+            git --redact --no-banner /repo
+  kafka:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Lint smoke test
+        run: shellcheck scripts/smoke.sh
+      - name: Validate Compose configurations
+        run: |
+          compose=(docker compose --env-file .env.example)
+          kafka_digest() {
+            "${compose[@]}" "$@" config --format json |
+              jq -er '.services.kafka.image | capture("@(?<digest>sha256:[0-9a-f]{64})$").digest // error("Kafka image must be pinned by digest")'
+          }
+          base_digest=$(kafka_digest -f compose.yaml)
+          local_digest=$(kafka_digest -f compose.yaml -f compose.local.yaml)
+          production_digest=$(KAFKA_CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk \
+            KAFKA_CONFIG_DIR=/tmp/phase01-config KAFKA_SECRET_DIR=/tmp/phase01-secrets \
+            kafka_digest -f compose.production.yaml)
+          if [[ "$base_digest" != "$local_digest" || "$base_digest" != "$production_digest" ]]; then
+            printf 'Kafka image digest mismatch: base=%s local=%s production=%s\n' \
+              "$base_digest" "$local_digest" "$production_digest" >&2
+            exit 1
+          fi
+          printf 'Kafka image digest matches across base, local, and production: %s\n' "$base_digest"
+      - name: Verify Kafka and Kafka UI
+        run: bash scripts/smoke.sh
