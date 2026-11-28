@@ -32,8 +32,11 @@ chmod 444 "$DATA_SECRET_DIR"/*
 pg() {
   local role=$1 db=$2
   shift 2
+  # The positional parameters and password lookup belong to the container shell.
+  # shellcheck disable=SC2016
   timeout 30 "${active[@]}" exec -T postgres bash -ec '
-    export PGPASSWORD=$(cat "/run/secrets/$1.password")
+    PGPASSWORD=$(cat "/run/secrets/$1.password")
+    export PGPASSWORD
     exec psql -X -q -v ON_ERROR_STOP=1 -h postgres -U "${1}_service" -d "$2" -Atc "$3"
   ' _ "$role" "$db" "$@"
 }
