@@ -84,9 +84,11 @@ s3_endpoint="http://127.0.0.1:$SEAWEED_S3_PORT"
 s3() {
   aws --no-cli-pager --endpoint-url "$s3_endpoint" --cli-connect-timeout 5 --cli-read-timeout 15 "$@"
 }
-expect_denied() {
-  if "$@" >"$work/denied" 2>&1 || ! grep -Fq '(AccessDenied)' "$work/denied"; then
-    printf 'Expected S3 AccessDenied\n' >&2
+expect_s3_error() {
+  local code=$1
+  shift
+  if "$@" >"$work/s3-error" 2>&1 || ! grep -Fq "($code)" "$work/s3-error"; then
+    printf 'Expected S3 %s for %s\n' "$code" "$*" >&2
     return 1
   fi
 }
@@ -99,7 +101,7 @@ cmp "$work/payload" "$work/download"
 presigned=$(s3 s3 presign s3://user-service/smoke.txt --expires-in 120)
 curl --fail --silent --max-time 15 --output "$work/presigned" "$presigned"
 cmp "$work/payload" "$work/presigned"
-expect_denied s3 --no-sign-request s3api get-object --bucket user-service --key smoke.txt "$work/anonymous"
+expect_s3_error AccessDenied s3 --no-sign-request s3api get-object --bucket user-service --key smoke.txt "$work/anonymous"
 printf 'Verified S3 put, get, presigned GET and anonymous denial\n'
 
 dd if=/dev/zero of="$work/part1" bs=1M count=5 status=none
@@ -121,15 +123,16 @@ export AWS_ACCESS_KEY_ID="$notification_key" AWS_SECRET_ACCESS_KEY="$notificatio
 s3 s3api put-object --bucket notification-service --key smoke.txt --body "$work/payload" >/dev/null
 s3 s3api get-object --bucket notification-service --key smoke.txt "$work/notification" >/dev/null
 cmp "$work/payload" "$work/notification"
-expect_denied s3 s3api list-objects-v2 --bucket user-service
-expect_denied s3 s3api get-object --bucket user-service --key smoke.txt "$work/cross-read"
-expect_denied s3 s3api put-object --bucket user-service --key smoke.txt --body "$work/payload"
-expect_denied s3 s3api delete-object --bucket user-service --key smoke.txt
+expect_s3_error AccessDenied s3 s3api list-objects-v2 --bucket user-service
+expect_s3_error AccessDenied s3 s3api get-object --bucket user-service --key smoke.txt "$work/cross-read"
+expect_s3_error AccessDenied s3 s3api put-object --bucket user-service --key smoke.txt --body "$work/payload"
+expect_s3_error AccessDenied s3 s3api delete-object --bucket user-service --key smoke.txt
 s3 s3api delete-object --bucket notification-service --key smoke.txt >/dev/null
+expect_s3_error NoSuchKey s3 s3api get-object --bucket notification-service --key smoke.txt "$work/deleted-notification"
 
 export AWS_ACCESS_KEY_ID="$user_key" AWS_SECRET_ACCESS_KEY="$user_secret"
-expect_denied s3 s3api list-objects-v2 --bucket notification-service
-expect_denied s3 s3api put-object --bucket notification-service --key smoke.txt --body "$work/payload"
+expect_s3_error AccessDenied s3 s3api list-objects-v2 --bucket notification-service
+expect_s3_error AccessDenied s3 s3api put-object --bucket notification-service --key smoke.txt --body "$work/payload"
 printf 'Verified per-service S3 credentials and cross-bucket denial\n'
 
 before=$("${compose[@]}" ps -q seaweedfs)
@@ -140,8 +143,10 @@ s3 s3api get-object --bucket user-service --key smoke.txt "$work/persisted" >/de
 cmp "$work/payload" "$work/persisted"
 s3 s3api get-object --bucket user-service --key multipart "$work/persisted-multipart" >/dev/null
 cmp "$work/expected-multipart" "$work/persisted-multipart"
+printf 'Verified S3 persistence across container recreation\n'
 
 s3 s3api delete-object --bucket user-service --key smoke.txt >/dev/null
 s3 s3api delete-object --bucket user-service --key multipart >/dev/null
-s3 s3api list-objects-v2 --bucket user-service | jq -e '.KeyCount == 0' >/dev/null
-printf 'Verified S3 persistence across container recreation and deletion\n'
+expect_s3_error NoSuchKey s3 s3api get-object --bucket user-service --key smoke.txt "$work/deleted"
+expect_s3_error NoSuchKey s3 s3api get-object --bucket user-service --key multipart "$work/deleted-multipart"
+printf 'Verified S3 deletion for both services\n'
