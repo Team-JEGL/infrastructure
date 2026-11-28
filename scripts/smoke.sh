@@ -25,7 +25,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-timeout 210 "${compose[@]}" up -d --wait --wait-timeout 150
+timeout 210 "${compose[@]}" up -d --wait --wait-timeout 150 kafka kafka-ui
 ui_url="http://127.0.0.1:$KAFKA_UI_PORT"
 curl --fail --silent --show-error --max-time 10 "$ui_url/" >/dev/null
 curl --fail --silent --show-error --max-time 10 "$ui_url/actuator/health" >/dev/null

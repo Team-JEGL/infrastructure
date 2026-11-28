@@ -1,4 +1,4 @@
-name: Phase 01 Kafka checks
+name: Infrastructure checks
 on:
   pull_request:
   push:
@@ -48,3 +48,38 @@ jobs:
           printf 'Kafka image digest matches across base, local, and production: %s\n' "$base_digest"
       - name: Verify Kafka and Kafka UI
         run: bash scripts/smoke.sh
+  data:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Lint data scripts
+        run: shellcheck scripts/data-smoke.sh scripts/postgres-{init,backup,restore}.sh
+      - name: Check image pins, volume mounts and internal networking
+        env:
+          KAFKA_CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+          KAFKA_CONFIG_DIR: /tmp/phase01-config
+          KAFKA_SECRET_DIR: /tmp/phase01-secrets
+        run: |
+          assert_data_config() {
+            docker compose --env-file .env.example "$@" config --format json |
+              jq -ce '
+                select(.networks.data.internal == true) |
+                select(all(.services.postgres, .services.redis;
+                  (.ports // [] | length) == 0 and (.networks | keys) == ["data"])) |
+                select(any(.services.postgres.volumes[];
+                  .source == "postgres-data" and .target == "/var/lib/postgresql")) |
+                select(any(.services.redis.volumes[];
+                  .source == "redis-data" and .target == "/data")) |
+                [.services.postgres.image, .services.redis.image] |
+                select(all(.[]; test(":[0-9]+\\.[0-9]+\\.[0-9]+@sha256:[0-9a-f]{64}$")))
+              '
+          }
+          base=$(assert_data_config -f compose.yaml)
+          local=$(assert_data_config -f compose.yaml -f compose.local.yaml)
+          production=$(assert_data_config -f compose.production.yaml)
+          [[ "$base" == "$local" && "$base" == "$production" ]]
+      - name: Verify database isolation, persistence and recovery
+        run: bash scripts/data-smoke.sh

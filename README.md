@@ -1,4 +1,6 @@
-# 공통 플랫폼 Phase 01 Kafka
+# 공통 플랫폼 인프라
+
+## Phase 01 Kafka
 
 Kafka KRaft 단일 브로커와 읽기 전용 Kafbat UI 구성입니다. Kafka 데이터와 KRaft 메타데이터는 Compose 프로젝트별 `kafka-data` 볼륨에 저장됩니다. 단일 브로커의 복제 계수는 1이며 브로커 장애 중에는 서비스를 이용할 수 없습니다.
 
@@ -19,7 +21,7 @@ if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example
 $phaseProject = 'phase01-local'
 $phaseCompose = @('--env-file', '.env', '-p', $phaseProject, '-f', 'compose.yaml', '-f', 'compose.local.yaml')
 docker compose @phaseCompose config --quiet
-docker compose @phaseCompose up -d --wait --wait-timeout 150
+docker compose @phaseCompose up -d --wait --wait-timeout 150 kafka kafka-ui
 docker compose @phaseCompose ps
 Invoke-WebRequest -Uri http://127.0.0.1:8080/ -TimeoutSec 10
 Invoke-RestMethod -Uri http://127.0.0.1:8080/actuator/health -TimeoutSec 10
@@ -33,7 +35,7 @@ $env:KAFKA_NETWORK_NAME = "$phaseProject-kafka"
 $env:KAFKA_HOST_PORT = '19092'
 $env:KAFKA_UI_PORT = '18080'
 $phaseCompose = @('--env-file', '.env.example', '-p', $phaseProject, '-f', 'compose.yaml', '-f', 'compose.local.yaml')
-docker compose @phaseCompose up -d --wait --wait-timeout 150
+docker compose @phaseCompose up -d --wait --wait-timeout 150 kafka kafka-ui
 $phaseUi = "http://127.0.0.1:${env:KAFKA_UI_PORT}"
 Invoke-WebRequest -Uri "$phaseUi/" -TimeoutSec 10
 $phaseOnline = $false
@@ -66,7 +68,7 @@ docker compose @phaseCompose exec -T kafka /opt/kafka/bin/kafka-console-consumer
 
 ## Development
 
-`docker compose -p phase01-dev -f compose.yaml up -d --wait --wait-timeout 150`로 전용 프로젝트를 사용합니다. 다른 저장소의 Compose 서비스는 아래와 같이 공유 네트워크를 외부 네트워크로 참조합니다. 브로커 프로젝트를 먼저 기동하고 클라이언트는 `kafka:29092`로 접속합니다. Local은 `phase01-kafka-local`, Development는 `phase01-kafka-dev`, Production은 `phase01-kafka-prod`를 사용합니다. 환경별 네트워크는 분리하고, 클라이언트를 종료한 뒤 인프라 프로젝트를 내립니다.
+`docker compose -p phase01-dev -f compose.yaml up -d --wait --wait-timeout 150 kafka kafka-ui`로 전용 프로젝트를 사용합니다. 다른 저장소의 Compose 서비스는 아래와 같이 공유 네트워크를 외부 네트워크로 참조합니다. 브로커 프로젝트를 먼저 기동하고 클라이언트는 `kafka:29092`로 접속합니다. Local은 `phase01-kafka-local`, Development는 `phase01-kafka-dev`, Production은 `phase01-kafka-prod`를 사용합니다. 환경별 네트워크는 분리하고, 클라이언트를 종료한 뒤 인프라 프로젝트를 내립니다.
 
 공유 네트워크 이름은 Docker 호스트 전체에서 사용되므로, 같은 호스트에서 여러 브로커 프로젝트를 실행할 때는 프로젝트마다 다른 이름을 지정하고 클라이언트의 외부 네트워크 이름을 맞춥니다. Windows 일회성 검증을 중간에 종료한 경우 PowerShell 세션에 `KAFKA_NETWORK_NAME`이 남아 이후 Compose 실행의 기본 이름을 덮어쓸 수 있습니다. 임시 프로젝트 정리가 끝난 뒤에는 이전 값을 복원하거나 `Remove-Item Env:KAFKA_NETWORK_NAME -ErrorAction SilentlyContinue`로 임시 값을 지웁니다.
 
@@ -99,3 +101,46 @@ networks:
 Git으로 이관한 뒤 로컬 Gitleaks가 있다면 `gitleaks git --redact .`로 이력을 검사하고, 커밋 전 산출물은 `gitleaks dir --redact .`로 검사합니다. 실제 환경 파일과 키는 Git 밖에 보관합니다.
 
 참고 자료 [Apache Kafka 4.1 Docker](https://kafka.apache.org/41/getting-started/docker/) · [Apache Kafka 이미지 설정](https://github.com/apache/kafka/tree/4.1.2/docker/examples) · [Kafbat UI v1.5.1](https://github.com/kafbat/kafka-ui/releases/tag/v1.5.1).
+
+## Phase 02 PostgreSQL 및 Redis
+
+Base와 Production은 `compose.data.yaml`을 포함합니다. Local은 Base에 `compose.local.yaml`을 추가합니다. Compose v2.20 이상이 필요합니다. 데이터 서비스에는 호스트 포트 매핑이 없습니다. 같은 Docker 호스트의 승인된 서비스는 인프라 기동 후 `<Compose 프로젝트 이름>_data`를 외부 네트워크로 선언해 `postgres:5432`, `redis:6379`에 연결합니다. 이 데이터 네트워크는 `internal: true`이며 Kafka 네트워크와 별개입니다.
+
+| PostgreSQL DB | 접속 계정 |
+| --- | --- |
+| `auth_db` | `auth_service` |
+| `user_db` | `user_service` |
+| `reward_db` | `reward_service` |
+| `challenge_db` | `challenge_service` |
+| `badge_db` | `badge_service` |
+| `notification_db` | `notification_service` |
+
+서비스 계정은 자신의 DB에만 접속할 수 있고, 해당 DB의 `public` 스키마에서 Flyway 마이그레이션을 실행할 수 있습니다. DB 소유자와 백업·복구 관리자는 `postgres`입니다. 관리 스크립트는 Docker 접근 권한과 컨테이너 내 PostgreSQL OS 사용자로 소켓의 peer 인증을 사용합니다. 서비스는 내부 네트워크에서 SCRAM으로 인증합니다.
+
+### 비밀 파일과 실행
+
+접근이 제한된 디렉터리에 `postgres.password`, `auth.password`, `user.password`, `reward.password`, `challenge.password`, `badge.password`, `notification.password`, `redis.acl`을 준비합니다. PostgreSQL 파일마다 별도의 고엔트로피 비밀번호 한 줄을 넣습니다. Redis는 고엔트로피 비밀번호의 SHA-256 해시를 사용해 ACL에 `user default on #<64자리 SHA-256 해시> ~* &* +@all -@dangerous`를 지정할 수 있습니다. 해시 입력에는 줄바꿈을 넣지 않습니다. Redis 헬스체크는 익명 `PING`이 `NOAUTH`로 거부되는지 검사하고, 애플리케이션에는 ACL 사용자에 대응하는 원본 비밀번호를 별도로 전달합니다.
+
+Local 기본 경로는 Git에서 제외한 `./secrets/data`입니다. Production 환경 파일의 `DATA_SECRET_DIR`에는 접근이 제한된 절대 경로를 지정합니다. Compose는 파일을 읽기 전용으로 마운트하므로 PostgreSQL·Redis 컨테이너 실행 사용자가 읽을 수 있게 권한을 부여합니다. Linux에서는 호스트 디렉터리를 `0700`으로 제한하고 DAC 권한과 컨테이너 UID 매핑을 확인합니다. Windows에서는 디렉터리에 제한된 NTFS 권한을 적용합니다. 비밀 값은 환경 파일과 Git에 넣지 않습니다.
+
+```sh
+docker compose --env-file .env.example -p platform-local -f compose.yaml -f compose.local.yaml up -d --wait --wait-timeout 150 postgres redis
+```
+
+PostgreSQL 18.7 볼륨은 `/var/lib/postgresql`에 마운트합니다. 초기화 스크립트는 신규 볼륨에서 한 번 실행되며 설치 완료 표식은 헬스체크에 사용됩니다. 기존 역할의 비밀번호를 변경할 때는 DB에서 역할 비밀번호를 변경하고 앱 설정을 함께 갱신합니다. 초기화가 실패해 표식이 없는 경우 로그를 조사하고, 새 테스트 볼륨 또는 검증된 백업에서 진행합니다. Redis 8.10.3은 `/data`의 AOF로 영속성을 유지합니다. Redis 8 서버는 AGPLv3, RSALv2, SSPLv1 중 선택할 수 있으며, 이 구성에서는 AGPLv3 조건을 기준으로 사용합니다. [Redis 라이선스](https://redis.io/legal/licenses/)
+
+두 이미지 모두 Docker Hub의 멀티아키텍처 인덱스 digest로 고정했습니다. 레지스트리 응답의 Linux ARM64 매니페스트는 PostgreSQL `sha256:a86f3436d25922261becd750696f3d8212ee14164b87793f408c85011cad3b5a`, Redis `sha256:c68595dba5e802f8fbbbf5c4e96188c614be2773f0edb70df140e34fad84f5ff`입니다.
+
+### PostgreSQL 백업과 복구
+
+Bash에서 저장소 루트를 기준으로 실행합니다. 백업은 6개 DB의 custom archive와 체크섬을 접근 제한된 새 디렉터리에 작성합니다. 각 DB는 독립 스냅샷이므로 여러 DB의 동일 시점이 필요할 때는 쓰기를 먼저 중지합니다. 글로벌 역할과 비밀번호는 신규 인스턴스에서 비밀 파일과 초기화 스크립트로 제공하고, Redis AOF는 이 PostgreSQL 백업에 포함되지 않습니다.
+
+```sh
+scripts/postgres-backup.sh /secure/path/new-backup -p platform-local -f compose.yaml -f compose.local.yaml
+KAFKA_NETWORK_NAME=restore-kafka docker compose -p platform-restore -f compose.yaml up -d --wait postgres
+KAFKA_NETWORK_NAME=restore-kafka scripts/postgres-restore.sh /secure/path/new-backup -p platform-restore -f compose.yaml
+```
+
+별도 프로젝트의 새 PostgreSQL 볼륨에 복구합니다. 스크립트는 복구 전에 파일 체크섬을 대조하고, 각 DB를 단일 트랜잭션으로 복구합니다. 일부 DB 복구 후 실패하면 실패한 대상의 로그를 조사하고 새 대상에서 다시 검증합니다. `SHA256SUMS`가 없는 디렉터리는 백업 작업이 완료되지 않은 상태입니다. 백업 주기·보존 기간·RPO/RTO는 미확정이며 예약 작업을 구성하지 않습니다.
+
+`bash scripts/data-smoke.sh`는 Linux Docker 호스트에서 각 PostgreSQL 서비스 계정의 접속 허용·거부, Redis 인증, 두 컨테이너의 재생성 후 데이터, 별도 프로젝트 복구 후 데이터·권한을 검증합니다. CI는 추가로 Compose 환경별 포트·볼륨·이미지 설정과 ShellCheck를 검사합니다.
