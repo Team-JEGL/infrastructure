@@ -1,4 +1,4 @@
-name: Phase 01 Kafka checks
+name: Infrastructure checks
 on:
   pull_request:
   push:
@@ -33,7 +33,12 @@ jobs:
           compose=(docker compose --env-file .env.example)
           kafka_digest() {
             "${compose[@]}" "$@" config --format json |
-              jq -er '.services.kafka.image | capture("@(?<digest>sha256:[0-9a-f]{64})$").digest // error("Kafka image must be pinned by digest")'
+              jq -er '
+                if (.volumes | keys) != ["kafka-data"] or ((.secrets // {}) | length) != 0 then
+                  error("Kafka configuration must own only the Kafka volume and must not require Compose secrets")
+                else
+                  .services.kafka.image | capture("@(?<digest>sha256:[0-9a-f]{64})$").digest
+                end'
           }
           base_digest=$(kafka_digest -f compose.yaml)
           local_digest=$(kafka_digest -f compose.yaml -f compose.local.yaml)
@@ -48,3 +53,65 @@ jobs:
           printf 'Kafka image digest matches across base, local, and production: %s\n' "$base_digest"
       - name: Verify Kafka and Kafka UI
         run: bash scripts/smoke.sh
+  data:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Lint data scripts
+        run: shellcheck scripts/data-smoke.sh scripts/postgres-{init,backup,restore}.sh
+      - name: Check image pins, volume mounts and internal networking
+        run: |
+          assert_data_config() {
+            jq -ce '
+                def require($ok; $message):
+                  if $ok then . else error($message) end;
+                def service($name; $target):
+                  .services[$name] |
+                  require(. != null; "Missing service: " + $name) |
+                  require((.ports // []) == []; "Unexpected host ports: " + $name) |
+                  require((.networks | keys) == ["data"]; "Unexpected networks: " + $name) |
+                  require(any(.volumes[]; .type == "volume" and (.source // "") != "" and .target == $target);
+                    "Missing named volume at " + $target) |
+                  .image |
+                  require(test(":[0-9]+[.][0-9]+([.][0-9]+)?@sha256:[0-9a-f]{64}$"); "Unpinned image: " + $name);
+                require(.networks.data.internal == true; "Data network must be internal") |
+                [service("postgres"; "/var/lib/postgresql"), service("redis"; "/data")]
+              '
+          }
+          render_config() {
+            docker compose --env-file .env.example "$@" config --format json
+          }
+          production_files=(-f compose.data.yaml -f compose.data.production.yaml)
+          if result=$(DATA_SECRET_DIR= render_config "${production_files[@]}" 2>&1); then
+            echo "Production data configuration accepted an empty DATA_SECRET_DIR" >&2
+            exit 1
+          fi
+          if [[ "$result" != *"Set DATA_SECRET_DIR for production data services"* ]]; then
+            printf '%s\n' "$result" >&2
+            exit 1
+          fi
+          base_config=$(render_config -f compose.data.yaml)
+          production_config=$(DATA_SECRET_DIR=/tmp/phase02-secrets render_config "${production_files[@]}")
+          base=$(assert_data_config <<< "$base_config")
+          production=$(assert_data_config <<< "$production_config")
+          [[ "$base" == "$production" ]]
+
+          image=$(jq -er '.services.postgres.image' <<< "$base_config")
+          for invalid in "postgres:latest@${image##*@}" "${image%@*}"; do
+            invalid_config=$(jq --arg image "$invalid" '.services.postgres.image = $image' <<< "$base_config")
+            if result=$(assert_data_config <<< "$invalid_config" 2>&1); then
+              echo "Image guard unexpectedly accepted $invalid" >&2
+              exit 1
+            fi
+            if [[ "$result" != *"Unpinned image: postgres"* ]]; then
+              printf '%s\n' "$result" >&2
+              exit 1
+            fi
+            printf 'Image guard rejected %s\n' "$invalid"
+          done
+      - name: Verify database isolation, persistence and recovery
+        if: ${{ !cancelled() }}
+        run: bash scripts/data-smoke.sh

@@ -1,0 +1,3 @@
+secrets:
+  postgres_password:
+    file: "${DATA_SECRET_DIR:?Set DATA_SECRET_DIR for production data services}/postgres.password"

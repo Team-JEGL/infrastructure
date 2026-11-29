@@ -1,0 +1,87 @@
+services:
+  postgres:
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres.password
+      POSTGRES_INITDB_ARGS: --auth-local=peer --auth-host=scram-sha-256
+    command: [postgres, -c, hba_file=/etc/postgresql/pg_hba.conf]
+    secrets:
+      - source: postgres_password
+        target: postgres.password
+      - source: auth_password
+        target: auth.password
+      - source: user_password
+        target: user.password
+      - source: reward_password
+        target: reward.password
+      - source: challenge_password
+        target: challenge.password
+      - source: badge_password
+        target: badge.password
+      - source: notification_password
+        target: notification.password
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - type: bind
+        source: ./config/postgres/pg_hba.conf
+        target: /etc/postgresql/pg_hba.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./scripts/postgres-init.sh
+        target: /docker-entrypoint-initdb.d/10-platform.sh
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [data]
+    healthcheck:
+      test: [CMD-SHELL, 'test -f "$$PGDATA/.platform-initialized" && pg_isready -h 127.0.0.1 -U auth_service -d auth_db']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  redis:
+    image: redis:8.10.3@sha256:91cc9227bca4d2f717b1ad33d2ebba8127c16b0c2ca731dd9e6010d7629227a5
+    restart: unless-stopped
+    command: [redis-server, --appendonly, "yes", --aclfile, /run/secrets/redis.acl]
+    secrets:
+      - source: redis_acl
+        target: redis.acl
+    volumes:
+      - redis-data:/data
+    networks: [data]
+    healthcheck:
+      test: [CMD-SHELL, 'redis-cli --raw ping | grep -Fqx "NOAUTH Authentication required."']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+volumes:
+  postgres-data:
+  redis-data:
+
+networks:
+  data:
+    internal: true
+
+secrets:
+  postgres_password:
+    file: "${DATA_SECRET_DIR:-./secrets/data}/postgres.password"
+  auth_password:
+    file: "${DATA_SECRET_DIR:-./secrets/data}/auth.password"
+  user_password:
+    file: "${DATA_SECRET_DIR:-./secrets/data}/user.password"
+  reward_password:
+    file: "${DATA_SECRET_DIR:-./secrets/data}/reward.password"
+  challenge_password:
+    file: "${DATA_SECRET_DIR:-./secrets/data}/challenge.password"
+  badge_password:
+    file: "${DATA_SECRET_DIR:-./secrets/data}/badge.password"
+  notification_password:
+    file: "${DATA_SECRET_DIR:-./secrets/data}/notification.password"
+  redis_acl:
+    file: "${DATA_SECRET_DIR:-./secrets/data}/redis.acl"
