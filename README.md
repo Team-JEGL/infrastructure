@@ -2,7 +2,7 @@
 
 ## Phase 01 Kafka
 
-Kafka KRaft 단일 브로커와 읽기 전용 Kafbat UI 구성입니다. Kafka 데이터와 KRaft 메타데이터는 Compose 프로젝트별 `kafka-data` 볼륨에 저장됩니다. 단일 브로커의 복제 계수는 1이며 브로커 장애 중에는 서비스를 이용할 수 없습니다.
+Kafka 4.3.1 KRaft 단일 브로커와 읽기 전용 Kafbat UI 구성입니다. Kafka 데이터와 KRaft 메타데이터는 Compose 프로젝트별 `kafka-data` 볼륨에 저장됩니다. 단일 브로커의 복제 계수는 1이며 브로커 장애 중에는 서비스를 이용할 수 없습니다.
 
 | 환경 | Compose 파일 | 접근 |
 | --- | --- | --- |
@@ -11,6 +11,14 @@ Kafka KRaft 단일 브로커와 읽기 전용 Kafbat UI 구성입니다. Kafka �
 | Production | `compose.production.yaml` 단독 | 내부 `kafka:29092` SASL_SSL 및 ACL. 운영용 보안 파일과 승인 필요 |
 
 Kafka와 UI의 버전 태그 및 이미지 인덱스 digest를 고정했습니다. 두 이미지의 공개 레지스트리 인덱스에 Linux AMD64와 ARM64가 있습니다. 아키텍처별 기동과 OCI 자원 수용량은 별도 검증이 필요합니다. CI용 kcat 이미지는 Linux AMD64에서 사용합니다.
+
+### Kafka 4.3.1 업그레이드와 롤백
+
+KRaft의 `metadata.version`을 4.3으로 확정한 볼륨은 4.1.2에서 재사용할 수 없습니다. 새 4.3.1 브로커에서 초기화한 볼륨에도 같은 제한이 적용됩니다. [Apache Kafka 4.3 업그레이드 가이드](https://kafka.apache.org/43/getting-started/upgrade/)
+
+- 로컬 데이터를 보존해야 하면 브로커를 중지하고 업그레이드 전에 `kafka-data` 볼륨을 백업합니다. 4.1.2로 복귀할 때는 4.1.2 이미지와 업그레이드 전 백업을 함께 복원합니다. 복원 시점 이후에 생성된 데이터는 백업에 포함되지 않습니다.
+- 재생성 가능한 로컬 테스트 데이터는 미사용 Compose 프로젝트 이름과 별도 Kafka 네트워크를 지정해 새 볼륨에서 시작하고 토픽과 테스트 데이터를 다시 만듭니다.
+- CI의 `scripts/smoke.sh`는 실행마다 새 UUID 프로젝트와 볼륨을 만들고 종료 시 해당 실행의 볼륨을 정리합니다. 재실행 또는 이전 이미지 검증에도 새 볼륨을 사용합니다.
 
 ## Windows Local 기동
 
@@ -27,7 +35,7 @@ Invoke-WebRequest -Uri http://127.0.0.1:8080/ -TimeoutSec 10
 Invoke-RestMethod -Uri http://127.0.0.1:8080/actuator/health -TimeoutSec 10
 ```
 
-아래 일회성 검증은 별도 PowerShell 세션에서 실행합니다. 진행 전에 미사용 호스트 포트를 골라 지정합니다. 호스트 클라이언트는 Apache Kafka 4.1.2 배포판과 Java로 실행합니다.
+아래 일회성 검증은 별도 PowerShell 세션에서 실행합니다. 진행 전에 미사용 호스트 포트를 골라 지정합니다. 호스트 클라이언트는 Apache Kafka 4.3.1 배포판과 Java로 실행합니다.
 
 ```powershell
 $phaseProject = "phase01-$([guid]::NewGuid().ToString('N'))"
@@ -48,7 +56,7 @@ for ($phaseAttempt = 0; $phaseAttempt -lt 12; $phaseAttempt++) {
 if (-not $phaseOnline) { throw 'Kafka UI에서 phase01이 ONLINE이 아닙니다.' }
 $phaseTopic = 'phase01.smoke.events'
 $phaseImage = (docker compose @phaseCompose config --format json | ConvertFrom-Json).services.kafka.image
-$phaseKafkaBin = 'C:/path/to/kafka_2.13-4.1.2/bin/windows'
+$phaseKafkaBin = 'C:/path/to/kafka_2.13-4.3.1/bin/windows'
 $phaseBootstrap = "127.0.0.1:${env:KAFKA_HOST_PORT}"
 docker compose @phaseCompose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --topic $phaseTopic --partitions 3 --replication-factor 1
 'internal' | docker run --rm -i --network $env:KAFKA_NETWORK_NAME --entrypoint /opt/kafka/bin/kafka-console-producer.sh $phaseImage --bootstrap-server kafka:29092 --topic $phaseTopic
@@ -100,7 +108,7 @@ networks:
 
 Git으로 이관한 뒤 로컬 Gitleaks가 있다면 `gitleaks git --redact .`로 이력을 검사하고, 커밋 전 산출물은 `gitleaks dir --redact .`로 검사합니다. 실제 환경 파일과 키는 Git 밖에 보관합니다.
 
-참고 자료 [Apache Kafka 4.1 Docker](https://kafka.apache.org/41/getting-started/docker/) · [Apache Kafka 이미지 설정](https://github.com/apache/kafka/tree/4.1.2/docker/examples) · [Kafbat UI v1.5.1](https://github.com/kafbat/kafka-ui/releases/tag/v1.5.1).
+참고 자료 [Apache Kafka 4.3 Docker](https://kafka.apache.org/43/getting-started/docker/) · [Apache Kafka 이미지 설정](https://github.com/apache/kafka/tree/4.3.1/docker/examples) · [Kafbat UI v1.5.1](https://github.com/kafbat/kafka-ui/releases/tag/v1.5.1).
 
 ## Phase 02 PostgreSQL 및 Redis
 
