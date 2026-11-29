@@ -1,0 +1,54 @@
+name: mail-storage
+
+services:
+  mailpit:
+    image: axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
+    ports:
+      - "127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "127.0.0.1:${MAILPIT_HTTP_PORT:-8025}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        test -s /run/secrets/seaweed-s3.json
+        install -o seaweed -g seaweed -m 0400 /run/secrets/seaweed-s3.json /s3-config/seaweed-s3.json
+        exec /entrypoint.sh "$$@"
+      - seaweedfs
+    command:
+      - mini
+      - -dir=/data
+      - -s3.config=/s3-config/seaweed-s3.json
+      - -s3.autoCreateBucket=false
+      - -s3.iam=false
+      - -bucket=user-service,notification-service
+      - -admin.ui=false
+      - -webdav=false
+    ports:
+      - "127.0.0.1:${SEAWEED_S3_PORT:-8333}:8333"
+    volumes:
+      - seaweed-data:/data
+    tmpfs:
+      - /s3-config
+    secrets:
+      - source: seaweed-s3
+        target: seaweed-s3.json
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8333/readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+secrets:
+  seaweed-s3:
+    file: ${SEAWEED_S3_CONFIG:-./secrets/seaweed-s3.json}
+
+volumes:
+  seaweed-data:

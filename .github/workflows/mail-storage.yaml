@@ -1,0 +1,19 @@
+name: Phase 04 and 05 mail and storage checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  mail-storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Lint smoke test
+        run: shellcheck scripts/mail-storage-smoke.sh
+      - name: Verify Mailpit and SeaweedFS
+        run: timeout 420 bash scripts/mail-storage-smoke.sh
