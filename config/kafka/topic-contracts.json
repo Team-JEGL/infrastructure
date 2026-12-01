@@ -1,0 +1,378 @@
+{
+  "schemaVersion": 1,
+  "purpose": "declaration-only",
+  "brokerInventory": "unverified",
+  "sourceRevisions": {
+    "ai-team": "4f760c8",
+    "infrastructure": "6628968",
+    "auth-service": "721999f",
+    "user-service": "7534006",
+    "challenge-service": "1c5c7d8",
+    "reward-service": "48d47be",
+    "notification-service": "afab561"
+  },
+  "topics": [
+    {
+      "name": "auth.account.events",
+      "status": "producer-implemented",
+      "producer": "auth-service",
+      "eventTypes": [
+        "auth.account.activated.v1"
+      ],
+      "consumers": [
+        {
+          "service": "user-service",
+          "group": "user-service-profile",
+          "deadLetter": "user-profile"
+        }
+      ]
+    },
+    {
+      "name": "challenge.participation.events",
+      "status": "producer-implemented",
+      "producer": "challenge-service",
+      "eventTypes": [
+        "challenge.participation.completed.v1"
+      ],
+      "consumers": [
+        {
+          "service": "reward-service",
+          "group": "reward-service",
+          "deadLetter": "reward-challenge"
+        },
+        {
+          "service": "notification-service",
+          "groupEnv": "NOTIFICATION_CONSUMER_GROUP",
+          "groupSuffix": ".web",
+          "deadLetter": "notification"
+        }
+      ]
+    },
+    {
+      "name": "reward.level.events",
+      "status": "producer-implemented",
+      "producer": "reward-service",
+      "eventTypes": [
+        "reward.level.increased.v1"
+      ],
+      "consumers": [
+        {
+          "service": "notification-service",
+          "groupEnv": "NOTIFICATION_CONSUMER_GROUP",
+          "groupSuffix": ".web",
+          "deadLetter": "notification"
+        }
+      ]
+    },
+    {
+      "name": "reward.experience.events",
+      "status": "producer-implemented",
+      "producer": "reward-service",
+      "eventTypes": [
+        "reward.experience.granted.v1"
+      ],
+      "consumers": []
+    },
+    {
+      "name": "badge.award.events",
+      "status": "consumer-implemented",
+      "producer": null,
+      "eventTypes": [
+        "badge.award.granted.v1"
+      ],
+      "consumers": [
+        {
+          "service": "notification-service",
+          "groupEnv": "NOTIFICATION_CONSUMER_GROUP",
+          "groupSuffix": ".web",
+          "deadLetter": "notification"
+        }
+      ],
+      "plannedProducer": "reward-service",
+      "phase": "E3-04",
+      "envelope": {
+        "source": "/badge-service",
+        "dataschema": "urn:team-jegl:contracts:badge-service:event:badge.award.granted.v1",
+        "subject": "award/<awardId>",
+        "partitionkey": "<awardId>"
+      }
+    },
+    {
+      "nameEnv": "NOTIFICATION_DELIVERY_TOPIC",
+      "status": "producer-configured",
+      "producer": "notification-service",
+      "payloadFields": [
+        "deliveryId"
+      ],
+      "consumers": [
+        {
+          "service": "notification-service",
+          "groupEnv": "NOTIFICATION_CONSUMER_GROUP",
+          "deadLetter": "notification"
+        }
+      ]
+    },
+    {
+      "name": "phase01.smoke.events",
+      "status": "smoke-only",
+      "source": "scripts/smoke.sh"
+    }
+  ],
+  "plannedTopics": [
+    {
+      "name": "user.profile.events",
+      "status": "draft",
+      "phases": [
+        "E1"
+      ],
+      "eventTypes": [
+        "user.profile.created.v1",
+        "user.profile.updated.v1"
+      ]
+    },
+    {
+      "name": "social.relationship.events",
+      "status": "candidate",
+      "phases": [
+        "E1"
+      ],
+      "eventTypes": [
+        "social.follow.created.v1",
+        "social.follow.deleted.v1",
+        "social.follow.requested.v1",
+        "social.block.created.v1"
+      ]
+    },
+    {
+      "name": "social.group.events",
+      "status": "candidate",
+      "phases": [
+        "E1"
+      ],
+      "eventTypes": [
+        "social.group.created.v1",
+        "social.group.member-joined.v1",
+        "social.group.member-left.v1",
+        "social.group.role-changed.v1"
+      ]
+    },
+    {
+      "name": "content.catalog.events",
+      "status": "candidate",
+      "phases": [
+        "E1"
+      ],
+      "eventTypes": [
+        "content.item.registered.v1",
+        "content.item.approved.v1",
+        "content.item.updated.v1"
+      ]
+    },
+    {
+      "name": "activity.record.events",
+      "status": "candidate",
+      "phases": [
+        "E2"
+      ],
+      "eventTypes": [
+        "activity.record.created.v1",
+        "activity.record.verified.v1",
+        "activity.record.corrected.v1"
+      ]
+    },
+    {
+      "name": "schedule.events",
+      "status": "candidate",
+      "phases": [
+        "E2"
+      ],
+      "eventTypes": [
+        "schedule.entry.created.v1",
+        "schedule.entry.changed.v1",
+        "schedule.attendance.changed.v1",
+        "schedule.reminder.due.v1"
+      ]
+    },
+    {
+      "name": "challenge.competition.events",
+      "status": "candidate",
+      "phases": [
+        "E3"
+      ],
+      "eventTypes": [
+        "challenge.competition.started.v1",
+        "challenge.competition.finished.v1"
+      ]
+    },
+    {
+      "name": "reward.grant.events",
+      "status": "candidate",
+      "phases": [
+        "E3",
+        "E6"
+      ],
+      "eventTypes": [
+        "reward.grant.issued.v1"
+      ]
+    },
+    {
+      "name": "content.preference.events",
+      "status": "candidate",
+      "phases": [
+        "E4"
+      ],
+      "eventTypes": [
+        "content.rating.changed.v1",
+        "content.ranking.changed.v1",
+        "content.collection.changed.v1"
+      ]
+    },
+    {
+      "name": "social.recommendation.events",
+      "status": "candidate",
+      "phases": [
+        "E4"
+      ],
+      "eventTypes": [
+        "social.letter.sent.v1",
+        "social.letter.read.v1",
+        "social.letter.reacted.v1"
+      ]
+    },
+    {
+      "name": "deliberation.procedure.events",
+      "status": "candidate",
+      "phases": [
+        "E5"
+      ],
+      "eventTypes": [
+        "deliberation.procedure.opened.v1",
+        "deliberation.procedure.stage-changed.v1",
+        "deliberation.procedure.closed.v1"
+      ]
+    },
+    {
+      "name": "deliberation.resolution.events",
+      "status": "candidate",
+      "phases": [
+        "E5"
+      ],
+      "eventTypes": [
+        "deliberation.resolution.finalized.v1",
+        "deliberation.execution.requested.v1"
+      ]
+    },
+    {
+      "name": "asset.transaction.events",
+      "status": "candidate",
+      "phases": [
+        "E6"
+      ],
+      "eventTypes": [
+        "asset.wallet.credited.v1",
+        "asset.wallet.debited.v1",
+        "asset.item.granted.v1",
+        "asset.transfer.completed.v1",
+        "asset.reservation.changed.v1"
+      ]
+    },
+    {
+      "name": "commerce.transaction.events",
+      "status": "candidate",
+      "phases": [
+        "E6"
+      ],
+      "eventTypes": [
+        "commerce.order.completed.v1",
+        "commerce.trade.settled.v1",
+        "commerce.gift.sent.v1"
+      ]
+    },
+    {
+      "name": "moderation.report.events",
+      "status": "candidate",
+      "phases": [
+        "E7"
+      ],
+      "eventTypes": [
+        "moderation.report.received.v1",
+        "moderation.case.opened.v1"
+      ]
+    },
+    {
+      "name": "moderation.sanction.events",
+      "status": "candidate",
+      "phases": [
+        "E7"
+      ],
+      "eventTypes": [
+        "moderation.sanction.decided.v1",
+        "moderation.sanction.lifted.v1"
+      ]
+    },
+    {
+      "name": "commerce.auction.events",
+      "status": "candidate",
+      "phases": [
+        "E8"
+      ],
+      "eventTypes": [
+        "commerce.auction.opened.v1",
+        "commerce.bid.placed.v1",
+        "commerce.auction.closed.v1"
+      ]
+    },
+    {
+      "name": "notification.delivery.events",
+      "status": "draft",
+      "eventTypes": []
+    },
+    {
+      "name": "notification.events",
+      "status": "deferred",
+      "alternative": "notification.delivery.events",
+      "eventTypes": []
+    },
+    {
+      "name": "reward.point.events",
+      "status": "retirement-proposed",
+      "alternative": "asset.transaction.events",
+      "eventTypes": []
+    }
+  ],
+  "plannedEventTypes": [
+    {
+      "topic": "auth.account.events",
+      "type": "auth.account.registered.v1",
+      "roadmap": "E1-08"
+    },
+    {
+      "topic": "challenge.participation.events",
+      "type": "challenge.participation.completed.v2",
+      "roadmap": "E3-01"
+    }
+  ],
+  "deadLetters": [
+    {
+      "id": "reward-challenge",
+      "status": "hardcoded",
+      "name": "challenge.participation.events.reward-service.dlt"
+    },
+    {
+      "id": "user-profile",
+      "status": "configured",
+      "nameEnv": "USER_PROFILE_DEAD_LETTER_TOPIC"
+    },
+    {
+      "id": "notification",
+      "status": "configured",
+      "nameEnv": "NOTIFICATION_DLT_TOPIC",
+      "payload": "pointer"
+    }
+  ],
+  "proposedDeadLetterNaming": {
+    "decision": "D-V3-05",
+    "pattern": "<topic>.<consumer-group>.dlt",
+    "status": "proposed"
+  }
+}
