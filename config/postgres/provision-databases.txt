@@ -1,0 +1,9 @@
+social
+content
+recommendation
+activity
+schedule
+deliberation
+moderation
+asset
+commerce
