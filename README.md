@@ -112,6 +112,21 @@ Git으로 이관한 뒤 로컬 Gitleaks가 있다면 `gitleaks git --redact .`�
 
 ## Phase 02 PostgreSQL 및 Redis
 
+### T-D 신규 서비스 DB 프로비저닝
+
+[DB 선언 목록](config/postgres/provision-databases.txt)의 각 서비스에 `<service>_db`와 `<service>_service`를 추가합니다. 기존 PostgreSQL 볼륨을 사용하는 Compose 프로젝트에서 PostgreSQL이 healthy 상태일 때 실행합니다.
+
+선언 목록의 각 서비스에 대해 접근이 제한된 디렉터리에 `<service>.password` 파일을 준비합니다. 각 파일은 비어 있지 않은 UTF-8 한 줄이며 마지막 LF는 선택입니다.
+
+```bash
+bash scripts/postgres-provision.sh /path/to/protected/secrets \
+  --env-file .env -p EXISTING_PROJECT -f compose.data.yaml
+```
+
+현재 프로젝트가 운영 Compose 조합을 사용한다면 동일한 파일 조합과 프로젝트 이름을 지정합니다. 스크립트는 모든 비밀번호 파일을 확인한 뒤 컨테이너의 Unix 소켓으로 접속합니다. 재실행 시 기존 계정의 비밀번호가 유지됩니다. `badge_db`를 포함한 초기 DB 6개와 기존 백업·복구 범위는 그대로 유지됩니다. `user_db`의 `pg_trgm` 활성화는 E1에서 해당 기능이 필요할 때 별도로 적용합니다.
+
+Kafka 서비스 계약 인계는 [Topic·DLT 선언 문서](docs/topic-contracts.md)를 참고합니다.
+
 Local과 Development는 `compose.data.yaml`을 사용하고, Production은 `compose.data.production.yaml`을 추가합니다. 데이터 스택에는 `platform-data-local`처럼 Kafka와 별도의 프로젝트 이름을 사용합니다. Kafka는 기존 Compose 파일과 기동 명령을 사용하며 PostgreSQL·Redis 비밀 파일 없이 시작할 수 있습니다.
 
 데이터 서비스에는 호스트 포트 매핑이 없습니다. 같은 Docker 호스트의 승인된 서비스는 `<데이터 프로젝트 이름>_data`를 외부 네트워크로 선언해 `postgres:5432`, `redis:6379`에 연결합니다. 데이터 네트워크는 `internal: true`입니다.
