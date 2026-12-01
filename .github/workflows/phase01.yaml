@@ -61,7 +61,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint data scripts
-        run: shellcheck scripts/data-smoke.sh scripts/postgres-{init,backup,restore}.sh
+        run: shellcheck scripts/data-smoke.sh scripts/postgres-{init,provision,backup,restore}.sh
       - name: Check image pins, volume mounts and internal networking
         run: |
           assert_data_config() {
@@ -112,6 +112,6 @@ jobs:
             fi
             printf 'Image guard rejected %s\n' "$invalid"
           done
-      - name: Verify database isolation, persistence and recovery
+      - name: Verify database provisioning, isolation, persistence and recovery
         if: ${{ !cancelled() }}
         run: bash scripts/data-smoke.sh
