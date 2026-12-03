@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+jars=${1:?Supply the bootJar directory}
+work=${2:?Supply a temporary fixtures directory}
+cd "$work"
+mkdir data auth-service user-service challenge-service reward-service notification-service web-bff
+
+for name in postgres auth user challenge reward notification badge redis; do
+  openssl rand -hex 32 >"data/$name.password"
+done
+redis_hash=$(tr -d '\n' < data/redis.password | sha256sum)
+printf 'user default on #%s ~* &* +@all -@dangerous\n' "${redis_hash%% *}" >data/redis.acl
+
+storage_key=$(openssl rand -hex 12)
+storage_secret=$(openssl rand -hex 24)
+jq -n --arg key "$storage_key" --arg secret "$storage_secret" '{
+  identities: [{
+    name: "user-service",
+    credentials: [{accessKey: $key, secretKey: $secret}],
+    actions: ["Read:user-service", "Write:user-service", "List:user-service"]
+  }]
+}' >seaweed.json
+
+export FIXTURE_STORE_PASSWORD
+FIXTURE_STORE_PASSWORD=$(openssl rand -hex 24)
+keytool -genkeypair -alias auth -keyalg RSA -keysize 2048 -validity 2 \
+  -dname CN=auth-service -ext SAN=dns:auth-service -storetype PKCS12 \
+  -keystore auth-service/tls.p12 -storepass:env FIXTURE_STORE_PASSWORD
+keytool -exportcert -alias auth -keystore auth-service/tls.p12 \
+  -storepass:env FIXTURE_STORE_PASSWORD -file auth.cer
+keytool -importcert -noprompt -alias auth -file auth.cer -keystore web-bff/trust.jks \
+  -storetype JKS -storepass:env FIXTURE_STORE_PASSWORD
+
+cat > SigningKey.java <<'JAVA'
+import java.math.BigInteger;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
+import java.util.Arrays;
+import java.util.Base64;
+
+class SigningKey {
+    static String encode(BigInteger value) {
+        byte[] bytes = value.toByteArray();
+        if (bytes[0] == 0) {
+            bytes = Arrays.copyOfRange(bytes, 1, bytes.length);
+        }
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    public static void main(String[] args) throws Exception {
+        var generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        for (String service : args) {
+            var pair = generator.generateKeyPair();
+            var pub = (RSAPublicKey) pair.getPublic();
+            var key = (RSAPrivateKey) pair.getPrivate();
+            var jwk = """
+                {"kty":"RSA","kid":"%s","alg":"RS256","use":"sig","n":"%s","e":"%s","d":"%s"}
+                """.formatted(service, encode(pub.getModulus()), encode(pub.getPublicExponent()),
+                              encode(key.getPrivateExponent()));
+            Files.writeString(Path.of(service, "signing.jwk"), jwk);
+        }
+    }
+}
+JAVA
+timeout 30 java SigningKey.java auth-service web-bff
+
+issuer=https://auth-service:8443
+for service in auth-service user-service challenge-service reward-service notification-service web-bff; do
+  cp "$jars/$service.jar" "$service/app.jar"
+  if [[ $service != web-bff ]]; then
+    role=${service%-service}
+    cat >"$service/application.properties" <<PROPERTIES
+spring.datasource.url=jdbc:postgresql://postgres:5432/${role}_db
+spring.datasource.username=${role}_service
+spring.datasource.password=$(cat "data/$role.password")
+spring.kafka.bootstrap-servers=kafka:29092
+PROPERTIES
+  fi
+done
+
+cat >>auth-service/application.properties <<PROPERTIES
+server.port=8443
+server.ssl.key-store=file:/fixtures/tls.p12
+server.ssl.key-store-password=$FIXTURE_STORE_PASSWORD
+auth.oauth.issuer=$issuer
+auth.oauth.signing-jwk=/fixtures/signing.jwk
+auth.oauth.clients[0].id=web-bff
+auth.oauth.clients[0].jwks-uri=https://browser.example.test/jwks
+auth.oauth.clients[0].redirect-uri=https://browser.example.test/api/v1/auth/callback
+auth.oauth.clients[0].user-scopes=openid,auth.session:manage
+auth.account.minimum-password-length=12
+auth.account.verification-lifetime=15m
+auth.account.maximum-failures=5
+auth.account.lock-duration=1m
+auth.account.notification-url=http://notification-service:8080/api/v1/emails
+auth.account.verification-page=https://browser.example.test/verify
+auth.account.notification-timeout=2s
+auth.account.verification-outbox-key=$(openssl rand -base64 32)
+PROPERTIES
+
+cat >>user-service/application.properties <<PROPERTIES
+spring.security.oauth2.resourceserver.jwt.issuer-uri=$issuer
+spring.security.oauth2.resourceserver.jwt.jwk-set-uri=$issuer/oauth2/jwks
+user.profile.dead-letter-topic=ops01a.user.dlt
+user.profile.retry-interval=1s
+user.profile.retry-attempts=2
+user.profile.initial-nickname-prefix=benchmark
+user.profile.initial-locale=en
+user.profile.initial-time-zone=UTC
+user.profile.initial-level=1
+storage.profile-images.endpoint=http://seaweedfs:8333
+storage.profile-images.region=us-east-1
+storage.profile-images.bucket=user-service
+storage.profile-images.access-key=$storage_key
+storage.profile-images.secret-key=$storage_secret
+storage.profile-images.presign-ttl=1m
+PROPERTIES
+
+cat >>challenge-service/application.properties <<PROPERTIES
+challenge.jwt.issuer=$issuer
+challenge.jwt.jwks=$issuer/oauth2/jwks
+PROPERTIES
+
+cat >>reward-service/application.properties <<PROPERTIES
+reward.security.issuer=$issuer
+reward.security.jwk-set-uri=$issuer/oauth2/jwks
+PROPERTIES
+
+cat >>notification-service/application.properties <<PROPERTIES
+spring.mail.host=mailpit
+spring.mail.port=1025
+notification.provider=smtp
+notification.from=ops01a@example.test
+notification.delivery-topic=ops01a.notification.delivery
+notification.dlt-topic=ops01a.notification.dlt
+notification.consumer-group=ops01a-notification
+notification.payload-key=$(openssl rand -base64 32)
+notification.jwt.issuer=$issuer
+notification.jwt.jwks=$issuer/oauth2/jwks
+PROPERTIES
+
+cat >web-bff/application.properties <<PROPERTIES
+spring.data.redis.host=redis
+spring.data.redis.password=$(cat data/redis.password)
+bff.issuer=$issuer
+bff.browser-origin=https://browser.example.test
+bff.post-logout-redirect-uri=https://browser.example.test/
+bff.signing-jwk=/fixtures/signing.jwk
+bff.session-lifetime=30m
+bff.idle-timeout=10m
+bff.scopes=openid,auth.session:manage
+bff.access-token-audience=auth-service
+bff.user-service-base-url=http://user-service:8080
+PROPERTIES
+
+# The fixture root is private to the host user. Container UIDs need read access to mounts.
+chmod 0444 data/* seaweed.json
