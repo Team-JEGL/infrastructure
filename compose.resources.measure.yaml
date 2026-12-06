@@ -1,0 +1,42 @@
+# Disposable CI application containers. Supply bootJar files and generated fixtures.
+x-app: &app
+  image: eclipse-temurin:25-jre-noble@sha256:04c0a4b8142d7076cdf29a1620086935887ecb45568a24fb881234863a94ef7a
+  command: [java, -jar, /fixtures/app.jar, --spring.config.additional-location=file:/fixtures/application.properties]
+  networks: [default, data]
+
+services:
+  auth-service:
+    <<: *app
+    volumes:
+      - "${RESOURCE_FIXTURES:?Generate the measurement fixtures first}/auth-service:/fixtures:ro"
+  user-service:
+    <<: *app
+    volumes:
+      - "${RESOURCE_FIXTURES}/user-service:/fixtures:ro"
+  challenge-service:
+    <<: *app
+    volumes:
+      - "${RESOURCE_FIXTURES}/challenge-service:/fixtures:ro"
+  reward-service:
+    <<: *app
+    volumes:
+      - "${RESOURCE_FIXTURES}/reward-service:/fixtures:ro"
+  notification-service:
+    <<: *app
+    volumes:
+      - "${RESOURCE_FIXTURES}/notification-service:/fixtures:ro"
+  web-bff:
+    <<: *app
+    environment:
+      JDK_JAVA_OPTIONS: "-Djavax.net.ssl.trustStore=/fixtures/trust.jks"
+    volumes:
+      - "${RESOURCE_FIXTURES}/web-bff:/fixtures:ro"
+
+  mailpit:
+    ports: !reset []
+  seaweedfs:
+    ports: !reset []
+
+networks:
+  default:
+    internal: true

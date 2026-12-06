@@ -1,0 +1,38 @@
+# Apply after the development Compose files and application definitions.
+x-jvm: &jvm
+  JAVA_TOOL_OPTIONS: "-XX:InitialRAMPercentage=10 -XX:MaxRAMPercentage=50"
+
+services:
+  auth-service:
+    mem_limit: 768m
+    environment: *jvm
+  user-service:
+    mem_limit: 512m
+    environment: *jvm
+  challenge-service:
+    mem_limit: 512m
+    environment: *jvm
+  reward-service:
+    mem_limit: 512m
+    environment: *jvm
+  notification-service:
+    mem_limit: 640m
+    environment: *jvm
+  web-bff:
+    mem_limit: 512m
+    environment: *jvm
+  kafka:
+    mem_limit: 1536m
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx1g"
+  kafka-ui:
+    mem_limit: 512m
+    environment: *jvm
+  postgres:
+    mem_limit: 2048m
+  redis:
+    mem_limit: 256m
+  mailpit:
+    mem_limit: 64m
+  seaweedfs:
+    mem_limit: 512m
