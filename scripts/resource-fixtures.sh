@@ -3,6 +3,8 @@ set -euo pipefail
 
 jars=${1:?Supply the bootJar directory}
 work=${2:?Supply a temporary fixtures directory}
+mode=${3:-measurement}
+[[ $mode == measurement || $mode == smoke ]]
 cd "$work"
 mkdir data auth-service user-service challenge-service reward-service notification-service web-bff
 
@@ -28,7 +30,7 @@ keytool -genkeypair -alias auth -keyalg RSA -keysize 2048 -validity 2 \
   -dname CN=auth-service -ext SAN=dns:auth-service -storetype PKCS12 \
   -keystore auth-service/tls.p12 -storepass:env FIXTURE_STORE_PASSWORD
 keytool -exportcert -alias auth -keystore auth-service/tls.p12 \
-  -storepass:env FIXTURE_STORE_PASSWORD -file auth.cer
+  -storepass:env FIXTURE_STORE_PASSWORD -rfc -file auth.cer
 keytool -importcert -noprompt -alias auth -file auth.cer -keystore web-bff/trust.jks \
   -storetype JKS -storepass:env FIXTURE_STORE_PASSWORD
 
@@ -37,8 +39,11 @@ import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.Signature;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
 
@@ -51,10 +56,31 @@ class SigningKey {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
+    static void writeSmokeToken(PrivateKey key) throws Exception {
+        var now = Instant.now().getEpochSecond();
+        var header = """
+            {"alg":"RS256","typ":"at+jwt","kid":"auth-service"}
+            """;
+        var claims = """
+            {"iss":"https://auth-service:8443","sub":"01900000-0000-7000-8000-000000000001",
+             "sid":"01900000-0000-7000-8000-000000000002","jti":"01900000-0000-7000-8000-000000000003",
+             "client_id":"web-bff","roles":["USER"],"amr":["pwd"],"auth_time":%d,"iat":%d,"exp":%d,
+             "aud":["challenge-service","reward-service","notification-service"],
+             "scope":"challenge.participation:write reward:read notification:read"}
+            """.formatted(now, now, now + 900);
+        var encoder = Base64.getUrlEncoder().withoutPadding();
+        var input = encoder.encodeToString(header.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            + "." + encoder.encodeToString(claims.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var signature = Signature.getInstance("SHA256withRSA");
+        signature.initSign(key);
+        signature.update(input.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        Files.writeString(Path.of("smoke.token"), input + "." + encoder.encodeToString(signature.sign()));
+    }
+
     public static void main(String[] args) throws Exception {
         var generator = KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);
-        for (String service : args) {
+        for (String service : new String[]{"auth-service", "web-bff"}) {
             var pair = generator.generateKeyPair();
             var pub = (RSAPublicKey) pair.getPublic();
             var key = (RSAPrivateKey) pair.getPrivate();
@@ -63,11 +89,14 @@ class SigningKey {
                 """.formatted(service, encode(pub.getModulus()), encode(pub.getPublicExponent()),
                               encode(key.getPrivateExponent()));
             Files.writeString(Path.of(service, "signing.jwk"), jwk);
+            if (args[0].equals("smoke") && service.equals("auth-service")) {
+                writeSmokeToken(pair.getPrivate());
+            }
         }
     }
 }
 JAVA
-timeout 30 java SigningKey.java auth-service web-bff
+timeout 30 java SigningKey.java "$mode"
 
 issuer=https://auth-service:8443
 for service in auth-service user-service challenge-service reward-service notification-service web-bff; do

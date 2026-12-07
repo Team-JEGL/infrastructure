@@ -7,9 +7,11 @@ on:
       - 'compose.data.yaml'
       - 'compose.mail-storage.yaml'
       - 'compose.resources*.yaml'
+      - 'compose.backend-smoke.yaml'
       - 'config/**'
       - 'scripts/postgres-init.sh'
       - 'scripts/resource-*'
+      - 'scripts/backend-smoke*'
   workflow_dispatch:
 
 permissions:
@@ -39,3 +41,21 @@ jobs:
         with:
           name: d1-resources-linux-x86-64
           path: ${{ runner.temp }}/d1-report/
+
+  backend-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Lint
+        run: shellcheck -x scripts/backend-smoke.sh scripts/resource-{build,fixtures,stack}.sh
+      - name: Build pinned integration revisions
+        run: bash scripts/resource-build.sh "$RUNNER_TEMP/backend-jars" scripts/backend-smoke-revisions.tsv
+      - name: Run disposable backend smoke
+        run: bash scripts/backend-smoke.sh "$RUNNER_TEMP/backend-jars"

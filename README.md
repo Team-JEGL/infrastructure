@@ -172,3 +172,7 @@ scripts/postgres-restore.sh /secure/path/new-backup -p platform-data-restore -f 
 별도 프로젝트의 새 PostgreSQL 볼륨에 복구합니다. 스크립트는 복구 전에 파일 체크섬을 대조하고, 각 DB를 단일 트랜잭션으로 복구합니다. 일부 DB 복구 후 실패하면 실패한 대상의 로그를 조사하고 새 대상에서 다시 검증합니다. `SHA256SUMS`가 없는 디렉터리는 백업 작업이 완료되지 않은 상태입니다. 백업 주기·보존 기간·RPO/RTO는 미확정이며 예약 작업을 구성하지 않습니다.
 
 `bash scripts/data-smoke.sh`는 Linux Docker 호스트에서 각 PostgreSQL 서비스 계정의 접속 허용·거부, Redis 인증, 두 컨테이너의 재생성 후 데이터, 별도 프로젝트 복구 후 데이터·권한을 검증합니다. CI는 추가로 Compose 환경별 포트·볼륨·이미지 설정과 ShellCheck를 검사합니다.
+
+## 기존 백엔드 통합 스모크
+
+[격리 실행 절차와 검증 범위](docs/backend-smoke.md)에서 고정된 서비스 리비전 빌드, Compose 설정 검사 및 사용자 흐름 실행 명령을 확인할 수 있습니다.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-revisions="$(dirname "${BASH_SOURCE[0]}")/resource-revisions.tsv"
+revisions=${2:-"$(dirname "${BASH_SOURCE[0]}")/resource-revisions.tsv"}
 out=$(realpath -m "${1:?Supply output directory}")
 mkdir -p "$out"
 work=$(mktemp -d)
