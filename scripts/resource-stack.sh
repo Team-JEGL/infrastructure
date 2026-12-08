@@ -48,7 +48,7 @@ broker() {
 smoke() {
   case $1 in
     kafka) broker --list ;;
-    kafka-ui) http "$1" 8080 /actuator/health 200 ;;
+    kafka-ui) http "$1" 8080 "${kafka_ui_base_path:-}/actuator/health" 200 ;;
     postgres)
       timeout 5 "${compose[@]}" exec -T --user postgres postgres \
         psql -XAt -v ON_ERROR_STOP=1 -d auth_db -c 'SELECT 1' | grep -Fxq 1 ;;

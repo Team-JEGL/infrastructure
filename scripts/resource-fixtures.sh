@@ -4,7 +4,11 @@ set -euo pipefail
 jars=${1:?Supply the bootJar directory}
 work=${2:?Supply a temporary fixtures directory}
 mode=${3:-measurement}
-[[ $mode == measurement || $mode == smoke ]]
+case $mode in
+  measurement|smoke) tls_days=2; auth_san=dns:auth-service ;;
+  mn56) tls_days=30; auth_san=dns:auth-service,ip:127.0.0.1 ;;
+  *) echo "Unknown fixture mode: $mode" >&2; exit 2 ;;
+esac
 cd "$work"
 mkdir data auth-service user-service challenge-service reward-service notification-service web-bff
 
@@ -26,8 +30,8 @@ jq -n --arg key "$storage_key" --arg secret "$storage_secret" '{
 
 export FIXTURE_STORE_PASSWORD
 FIXTURE_STORE_PASSWORD=$(openssl rand -hex 24)
-keytool -genkeypair -alias auth -keyalg RSA -keysize 2048 -validity 2 \
-  -dname CN=auth-service -ext SAN=dns:auth-service -storetype PKCS12 \
+keytool -genkeypair -alias auth -keyalg RSA -keysize 2048 -validity "$tls_days" \
+  -dname CN=auth-service -ext "SAN=$auth_san" -storetype PKCS12 \
   -keystore auth-service/tls.p12 -storepass:env FIXTURE_STORE_PASSWORD
 keytool -exportcert -alias auth -keystore auth-service/tls.p12 \
   -storepass:env FIXTURE_STORE_PASSWORD -rfc -file auth.cer
