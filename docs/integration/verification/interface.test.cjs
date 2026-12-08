@@ -67,7 +67,36 @@ test("Bruno requests match documented paths, methods and user auth", () => {
     if (operation.security) {
       assert.match(content, /token: \{\{accessToken\}\}/, file);
     }
-    const [, status] = content.match(/res.status: eq (\d+)/);
-    assert.ok(operation.responses[status], file);
+    const statuses = [
+      ...Array.from(content.matchAll(/res\.status: eq (\d{3})/g), ([, status]) => status),
+      ...Array.from(content.matchAll(/res\.getStatus\(\)\)\.to\.equal\((\d{3})\)/g), ([, status]) => status),
+    ];
+    assert.ok(statuses.length > 0, file);
+    for (const status of statuses) {
+      assert.ok(operation.responses[status], `${file} ${status}`);
+    }
   }
+});
+
+test("User profile contract matches pinned revision 280f4a49", () => {
+  const user = JSON.parse(fs.readFileSync(path.join(api, "openapi", "user.json"), "utf8"));
+  assert.equal(user.info["x-source-revision"], "280f4a49aa0c2dc2d24223e61e5ca2b814ea2317");
+  const operation = user.paths["/api/v1/profiles/me"].get;
+  assert.deepEqual(Object.keys(operation.responses), ["200", "401", "403", "404"]);
+  const etag = new RegExp(operation.responses["200"].headers.ETag.schema.pattern);
+  assert.ok(etag.test('"01900000-0000-7000-8000-000000000001-3"'));
+  assert.ok(!etag.test('"1"'));
+  const profile = user.components.schemas.Profile;
+  assert.deepEqual(profile.required, [
+    "userId", "nickname", "bio", "preferences", "growth", "createdAt", "updatedAt",
+    "imageUrl", "representativeBadgeId", "badgeCount", "challengeCompletionCount",
+  ]);
+  for (const [status, code] of [["401", "AUTH_UNAUTHENTICATED"], ["403", "AUTH_INSUFFICIENT_SCOPE"],
+    ["404", "USER_PROFILE_NOT_FOUND"]]) {
+    const schema = operation.responses[status].content["application/problem+json"].schema;
+    assert.equal(schema.allOf[0].$ref, "#/components/schemas/Problem");
+    assert.equal(schema.allOf[1].properties.code.const, code);
+    assert.equal(schema.allOf[1].properties.status.const, Number(status));
+  }
+  assert.match(operation.responses["403"].headers["WWW-Authenticate"].description, /user\.profile:read/);
 });

@@ -53,7 +53,9 @@ tests {
           const token = bru.getEnvVar("accessToken");
           const parts = token.split(".");
           if (parts.length === 3) {
-            subject = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")).sub;
+            // The safe sandbox has atob but no base64url Buffer codec. Claims used here are ASCII.
+            const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+            subject = JSON.parse(atob(base64 + "=".repeat((4 - base64.length % 4) % 4))).sub;
           }
         } catch {
           // Report only the assertion result. The JWT and claims are secret.

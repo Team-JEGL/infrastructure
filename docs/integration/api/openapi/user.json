@@ -32,45 +32,57 @@
             }
           },
           "401": {
-            "description": "User access token missing or invalid"
+            "description": "사용자 액세스 토큰이 없거나 유효하지 않습니다. 토큰이 없으면 WWW-Authenticate는 Bearer, 유효하지 않으면 Bearer error=\"invalid_token\"입니다.",
+            "headers": {
+              "WWW-Authenticate": {
+                "required": true,
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
+                    },
+                    {
+                      "properties": {
+                        "status": {
+                          "const": 401
+                        },
+                        "code": {
+                          "const": "AUTH_UNAUTHENTICATED"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           },
           "403": {
             "description": "유효한 사용자 토큰에 user.profile:read 권한이 없습니다.",
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "type",
-                    "title",
-                    "status",
-                    "instance",
-                    "code",
-                    "traceId"
-                  ],
-                  "properties": {
-                    "type": {
-                      "type": "string",
-                      "format": "uri"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
                     },
-                    "title": {
-                      "type": "string"
-                    },
-                    "status": {
-                      "const": 403
-                    },
-                    "instance": {
-                      "type": "string",
-                      "format": "uri-reference"
-                    },
-                    "code": {
-                      "const": "AUTH_INSUFFICIENT_SCOPE"
-                    },
-                    "traceId": {
-                      "type": "string",
-                      "pattern": "^[0-9a-f]{32}$"
+                    {
+                      "properties": {
+                        "status": {
+                          "const": 403
+                        },
+                        "code": {
+                          "const": "AUTH_INSUFFICIENT_SCOPE"
+                        }
+                      }
                     }
-                  }
+                  ]
                 }
               }
             },
@@ -89,44 +101,27 @@
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "type": "object",
-                  "required": [
-                    "type",
-                    "title",
-                    "status",
-                    "instance",
-                    "code",
-                    "traceId"
-                  ],
-                  "properties": {
-                    "type": {
-                      "type": "string",
-                      "format": "uri"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem"
                     },
-                    "title": {
-                      "type": "string"
-                    },
-                    "status": {
-                      "const": 404
-                    },
-                    "instance": {
-                      "type": "string",
-                      "format": "uri-reference"
-                    },
-                    "code": {
-                      "const": "USER_PROFILE_NOT_FOUND"
-                    },
-                    "traceId": {
-                      "type": "string",
-                      "pattern": "^[0-9a-f]{32}$"
+                    {
+                      "properties": {
+                        "status": {
+                          "const": 404
+                        },
+                        "code": {
+                          "const": "USER_PROFILE_NOT_FOUND"
+                        }
+                      }
                     }
-                  }
+                  ]
                 }
               }
             }
           }
         },
-        "description": "사용자 액세스 토큰의 user.profile:read 권한이 필요합니다. 응답 userId는 JWT sub와 같습니다. 이메일 활성화 직후 프로필 생성 전에는 404 USER_PROFILE_NOT_FOUND가 반환될 수 있습니다.",
+        "description": "사용자 액세스 토큰(aud에 user-service, sub는 UUIDv7, kid·iat·exp 필수)과 user.profile:read 권한이 필요합니다. 응답 userId는 JWT sub와 같고 ETag는 \"<userId>-<revision>\"입니다. 이메일 활성화 직후 auth.account.activated.v1 소비 전에는 404 USER_PROFILE_NOT_FOUND가 반환될 수 있으므로 제한된 시간 동안 재조회합니다.",
         "security": [
           {
             "userBearer": []
@@ -234,6 +229,42 @@
           "challengeCompletionCount": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "RFC 9457 문제 응답. type은 urn:team-jegl:problem:<code 소문자, 하이픈> 형식입니다.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "instance",
+          "code",
+          "traceId"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^urn:team-jegl:problem:[a-z-]+$"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "instance": {
+            "type": "string",
+            "format": "uri-reference"
+          },
+          "code": {
+            "type": "string"
+          },
+          "traceId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
           }
         }
       }
