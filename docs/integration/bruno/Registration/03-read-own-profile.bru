@@ -14,12 +14,59 @@ auth:bearer {
   token: {{accessToken}}
 }
 
-assert {
-  res.status: eq 200
+settings {
+  followRedirects: false
+  timeout: 3000
+}
+
+script:post-response {
+  bru.deleteVar("profileRetryScheduled");
+  const elapsed = Date.now() - Number(bru.getVar("profileActivationTime"));
+  const retries = Number(bru.getVar("profileRetryCount") || 0);
+  if (res.getStatus() === 404 && res.getBody()?.code === "USER_PROFILE_NOT_FOUND"
+      && elapsed >= 0 && elapsed < 26000 && retries < 9) {
+    await bru.sleep(1000);
+    if (Date.now() - Number(bru.getVar("profileActivationTime")) < 27000) {
+      bru.setVar("profileRetryCount", retries + 1);
+      bru.setVar("profileRetryScheduled", true);
+      bru.runner.setNextRequest("Read own profile");
+    }
+  }
 }
 
 tests {
-  test("Read own profile", function () {
-    expect(Boolean(res.getBody().userId && res.getHeader("etag"))).to.equal(true);
-  });
+  if (bru.getVar("profileRetryScheduled")) {
+    test("Profile pending within the activation retry budget", function () {
+      expect(res.getStatus()).to.equal(404);
+    });
+  } else {
+    bru.deleteVar("profileActivationTime");
+    bru.deleteVar("profileRetryCount");
+    test("Profile lookup returns 200 after activation", function () {
+      expect(res.getStatus()).to.equal(200);
+    });
+
+    if (res.getStatus() === 200) {
+      test("Profile userId matches the JWT subject and the strong ETag", function () {
+        let subject;
+        try {
+          const token = bru.getEnvVar("accessToken");
+          const parts = token.split(".");
+          if (parts.length === 3) {
+            subject = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")).sub;
+          }
+        } catch {
+          // Report only the assertion result. The JWT and claims are secret.
+        }
+
+        const body = res.getBody();
+        const etag = res.getHeader("etag") || "";
+        const validSubject = typeof subject === "string"
+          && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(subject);
+        const validTag = /^"[0-9a-f-]{36}-[0-9]+"$/.test(etag)
+          && etag.startsWith('"' + body?.userId + '-');
+        expect(Boolean(validSubject && body?.userId === subject.toLowerCase() && validTag)).to.equal(true);
+      });
+    }
+  }
 }
