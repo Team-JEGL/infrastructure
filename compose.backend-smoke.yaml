@@ -1,0 +1,11 @@
+# Apply only to the disposable integration stack. Trust its generated Auth certificate.
+x-auth-trust: &auth-trust
+  environment:
+    JDK_JAVA_OPTIONS: "-Djavax.net.ssl.trustStore=/auth-trust/trust.jks"
+  volumes:
+    - "${RESOURCE_FIXTURES:?Generate the integration fixtures first}/web-bff/trust.jks:/auth-trust/trust.jks:ro"
+
+services:
+  challenge-service: *auth-trust
+  reward-service: *auth-trust
+  notification-service: *auth-trust
