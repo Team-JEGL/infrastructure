@@ -3,14 +3,14 @@ set -euo pipefail
 umask 077
 
 usage() {
-  echo 'Usage: bash scripts/mn56-stack.sh {init STATE BOOT_JAR_DIRECTORY|interface STATE DOCS_COMMIT|check STATE|provision STATE|start STATE|status STATE|measure STATE|stop STATE|reset STATE}'
+  echo 'Usage: bash scripts/mn56-stack.sh {init STATE BOOT_JAR_DIRECTORY|interface STATE DOCS_COMMIT|check STATE|provision STATE|start STATE|status STATE|measure STATE|signup STATE|stop STATE|reset STATE}'
   echo 'Stop preserves volumes. Reset removes containers for this project, networks and volumes, keeping its fixture directory.'
 }
 
 case ${1:-} in
   -h|--help) usage; exit 0 ;;
   init|interface) [[ $# == 3 ]] || { usage >&2; exit 2; } ;;
-  check|provision|start|status|measure|stop|reset) [[ $# == 2 ]] || { usage >&2; exit 2; } ;;
+  check|provision|start|status|measure|signup|stop|reset) [[ $# == 2 ]] || { usage >&2; exit 2; } ;;
   *) usage >&2; exit 2 ;;
 esac
 action=$1
@@ -90,12 +90,12 @@ if [[ $action == interface ]]; then
   fi
 fi
 
-service_count=12
+service_count=13
 port_count=9
 kafka_ui_base_path=
 if [[ -d $state/interface ]]; then
   compose+=(-f compose.mn56-interface.yaml)
-  service_count=13
+  service_count=14
   port_count=10
   kafka_ui_base_path=/integration/kafka-ui
 fi
@@ -162,6 +162,9 @@ measure() {
     printf '%s volume KiB: ' "$service"
     timeout 20 "${compose[@]}" exec -T --user 0 "$service" du -sk "$target"
   done
+  id=$(timeout 10 "${compose[@]}" ps -q oauth-client-jwks)
+  running+=("${id:?Start the test OAuth client JWKS first}")
+  timeout 30 docker inspect --size -f '{{.Name}} writable-layer-bytes={{.SizeRw}}' "$id"
   if [[ -n $kafka_ui_base_path ]]; then
     id=$(timeout 10 "${compose[@]}" ps -q integration-interface)
     running+=("${id:?Start the integration interface first}")
@@ -206,6 +209,115 @@ start_interface() {
   echo 'Integration API documentation and Kafka UI proxy are ready on port 18086.'
 }
 
+sql() {
+  # Reads the statement from stdin so psql interpolates :'variables'.
+  local database=$1
+  shift
+  timeout 15 "${compose[@]}" exec -T --user postgres postgres \
+    psql -XAt -v ON_ERROR_STOP=1 -d "$database" "$@"
+}
+
+# Registration through the test-only web-bff OAuth client, verification email,
+# activation and User profile creation. Never prints tokens or the password.
+# shellcheck disable=SC2015 # result always succeeds and records failures itself.
+signup_e2e() (
+  local issuer=https://auth-service:8443 auth=https://127.0.0.1:18443 mailpit=http://127.0.0.1:18025
+  local work status email account message claims deadline profile=0 failed=0
+  work=$(mktemp -d "$state/signup.XXXXXX")
+  trap 'rm -rf -- "$work"' EXIT
+  call() { timeout 15 curl --noproxy '*' --silent --show-error --cacert "$state/auth.cer" "$@"; }
+  result() { printf '%-4s %s\n' "$1" "$2"; [[ $1 == PASS ]] || failed=1; }
+  token_request() {
+    timeout 30 java scripts/mn56-client-assertion.java "$state/web-bff/signing.jwk" "$issuer" >"$work/assertion"
+    call -o "$work/token.json" -w '%{http_code}' "$auth/oauth2/token" \
+      --data grant_type=client_credentials --data client_id=web-bff --data-urlencode "scope=$1" \
+      --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+      --data-urlencode "client_assertion@$work/assertion"
+  }
+
+  status=$(call -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+    --data '{"email":"anonymous@example.test","password":"not-used-anonymous"}' "$auth/api/v1/accounts")
+  [[ $status == 401 ]] && result PASS "Anonymous registration rejected (HTTP $status)" ||
+    result FAIL "Anonymous registration expected 401, got $status"
+
+  status=$(token_request notification.email:send)
+  status="$status $(jq -r '.error // empty' "$work/token.json")"
+  [[ $status == '400 invalid_scope' ]] && result PASS "Scope outside the web-bff client allowlist rejected ($status)" ||
+    result FAIL "Unapproved scope expected 400 invalid_scope, got $status"
+
+  status=$(token_request auth.account:register)
+  if [[ $status != 200 ]]; then
+    result FAIL "Client credentials token for auth.account:register: HTTP $status $(jq -c '{error}' "$work/token.json" 2>/dev/null)"
+    return 1
+  fi
+  jq -r '"Authorization: Bearer " + .access_token' "$work/token.json" >"$work/bearer.header"
+  claims=$(jq -r '.access_token | split(".")[1] | gsub("-"; "+") | gsub("_"; "/") |
+    . + ("=" * ((4 - length % 4) % 4))' "$work/token.json" | base64 -d | jq -c '{sub, client_id, aud, scope, roles}')
+  result PASS "Client credentials token issued: $claims"
+
+  email="mn56-signup-$(openssl rand -hex 6)@example.test"
+  openssl rand -base64 24 | jq -R --arg email "$email" '{email: $email, password: .}' >"$work/registration.json"
+  status=$(call -o "$work/register.json" -w '%{http_code}' -H @"$work/bearer.header" -H 'Content-Type: application/json' \
+    --data @"$work/registration.json" "$auth/api/v1/accounts")
+  if [[ $status != 202 ]]; then
+    result FAIL "Registration of $email: HTTP $status"
+    return 1
+  fi
+  result PASS "Registration of $email accepted: HTTP $status $(jq -c . "$work/register.json")"
+  account=$(sql auth_db -v email="$email" <<<"select id from account where email = :'email' and activated_at is null")
+  [[ $account =~ ^[0-9a-f-]{36}$ ]] && result PASS "Pending account $account stored" ||
+    result FAIL "Pending account row missing"
+
+  deadline=$((SECONDS + 30))
+  message=
+  while (( SECONDS < deadline )); do
+    message=$(timeout 10 curl --noproxy '*' --silent --fail -G "$mailpit/api/v1/search" \
+      --data-urlencode "query=to:\"$email\"" | jq -r '.messages[0].ID // empty')
+    [[ -n $message ]] && break
+    sleep 2
+  done
+  if [[ -z $message ]]; then
+    result FAIL "No verification email for $email in Mailpit within 30 s"
+    printf '     Auth outbox entries still pending: %s\n' \
+      "$(sql auth_db -v account="$account" <<<"select count(*) from verification_email_outbox where account_id = :'account'")"
+    printf '     Auth log "Verification email delivery failed" lines (last 5 min): %s\n' \
+      "$(timeout 15 "${compose[@]}" logs --no-color --since 5m auth-service | grep -c 'Verification email delivery failed' || true)"
+    printf '     Notification email requests stored: %s\n' \
+      "$(sql notification_db <<<"select count(*) from email_request" 2>/dev/null || echo unknown)"
+    # Auth sends this request without an Authorization header; show Notification's answer to one.
+    printf '     Notification POST /api/v1/emails without bearer: HTTP %s\n' \
+      "$(call -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:18084/api/v1/emails)"
+    echo "Signup E2E stopped before email verification; see the evidence above."
+    return 3
+  fi
+  result PASS "Verification email delivered to Mailpit (message $message)"
+
+  timeout 10 curl --noproxy '*' --silent --fail "$mailpit/api/v1/message/$message" |
+    jq -r '[.Text, .HTML] | join("\n")' | grep -oE 'verify\?token=[A-Za-z0-9._~%-]+' | head -n 1 |
+    sed 's/^verify?token=//' >"$work/verification.token" || true
+  if [[ ! -s "$work/verification.token" ]]; then
+    result FAIL "Verification link not found in the email body"
+    return 1
+  fi
+  jq -n --rawfile token "$work/verification.token" '{token: ($token | rtrimstr("\n"))}' >"$work/verify.json"
+  status=$(call -o /dev/null -w '%{http_code}' -H @"$work/bearer.header" -H 'Content-Type: application/json' \
+    --data @"$work/verify.json" "$auth/api/v1/email-verifications")
+  [[ $status == 204 ]] && result PASS "Email verification accepted (HTTP $status)" ||
+    result FAIL "Email verification expected 204, got $status"
+  [[ $(sql auth_db -v account="$account" <<<"select activated_at is not null from account where id = :'account'") == t ]] &&
+    result PASS "Account activated in Auth" || result FAIL "Account not activated"
+
+  deadline=$((SECONDS + 30))
+  while (( SECONDS < deadline )); do
+    profile=$(sql user_db -v account="$account" <<<"select count(*) from profile where user_id = :'account'")
+    [[ $profile == 1 ]] && break
+    sleep 2
+  done
+  [[ $profile == 1 ]] && result PASS "User profile created from auth.account.events" ||
+    result FAIL "User profile not created within 30 s"
+  return "$failed"
+)
+
 check_config
 case $action in
   init|check) exit 0 ;;
@@ -235,6 +347,7 @@ case $action in
     fi
     timeout 300 "${compose[@]}" pull
     start_infra
+    start oauth-client-jwks
     for service in "${apps[@]}"; do start "$service"; done
     probe_ports
     if [[ -n $kafka_ui_base_path ]]; then start_interface; fi
@@ -243,6 +356,7 @@ case $action in
   provision) provision_topics ;;
   status) timeout 20 "${compose[@]}" ps -a ;;
   measure) measure ;;
+  signup) signup_e2e ;;
   stop) timeout 90 "${compose[@]}" stop ;;
   reset)
     timeout 90 "${compose[@]}" down --volumes

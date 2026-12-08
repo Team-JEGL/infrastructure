@@ -66,6 +66,7 @@ smoke() {
     reward-service) http "$1" 8080 /api/v1/rewards/me 401 ;;
     notification-service) http "$1" 8080 /api/v1/notifications 401 ;;
     web-bff) http "$1" 8080 /api/v1/session 200 ;;
+    oauth-client-jwks) http "$1" 80 /jwks.json 200 ;;
   esac
 }
 

@@ -28,6 +28,18 @@ services:
     ports: ["127.0.0.1:18025:8025"]
   seaweedfs:
     ports: ["127.0.0.1:18333:8333"]
+  # Public JWKS of the test-only web-bff OAuth client, reachable only on this
+  # project's bridge. Auth verifies the client's private_key_jwt with it.
+  oauth-client-jwks:
+    image: nginx:alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    volumes:
+      - type: bind
+        source: ${RESOURCE_FIXTURES}/oauth-client
+        target: /usr/share/nginx/html
+        read_only: true
+        bind:
+          create_host_path: false
+    mem_limit: 32m
 
 volumes:
   mailpit-data:
