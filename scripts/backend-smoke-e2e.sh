@@ -333,11 +333,21 @@ e2e_mail_token() {
       select(length == 1) | first'
 }
 
+# Mirrors the pinned Auth VerificationEmail request (Idempotency-Key, JSON body, no
+# Authorization) and prints Notification's HTTP status.
+e2e_unauthenticated_email() {
+  jq -cn '{recipient:"auth-probe@example.test",template:"EMAIL_VERIFICATION",locale:"ko-KR",
+    variables:{actionUrl:"https://example.test/verify?token=probe"}}' |
+    curl "${curl_args[@]}" -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" \
+      -H 'Content-Type: application/json' --data-binary @- -o /dev/null -w '%{http_code}' \
+      "http://${addresses[notification-service]}:8080/api/v1/emails"
+}
+
 # Registration depends on work outside this runner: the isolated-environment task that
 # fixes the HTTP 401 on the sign-up path (caller credential and Auth → Notification
 # service authentication). Returns 0 = PASS, 3 = BLOCKED by that dependency, 1 = FAIL.
 e2e_registration() {
-  local email="e2e-$project@example.test" token account pending rejected status
+  local email="e2e-$project@example.test" token account pending failed probe status
   # Model the BFF credential with the private fixture key. The Auth → Notification
   # service token must still be obtained and sent by the application under test.
   if ! jq -er '.n, .d' "$RESOURCE_FIXTURES/auth-service/signing.jwk" |
@@ -362,15 +372,18 @@ e2e_registration() {
   if ! token=$(e2e_wait 'Mailpit verification message' e2e_mail_token "$email"); then
     pending=$(e2e_sql auth_db -c "SELECT count(*) FROM verification_email_outbox o
       JOIN account a ON a.id = o.account_id WHERE a.email = '$email' AND a.activated_at IS NULL") || pending=unknown
-    rejected=$(timeout 15 "${compose[@]}" logs --no-color auth-service 2>/dev/null |
-      grep -Eci '401|unauthori[sz]ed') || rejected=0
-    if [[ $pending =~ ^[1-9][0-9]*$ ]] && (( rejected > 0 )); then
-      printf 'BLOCKED registration [dependency: Auth → Notification service authentication, HTTP 401]: no Mailpit message, pending Auth outbox rows=%s, Auth 401 log lines=%s\n' \
-        "$pending" "$rejected" >&2
+    # The pinned Auth catches RestClientException and logs no HTTP status, so the 401 is
+    # observed by sending Notification the same request Auth sends: no Authorization header.
+    failed=$(timeout 15 "${compose[@]}" logs --no-color auth-service 2>/dev/null |
+      grep -Fc 'Verification email delivery failed') || failed=0
+    probe=$(e2e_unauthenticated_email) || probe=none
+    if [[ $pending =~ ^[1-9][0-9]*$ ]] && (( failed > 0 )) && [[ $probe == 401 ]]; then
+      printf 'BLOCKED registration [dependency: Auth → Notification service authentication, HTTP 401]: no Mailpit message, pending Auth outbox rows=%s, Auth delivery-failure warnings=%s, unauthenticated POST /api/v1/emails=HTTP %s\n' \
+        "$pending" "$failed" "$probe" >&2
       return 3
     fi
-    printf 'FAIL registration: no Mailpit message without 401 evidence, pending Auth outbox rows=%s, Auth 401 log lines=%s\n' \
-      "$pending" "$rejected" >&2
+    printf 'FAIL registration: no Mailpit message without 401 evidence, pending Auth outbox rows=%s, Auth delivery-failure warnings=%s, unauthenticated POST /api/v1/emails=HTTP %s\n' \
+      "$pending" "$failed" "$probe" >&2
     return 1
   fi
   # Past the dependency: every remaining failure belongs to the product flow.
