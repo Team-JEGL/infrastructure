@@ -1,0 +1,41 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Web BFF",
+    "version": "1.0.0",
+    "description": "MN56 통합 테스트 요청에 사용하는 명세입니다. 실제 호출은 Bruno 컬렉션을 사용하세요."
+  },
+  "paths": {
+    "/api/v1/session": {
+      "get": {
+        "summary": "Anonymous session",
+        "responses": {
+          "200": {
+            "description": "Anonymous session"
+          }
+        },
+        "description": "In a fresh cookie jar this returns authenticated=false and initializes the session and CSRF token."
+      }
+    },
+    "/api/v1/auth/login": {
+      "get": {
+        "summary": "Start browser login",
+        "responses": {
+          "302": {
+            "description": "Redirect to Auth authorization endpoint with state and PKCE S256"
+          }
+        },
+        "parameters": [
+          {
+            "name": "returnTo",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "default": "/"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,18 @@
+body {
+  margin: 0;
+  background: #fafbfc;
+  color: #172b41;
+  font-family: system-ui, sans-serif;
+}
+
+header {
+  padding: 2rem max(1.25rem, calc((100vw - 1140px) / 2));
+  background: #172b41;
+  color: #fff;
+}
+
+h1 { margin-top: 0; }
+header a { color: #bfe4ff; }
+nav { display: flex; flex-wrap: wrap; gap: .65rem 1.25rem; }
+nav a[aria-current] { color: #fff; font-weight: 700; text-decoration-thickness: 3px; }
+main > p, noscript { display: block; padding: 1rem; }

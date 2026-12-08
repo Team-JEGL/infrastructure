@@ -1,0 +1,25 @@
+meta {
+  name: Read reward summary
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{rewardUrl}}/api/v1/rewards/me
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{accessToken}}
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("Read reward summary", function () {
+    expect(Number.isInteger(res.getBody().totalExperience)).to.equal(true);
+  });
+}

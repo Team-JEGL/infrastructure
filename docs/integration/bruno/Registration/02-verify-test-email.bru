@@ -1,0 +1,21 @@
+meta {
+  name: Verify test email
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{authUrl}}/api/v1/email-verifications
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "token": "{{verificationToken}}"
+  }
+}
+
+assert {
+  res.status: eq 204
+}

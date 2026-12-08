@@ -1,0 +1,31 @@
+meta {
+  name: Join challenge
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{challengeUrl}}/api/v1/challenges/{{challengeId}}/participations
+  body: none
+  auth: bearer
+}
+
+headers {
+  Idempotency-Key: {{joinKey}}
+}
+
+auth:bearer {
+  token: {{accessToken}}
+}
+
+assert {
+  res.status: eq 201
+}
+
+tests {
+  test("Join challenge", function () {
+    const body = res.getBody();
+    expect(Boolean(body.participationId) && body.status === "ACTIVE").to.equal(true);
+    bru.setVar("participationId", body.participationId);
+  });
+}
