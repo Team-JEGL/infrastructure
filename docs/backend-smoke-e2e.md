@@ -35,30 +35,50 @@
 | 관찰 | 분류 |
 | --- | --- |
 | `POST /api/v1/accounts`가 401 | `BLOCKED [dependency: isolated-environment sign-up 401 task]` |
-| 202 이후 Mailpit 메일 없음, Auth Outbox 미발송 행 있음, Auth 로그에 401/Unauthorized | `BLOCKED [dependency: Auth → Notification service authentication, HTTP 401]` |
+| 202 이후 Mailpit 메일 없음, Auth Outbox 미발송 행 있음, Auth 로그에 `Verification email delivery failed` 경고 있음, Auth와 같은 무인증 `POST /api/v1/emails` 프로브가 Notification에서 401 | `BLOCKED [dependency: Auth → Notification service authentication, HTTP 401]` |
 | 위 외의 가입 응답, 401 근거 없는 메일 미도착, 인증 204 실패, 프로필 미생성 | `FAIL` (제품 결함) |
+
+고정 Auth(`543b4ac`, MN56의 `f341322`도 동일)는 메일 전송 실패를 `RestClientException`으로 잡고 HTTP 상태 없이 경고만 남긴다. 그래서 401은 Auth 로그가 아니라 Auth와 같은 요청(`Idempotency-Key`, JSON 본문, `Authorization` 없음)을 Notification에 직접 보내 확인한다. 프로브 수신자는 `auth-probe@example.test`다.
 
 `BLOCKED`는 종료 코드 3으로 끝나 제품 실패(1)와 구분된다. 의존 작업이 끝나면 같은 명령으로 재실행해 `PASS`를 확인한다.
 
 ## 검증 상태 (2026-12-08)
 
-**확인됨 (이번 세션)**
+**확인됨 — 전체 `--e2e` 실측 (MN56, 2026-12-08T12:22:52Z–12:28:41Z)**
 
-- `shellcheck -x scripts/backend-smoke.sh scripts/backend-smoke-e2e.sh scripts/backend-smoke-e2e-postgres.sh` 통과.
-- `backend-smoke.sh --check-config --e2e`(더미 JAR): E2E 초기화 후 12개 서비스 Compose 격리 검사 통과, 잘못된 옵션은 종료 코드 2.
-- 체크섬을 확인한 Apache Kafka 4.3.1 루프백 단일 노드에서 E2E Kafka 도우미 실측: `content-type` 헤더·키·값이 의도대로 게시됨, DLT 조회가 일치 건수 1·0과 불일치를 구분, DLT 레코드의 키·값 분리, `--timeout-ms` 종료 시 exit 0, `consumer-groups --describe` 열 기준 따라잡음·지연 판정.
-- 가입 분류 로직을 HTTP·SQL·로그 경계 스텁으로 6개 시나리오 실행: 통과 0, 가입 401과 Auth→Notification 401은 3, 그 외는 1.
-- 고정 소스 확인: Reward `CompletionEventReader`는 `content-type: application/cloudevents+json`이 없으면 `InvalidCompletionEvent`(재시도 불가)로 DLT 처리한다. 이전 브랜치의 중복 재생은 헤더 없이 게시했으므로 Reward 쪽 "inbox 1행"은 중복 제거가 아니라 거부로도 성립했다. 이번 변경에서 헤더를 붙이고 DLT 0건을 함께 검사한다.
+- 실행 커밋 `afbbfc84db67bbee9f0a6b8e13ffb493a71fcec3`(이후 커밋은 이 문서만 변경). MN56 로컬 Docker Engine(`unix:///var/run/docker.sock`)에서 `sg docker -c`로 실행. 고유 프로젝트 `backend-smoke-31627eff-…`, 포트 미공개라 실행 중인 MN56 스택(`mn56-test-793c7a58-…`, 127.0.0.1:18080–18086·18443)과 겹치지 않았고, 그 스택은 건드리지 않았다. 종료 후 `backend-smoke` 컨테이너·볼륨 0개.
+- 고정 리비전 JAR를 JDK 25로 새로 빌드. Auth `451e0f5b…`(`543b4ac`). 나머지 5개(`challenge 990506d8…`, `notification 7fcf5d3b…`, `reward d5b24055…`, `user 3b80d187…`, `web-bff 345541ca…`)는 MN56 스택의 JAR와 SHA-256이 같다.
+- 종료 코드 **3**: 핵심 흐름 전부 `PASS`, 가입 `BLOCKED`, 배지 `INCOMPLETE`.
+
+| 사례 | 결과 |
+| --- | --- |
+| BFF 익명 세션, Auth OIDC/PKCE 리다이렉트 | PASS |
+| 참여 → 완료 → 보상, 레벨 2 동기화·알림 | PASS (XP 7·포인트 3, User 2:7) |
+| HTTP 멱등성, 헤더 포함 브로커 중복 재생 | PASS (inbox 1행, 알림 1건, 양쪽 DLT 0건) |
+| Kafka 중단·Outbox 복구 | PASS (XP 14·포인트 6, 복구 알림 1건) |
+| DLT 재시도 불가 이벤트 | PASS (Reward 원본 키·값, Notification `INVALID_EVENT` 포인터, inbox·알림 0건) |
+| DLT 재시도 소진 → 2회 재처리 | PASS (XP 21·포인트 9, inbox 1행, 알림 1건, DLT 1건 유지, User XP 21) |
+| SSE 실시간·`Last-Event-ID` 재접속 | PASS |
+| 배지 | PARTIAL/INCOMPLETE (합성 이벤트로 알림만 확인, Reward `a96278f`에 지급 진입점 없음) |
+| 앱 6개·PostgreSQL 재시작 후 보존 | PASS |
+| 회원가입 | BLOCKED: 가입 202 후 메일 없음, Auth 미발송 Outbox 1행, `Verification email delivery failed` 경고 18건, 무인증 `POST /api/v1/emails` HTTP 401 |
+
+- 재시도 소진 사례에서 `reward_db` 접속을 다시 연 직후 `rewards/me`가 한 번 HTTP 500을 냈다. 커넥션 풀이 회복되는 동안의 응답이며 같은 대기 안의 재시도에서 통과했다(stderr 기록, 판정 영향 없음).
+- 재시작 후 자원(참고): 앱 컨테이너 RAM 214–275 MiB, Kafka 437 MiB, PostgreSQL 120 MiB, DB 5개 각 약 8.2–8.4 MB, Kafka 데이터 1,352 KiB.
+- 같은 날 앞선 실행(커밋 `9af17f0`)도 핵심 흐름은 모두 통과했지만 가입이 `FAIL`(종료 코드 1)로 오분류됐다. 원인은 분류기가 Auth 로그의 `401`을 찾았는데 Auth는 상태 코드를 로그에 남기지 않기 때문이다. 이 결함을 고친 것이 위 실행이다.
+- `shellcheck -x scripts/backend-smoke.sh scripts/backend-smoke-e2e.sh scripts/backend-smoke-e2e-postgres.sh` 통과(ShellCheck 0.11.0). `--check-config --e2e`에서 12개 서비스 Compose 격리 검사 통과.
+- 고정 소스 확인: Reward `CompletionEventReader`는 `content-type: application/cloudevents+json`이 없으면 `InvalidCompletionEvent`(재시도 불가)로 DLT 처리한다. 이전 브랜치의 중복 재생은 헤더 없이 게시했으므로 "inbox 1행"이 중복 제거가 아니라 거부로도 성립했다. 지금은 헤더를 붙이고 DLT 0건도 함께 검사한다.
 
 **미확인**
 
-- 전체 `--e2e` Compose 실행. 현재 계정이 Docker 소켓 그룹에 속하지 않아(`permission denied … /var/run/docker.sock`) 실행하지 못했다. 그룹 부여는 권한 변경이므로 사용자 승인이 필요하다. 따라서 새 DLT 두 사례와 가입 분류는 실제 서비스로 관찰하지 못했다.
-- 이전 브랜치(cez/4a014dfc)의 서비스·Kafka "통과" 관찰은 저장소에 커밋되지 않은 임시 루프백 실행기로 얻었고 그 실행기는 삭제돼 재현할 수 없다. 참고 기록으로만 남기며, 이번 자동화의 통과 근거로 집계하지 않는다.
-- 이전 PostgreSQL 단독 재현(`backend-smoke-e2e-postgres.sh`)은 이번 호스트에 PostgreSQL 서버 바이너리가 없어 재실행하지 않았다.
+- 가입 이후 단계(이메일 인증, 계정 활성화, User 프로필 생성): Auth가 Notification 호출에 서비스 토큰을 붙이지 않는 auth-service 결함 때문에 실행되지 않았다. 수정 후 같은 명령을 다시 돌려 `PASS`가 되는지 확인해야 한다.
+- 실제 배지 지급 경로: Reward에 진입점이 없다.
+- 이전 브랜치(cez/4a014dfc)의 임시 루프백 실행기 관찰: 재현할 수 없어 참고로만 남긴다.
+- PostgreSQL 단독 재현(`backend-smoke-e2e-postgres.sh`): 이 호스트에 PostgreSQL 서버 바이너리가 없어 다시 돌리지 않았다.
 
 ## 실행
 
-Linux의 로컬 Docker 브리지에 접근 가능한 테스트 호스트, Bash, Docker Compose, JDK 25, Git, curl, jq, OpenSSL이 필요하다. 실행 결과를 보존하려면 Bash에서 `pipefail`을 켠다.
+Linux의 로컬 Docker 브리지에 접근 가능한 테스트 호스트, Bash, Docker Compose, JDK 25, Git, curl, jq, OpenSSL이 필요하다. 실행 결과를 보존하려면 Bash에서 `pipefail`을 켠다. 계정이 `docker` 그룹에 속해 있지만 현재 셸에 그룹이 적용되지 않았다면 마지막 두 명령을 `sg docker -c '…'`로 감싼다(권한 변경 아님).
 
 ```bash
 set -o pipefail
