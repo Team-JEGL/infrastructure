@@ -3,14 +3,14 @@ set -euo pipefail
 umask 077
 
 usage() {
-  echo 'Usage: bash scripts/mn56-stack.sh {init STATE BOOT_JAR_DIRECTORY|interface STATE DOCS_COMMIT|check STATE|start STATE|status STATE|measure STATE|stop STATE|reset STATE}'
+  echo 'Usage: bash scripts/mn56-stack.sh {init STATE BOOT_JAR_DIRECTORY|interface STATE DOCS_COMMIT|check STATE|provision STATE|start STATE|status STATE|measure STATE|stop STATE|reset STATE}'
   echo 'Stop preserves volumes. Reset removes containers for this project, networks and volumes, keeping its fixture directory.'
 }
 
 case ${1:-} in
   -h|--help) usage; exit 0 ;;
   init|interface) [[ $# == 3 ]] || { usage >&2; exit 2; } ;;
-  check|start|status|measure|stop|reset) [[ $# == 2 ]] || { usage >&2; exit 2; } ;;
+  check|provision|start|status|measure|stop|reset) [[ $# == 2 ]] || { usage >&2; exit 2; } ;;
   *) usage >&2; exit 2 ;;
 esac
 action=$1
@@ -240,6 +240,7 @@ case $action in
     if [[ -n $kafka_ui_base_path ]]; then start_interface; fi
     measure | tee "$state/stack-after.txt"
     ;;
+  provision) provision_topics ;;
   status) timeout 20 "${compose[@]}" ps -a ;;
   measure) measure ;;
   stop) timeout 90 "${compose[@]}" stop ;;

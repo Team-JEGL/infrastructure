@@ -96,10 +96,15 @@ start() {
 }
 
 start_infra() {
-  local service topics topic
-  local -a topic_names
+  local service
   stack_started=true
   for service in "${infra[@]}"; do start "$service"; done
+  provision_topics
+}
+
+provision_topics() {
+  local topics topic
+  local -a topic_names
   topics=$(jq -r '[.topics[], .deadLetters[] | .name // empty] |
     unique[]' config/kafka/topic-contracts.json)
   readarray -t topic_names <<< "$topics"
