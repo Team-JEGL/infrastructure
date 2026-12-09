@@ -118,3 +118,22 @@ PG_BIN_DIR=/usr/lib/postgresql/18/bin timeout 100 bash scripts/backend-smoke-e2e
 이전 세션(재현 불가 실행기) 기록: 루프백 재시작 직후 Kafka·JVM 4개 합계 RSS는 1,442,616 KiB였다. 프로세스 수명 평균 CPU는 Kafka 15.5%, 앱은 130–160%였다. 이 값은 재기동 시점 측정이며 지속 부하나 컨테이너 한도 측정값과 비교할 수 없다. 파일시스템 사용량은 PostgreSQL 88,120 KiB, Kafka 860 KiB였다. 별도 DB 단독 재현의 PostgreSQL 주 프로세스 RSS는 32,652 KiB, 데이터 디렉터리는 87,760 KiB였다. 전체 Compose의 CPU·RAM·SSD 지표는 Docker 런타임에서 수집해야 한다. E2E 실행기는 재시작 후 컨테이너 CPU·메모리, DB 크기, Kafka 데이터 디렉터리 사용량을 로그에 남긴다.
 
 현행 `.github/workflows/resources.yaml`의 `backend-smoke`는 PR에서 고정 JAR를 빌드하고 30분 제한의 Ubuntu 러너에서 기존 스모크를 실행한다. 동일 워크플로의 `measure` 잡은 서비스 시작·RSS 측정을 별도로 수행한다. 우선 수동 실행 잡에 같은 SHA 목록·로컬 Docker 요구사항을 재사용하고, `--e2e` 로그를 실패 시에도 아티팩트로 보관하는 구성을 제안한다. 종료 코드 3은 "의존·상위 미구현만 남음"이므로 의존 작업 완료 전에는 3을 허용하고 1만 실패로 처리하는 단계 조건을 둔다. 인증 메일과 상품 배지 경로의 수용 기준 충족 뒤 독립 리뷰와 CI 증거를 갖춰 신규 PR 필수 검사로 검토한다. 워크플로 변경, GitHub Actions 실행, PR 병합은 수행하지 않았다.
+
+## 최신 Auth를 사용하는 MN56 실측 실행기
+
+Infrastructure draft #14~#16의 내용을 합친 로컬 체크아웃에서 실행합니다.
+기동된 MN56 테스트 state와 JDK 25, Node.js, jq가 필요합니다.
+기존 부트 JAR 스모크는 고정 리비전을 계속 사용합니다.
+
+```bash
+timeout 220 sg docker -c 'bash scripts/mn56-auth-e2e.sh /absolute/path/to/mn56-state'
+timeout -k 30 650 sg docker -c 'bash scripts/mn56-auth-e2e.sh /absolute/path/to/mn56-state --core'
+```
+
+- Auth는 main에 서비스 토큰 PR #14를 적용한 빌드를 사용합니다. 기존 V6 state를 업그레이드할 때 구버전 Auth를 중지한 뒤 V7, V8 순으로 Flyway를 적용합니다. V7은 기존 outbox 열을 이름 변경합니다.
+- `web-bff` 등록 권한은 `auth.account:register`입니다. 브라우저 테스트에는 `openid,auth.session:manage,user.profile:read,challenge.participation:write,reward:read,notification:read`를 허용합니다. 테스트 리다이렉트는 `https://browser.example.test/api/v1/auth/callback`, 로그아웃 리다이렉트는 `https://browser.example.test/`입니다.
+- Auth의 별도 `svc-auth-service` OAuth 클라이언트에 `notification.email:send`를 부여합니다. 스택 전용 새 RS256 키의 개인 JWK는 로컬 0600 파일로 마운트하고 공개 JWK만 내부 JWKS 서버에 게시합니다. `auth.account.notification-client.jwk`는 마운트한 경로를 가리킵니다. Auth JVM은 스택의 TLS 인증서를 신뢰해야 자기 토큰 엔드포인트에 접속할 수 있습니다. Notification 기본 주소는 `http://notification-service:8080`이며 Auth가 메일 API 경로를 붙입니다.
+- 로그아웃 검사에는 테스트 전용 HTTPS Back-Channel Logout 대상과 실측 가능한 outbox가 필요합니다. MN56에서는 의도적으로 수신 불가한 테스트 경로를 설정해 큐 적재를 관찰했습니다. 세션 폐기와 refresh 거절은 Auth에서 검증됩니다.
+- `--core`는 새로 인증한 계정의 실제 액세스 토큰을 사용합니다. DB에 수동 완료형 게시 챌린지를 구성하고 참여·완료, 보상과 레벨, SSE, HTTP·Kafka 멱등성, Kafka 복구와 DLT 원본 재처리를 확인합니다. Reward에 레벨 2 임계치 7과 Hikari 연결 대기 2초를 적용한 격리 스택에서 사용합니다. 실행 중 Kafka를 재기동하고 Reward DB 연결을 잠시 차단하므로 같은 스택에서 다른 테스트와 동시에 실행하지 않습니다.
+- 게시·별도 진행 API 및 실제 배지 지급 진입점은 서비스가 제공해야 합니다. SSE 테스트에 사용하는 배지 이벤트는 합성입니다. MN56이 사용하는 Web BFF에는 Back-Channel Logout 수신 경로가 없습니다.
+- 결과는 테스트 계정의 상태, Kafka 이벤트, 성공·실패 및 상태 코드만 출력합니다. 로그인과 메일 인증에 쓰는 임시 비밀 파일은 종료 때 제거합니다.

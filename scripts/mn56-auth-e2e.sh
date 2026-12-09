@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+state=$(realpath -- "${1:?Supply a running MN56 state directory}")
+mode=${2:-}
+[[ $# -le 2 && ( -z $mode || $mode == --core ) ]]
+[[ -d $state && -O $state && $(stat -c %a "$state") == 700 ]]
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# shellcheck source=scripts/resource-stack.sh
+source scripts/resource-stack.sh
+# shellcheck source=scripts/backend-smoke-e2e.sh
+source scripts/backend-smoke-e2e.sh
+uuid=$(cat "$state/project-id")
+[[ $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+project="mn56-test-$uuid"
+endpoint=$(cat "$state/docker-endpoint")
+[[ $endpoint == unix:///* && "${DOCKER_HOST:-$endpoint}" == "$endpoint" ]]
+unset DOCKER_CONTEXT COMPOSE_ENV_FILES COMPOSE_PROFILES
+export DOCKER_HOST="$endpoint" RESOURCE_FIXTURES="$state" DATA_SECRET_DIR="$state/data"
+export SEAWEED_S3_CONFIG="$state/seaweed.json" KAFKA_NETWORK_NAME="${project}_kafka"
+KAFKA_CLUSTER_ID=$(cat "$state/kafka-id")
+export KAFKA_CLUSTER_ID
+compose=(docker compose --env-file /dev/null -p "$project" -f compose.yaml -f compose.data.yaml
+  -f compose.mail-storage.yaml -f compose.resources.measure.yaml -f compose.resources.yaml
+  -f compose.backend-smoke.yaml -f compose.mn56.yaml)
+[[ -r $state/.lock && -r $state/web-bff/signing.jwk ]]
+exec 9<>"$state/.lock"
+flock -n 9
+for service in auth-service user-service challenge-service reward-service notification-service web-bff mailpit kafka; do
+  id=$(timeout 10 "${compose[@]}" ps -q "$service")
+  [[ -n $id ]]
+  ids[$service]=$id
+  addresses[$service]=$(timeout 10 docker inspect -f '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$id" |
+    awk 'NF && !found { print; found=1 }')
+done
+curl_args=(--noproxy '*' --silent --show-error --max-time 10)
+issuer=https://auth-service:8443
+redirect=https://browser.example.test/api/v1/auth/callback
+work=$(mktemp -d "$state/auth-e2e.XXXXXX")
+cleanup() {
+  rm -rf -- "$work"
+  rm -f -- "$state/registration.header" "$state/auth-body.json" "$state/auth-status"
+  if [[ $mode == --core ]]; then
+    rm -f -- "$state/bearer.header" "$state/body.json" "$state/sse.events" "$state/sse.headers"
+  fi
+}
+trap cleanup EXIT
+trap 'printf "MN56 Auth E2E failed at line %s\n" "$LINENO" >&2' ERR
+
+auth_call() {
+  curl "${curl_args[@]}" --cacert "$state/auth.cer" --resolve "auth-service:8443:${addresses[auth-service]}" "$@"
+}
+
+token_request() {
+  local grant=$1 output=$2
+  shift 2
+  timeout 20 java scripts/mn56-client-assertion.java "$state/web-bff/signing.jwk" "$issuer" >"$work/assertion"
+  auth_call -o "$output" -w '%{http_code}' "$issuer/oauth2/token" --data "grant_type=$grant" \
+    --data client_id=web-bff --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer \
+    --data-urlencode "client_assertion@$work/assertion" "$@"
+}
+
+jwt_claim() {
+  node -e 'const raw = JSON.parse(require("node:fs").readFileSync(process.argv[1]));
+    const value = JSON.parse(Buffer.from(raw.access_token.split(".")[1], "base64url"))[process.argv[2]];
+    if (typeof value !== "string") process.exit(1); process.stdout.write(value);' "$1" "$2"
+}
+
+account_outbox_count() {
+  [[ $(e2e_sql auth_db -c "SELECT count(*) FROM activation_outbox WHERE account_id='$account' AND published_at IS NOT NULL") == "$1" ]]
+}
+
+delivery_count() {
+  e2e_sql notification_db -c "SELECT count(*) FROM email_request
+    WHERE client_id='svc-auth-service' AND published_at IS NOT NULL"
+}
+
+initial_delivery_count=$(delivery_count)
+email=$(printf 'mn56-auth-e2e-%s@example.test' "$(openssl rand -hex 8)")
+openssl rand -hex 24 | tr -d '\n' >"$work/password"
+[[ $(token_request client_credentials "$work/service.json" --data scope=auth.account:register) == 200 ]]
+jq -er '"Authorization: Bearer " + .access_token' "$work/service.json" >"$state/registration.header"
+e2e_auth_post accounts 202 < <(jq -cn --arg email "$email" --rawfile password "$work/password" '{email:$email,password:$password}')
+account=$(e2e_sql auth_db -c "SELECT id FROM account WHERE email='$email' AND activated_at IS NULL")
+[[ $account =~ ^[0-9a-f-]{36}$ ]]
+e2e_wait 'Mailpit verification message' e2e_mail_token "$email" >"$work/mail-token"
+e2e_wait 'Auth registered outbox published' account_outbox_count 1
+e2e_dlt_count auth.account.events ".type == \"auth.account.registered.v1\" and .data.accountId == \"$account\"" 1
+[[ $(delivery_count) == "$((initial_delivery_count + 1))" ]]
+delivery=$(e2e_sql notification_db -c "SELECT r.delivery_id FROM email_request r
+  JOIN delivery_inbox i ON i.event_id = r.delivery_id WHERE r.client_id='svc-auth-service'
+  AND r.published_at IS NOT NULL AND i.state='SENT' ORDER BY r.created_at DESC LIMIT 1")
+[[ $delivery =~ ^[0-9a-f-]{36}$ ]]
+e2e_dlt_count ops01a.notification.delivery ".deliveryId == \"$delivery\"" 1
+echo 'PASS registration: HTTP 202, pending Auth account, registered and delivery Kafka events, Notification SENT and Mailpit message'
+
+
+e2e_auth_post email-verifications 204 < <(jq -Rn 'input | {token:.}' <"$work/mail-token")
+[[ $(e2e_sql auth_db -c "SELECT activated_at IS NOT NULL FROM account WHERE id='$account'") == t ]]
+e2e_wait 'Auth registered and activated outbox published' account_outbox_count 2
+e2e_dlt_count auth.account.events ".type == \"auth.account.activated.v1\" and .data.accountId == \"$account\"" 1
+echo 'PASS verification: HTTP 204, activated Auth account and activated Kafka event'
+e2e_wait 'User profile projected from activation' e2e_profile "$account" '1:0'
+echo 'PASS profile: User row level=1 XP=0 for the activated account'
+
+verifier=$(openssl rand -hex 32)
+challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '/+' '_-' | tr -d '=')
+auth_call -c "$work/cookies" -b "$work/cookies" -o /dev/null -G "$issuer/oauth2/authorize" \
+  --data response_type=code --data client_id=web-bff --data-urlencode "redirect_uri=$redirect" \
+  --data-urlencode "scope=openid auth.session:manage user.profile:read challenge.participation:write reward:read notification:read" \
+  --data "code_challenge=$challenge" --data code_challenge_method=S256 --data state=mn56-e2e
+auth_call -c "$work/cookies" -b "$work/cookies" --fail "$issuer/login" >"$work/login.html"
+sed -n 's/.*name="_csrf"[^>]*value="\([^"]*\)".*/\1/p' "$work/login.html" | tr -d '\n' >"$work/csrf"
+[[ -s $work/csrf ]]
+[[ $(auth_call -c "$work/cookies" -b "$work/cookies" -o /dev/null -w '%{http_code}' "$issuer/login" \
+  --data-urlencode "username=$email" --data-urlencode "password@$work/password" --data-urlencode "_csrf@$work/csrf") == 302 ]]
+auth_call -b "$work/cookies" -D "$work/authorization.headers" -o /dev/null -G "$issuer/oauth2/authorize" \
+  --data response_type=code --data client_id=web-bff --data-urlencode "redirect_uri=$redirect" \
+  --data-urlencode "scope=openid auth.session:manage user.profile:read challenge.participation:write reward:read notification:read" \
+  --data "code_challenge=$challenge" --data code_challenge_method=S256 --data state=mn56-e2e
+node - "$work/authorization.headers" "$redirect" >"$work/code" <<'JS'
+const location = require("node:fs").readFileSync(process.argv[2], "utf8").match(/^location: (.+)\r?$/im);
+const url = new URL(location?.[1].trim());
+const code = url.searchParams.get("code");
+if (url.origin + url.pathname !== process.argv[3] || url.searchParams.get("state") !== "mn56-e2e" || !code) process.exit(1);
+process.stdout.write(code);
+JS
+status=$(token_request authorization_code "$work/login.json" --data-urlencode "code@$work/code" \
+  --data-urlencode "redirect_uri=$redirect" --data "code_verifier=$verifier")
+if [[ $status != 200 ]]; then
+  error=$(jq -r '.error // "unknown" | select(test("^[a-z_]+$"))' "$work/login.json" 2>/dev/null || true)
+  parameter=$(jq -r '.error_description // "" | capture("Parameter: (?<name>[a-z_]+)$") | .name'     "$work/login.json" 2>/dev/null || true)
+  printf 'Auth authorization_code exchange HTTP %s (%s, parameter=%s)\n' "$status" "${error:-unknown}" "${parameter:-unknown}" >&2
+  exit 1
+fi
+[[ $(jwt_claim "$work/login.json" sub) == "$account" ]]
+sid=$(jwt_claim "$work/login.json" sid)
+[[ $sid =~ ^[0-9a-f-]{36}$ ]]
+jq -jer '.refresh_token' "$work/login.json" >"$work/refresh"
+[[ $(token_request refresh_token "$work/rotated.json" --data-urlencode "refresh_token@$work/refresh") == 200 ]]
+[[ $(jwt_claim "$work/rotated.json" sid) == "$sid" ]]
+jq -jer '.refresh_token' "$work/rotated.json" >"$work/rotated"
+if cmp -s "$work/refresh" "$work/rotated"; then
+  echo 'Refresh token did not rotate' >&2
+  exit 1
+fi
+[[ $(e2e_sql auth_db -c "SELECT count(*) FROM oauth2_authorization WHERE session_id='$sid' AND NOT session_revoked") == 1 ]]
+echo 'PASS login: browser form, PKCE code, private_key_jwt exchange, refresh rotation and active Auth session'
+
+if [[ $mode == --core ]]; then
+  jq -er '"Authorization: Bearer " + .access_token' "$work/rotated.json" >"$state/bearer.header"
+  e2e_core "$account"
+fi
+
+if ! jq -jer '.id_token // empty' "$work/rotated.json" >"$work/id-token"; then
+  jq -jer '.id_token' "$work/login.json" >"$work/id-token"
+fi
+status=$(auth_call -b "$work/cookies" -o "$work/logout-body" -w '%{http_code}' -G "$issuer/connect/logout" \
+  --data-urlencode "id_token_hint@$work/id-token" --data-urlencode 'post_logout_redirect_uri=https://browser.example.test/')
+if [[ $status != 302 ]]; then
+  printf 'Auth OP logout HTTP %s\n' "$status" >&2
+  exit 1
+fi
+[[ $(token_request refresh_token "$work/rejected.json" --data-urlencode "refresh_token@$work/rotated") == 400 ]]
+jq -e '.error == "invalid_grant"' "$work/rejected.json" >/dev/null
+[[ $(e2e_sql auth_db -c "SELECT session_revoked FROM oauth2_authorization WHERE session_id='$sid'") == t ]]
+[[ $(e2e_sql auth_db -c "SELECT count(*) FROM backchannel_logout_outbox WHERE session_id='$sid' AND client_id='web-bff'") == 1 ]]
+echo 'PASS logout: Auth session revoked, rotated refresh rejected and back-channel logout queued'
