@@ -64,7 +64,7 @@ tests {
         const body = res.getBody();
         const etag = res.getHeader("etag") || "";
         const validSubject = typeof subject === "string"
-          && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(subject);
+          && /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(subject);
         const validTag = /^"[0-9a-f-]{36}-[0-9]+"$/.test(etag)
           && etag.startsWith('"' + body?.userId + '-');
         expect(Boolean(validSubject && body?.userId === subject.toLowerCase() && validTag)).to.equal(true);
