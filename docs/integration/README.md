@@ -19,9 +19,9 @@ Swagger UI는 테스트에 사용하는 API 부분집합을 보여 줍니다. �
 
 ## Bruno 사용 순서
 
-1. Bruno에서 컬렉션을 열고 `MN56` 환경을 선택합니다. 기본 URL은 의도적으로 연결되지 않는 루프백을 가리킵니다. 내부 URL은 로컬 사본에서 설정합니다. `testPassword`, `verificationToken`, `accessToken`은 Bruno의 Secret 변수에 입력합니다. 등록은 합성 이메일과 일회용 테스트 비밀번호를 사용합니다.
+1. Bruno에서 컬렉션을 열고 `MN56` 환경을 선택합니다. 기본 URL은 의도적으로 연결되지 않는 루프백을 가리킵니다. 내부 URL은 로컬 사본에서 설정합니다. `testPassword`, `verificationToken`, `registrationAccessToken`, `accessToken`은 Bruno의 Secret 변수에 입력합니다. 등록은 합성 이메일과 일회용 테스트 비밀번호를 사용합니다.
 2. 깨끗한 쿠키 세션에서 `Connectivity` 순서대로 실행합니다. OIDC discovery, 공개 챌린지 조회, 익명 BFF 세션, PKCE를 포함한 로그인 리다이렉트를 확인합니다. 로그인 완료는 승인된 HTTPS BFF 오리진에서 브라우저로 수행합니다.
-3. `Registration`의 등록 요청을 실행하고 승인된 내부 Mailpit에서 합성 이메일을 찾습니다. 인증 링크의 `token` 값만 Secret 변수에 입력하고 인증 요청을 실행합니다. Auth의 메일 전송과 Notification의 서비스 인증 연동이 되어 있어야 인증 메일이 도착합니다. 기존 스모크 고정 리비전의 제약은 [백엔드 스모크 문서](../backend-smoke.md)를 참고하세요.
+3. MN56 OAuth 클라이언트 `web-bff`가 `private_key_jwt`로 받은 `auth.account:register` 서비스 토큰을 `registrationAccessToken`에 입력합니다. 등록 및 이메일 인증 요청에 이 변수를 사용합니다. `Registration`의 등록 요청을 실행하고 승인된 내부 Mailpit에서 합성 이메일을 찾습니다. 인증 링크의 `token` 값만 Secret 변수에 입력하고 인증 요청을 실행합니다. Auth의 메일 전송과 Notification의 서비스 인증 연동이 되어 있어야 인증 메일이 도착합니다. 기존 스모크 고정 리비전의 제약은 [백엔드 스모크 문서](../backend-smoke.md)를 참고하세요.
 4. 가입한 계정의 테스트 사용자 액세스 토큰을 승인된 내부 OIDC 테스트 클라이언트 또는 환경 태스크가 제공하는 절차로 발급받습니다. BFF 세션 쿠키와 구분하여 `accessToken`에 넣습니다. `Read own profile`은 `user.profile:read` 권한이 필요합니다. 이메일 인증 요청이 204를 받은 시각부터 약 26초 동안 `404 USER_PROFILE_NOT_FOUND`이면 1초 간격으로 최대 9회 재조회합니다. 인증 직후 같은 Bruno 실행에서 조회해야 이 재시도 창이 적용되며, 창 밖의 404나 다른 오류는 즉시 실패합니다. 최종 200에서는 `userId`가 액세스 토큰의 JWT `sub`(UUIDv7)와 같고 ETag가 `"<userId>-<revision>"` 형식인지 확인합니다. 토큰과 클레임 원문은 출력하지 않습니다.
 5. `Challenge completion`은 게시된 수동 완료형 테스트 챌린지와 `challenge.participation:write`, `reward:read`, `notification:read` 권한의 테스트 사용자가 필요합니다. 환경이 제공한 `challengeId` 및 서로 다른 UUIDv7 `joinKey`, `completionKey`를 입력합니다. 같은 Bruno 세션에서 참여, 완료, 재호출 순으로 실행하면 응답 ID가 런타임 변수로 전달됩니다. 완료 재호출에는 완료 키를 그대로 유지합니다. 새 흐름에는 새 픽스처와 키를 준비합니다.
 6. 소비가 끝난 뒤 보상과 알림 조회를 반복합니다. 컬렉션은 HTTP 상태와 응답 형태를 확인합니다. 실제 검증에서는 실행 전후의 보상 차이가 픽스처 지급량과 일치하며, 해당 합성 챌린지의 `CHALLENGE_COMPLETED` 알림이 한 건인지 확인합니다. 브로커 확인은 [Kafka UI 검증 절차](verification/kafka-ui.md)를 따릅니다.

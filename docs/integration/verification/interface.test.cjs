@@ -48,7 +48,7 @@ test("each navigation link selects its local Swagger spec, with an allowlisted f
   }
 });
 
-test("Bruno requests match documented paths, methods and user auth", () => {
+test("Bruno requests match documented paths, methods and auth", () => {
   const bruno = path.join(integration, "bruno");
   const specs = new Map(services.map((service) => [
     service === "web-bff" ? "bff" : service,
@@ -65,7 +65,9 @@ test("Bruno requests match documented paths, methods and user auth", () => {
     assert.ok(operation, file);
     assert.equal(content.includes("  auth: bearer"), Boolean(operation.security), file);
     if (operation.security) {
-      assert.match(content, /token: \{\{accessToken\}\}/, file);
+      const token = operation.security.some((scheme) => Object.hasOwn(scheme, "serviceBearer"))
+        ? "registrationAccessToken" : "accessToken";
+      assert.ok(content.includes(`token: {{${token}}}`), file);
     }
     const statuses = [
       ...Array.from(content.matchAll(/res\.status: eq (\d{3})/g), ([, status]) => status),

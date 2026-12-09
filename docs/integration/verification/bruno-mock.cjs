@@ -13,6 +13,7 @@ const completionId = "01900000-0000-7000-8000-000000000012";
 const testEmail = "integration@example.invalid";
 const testPassword = randomUUID();
 const verificationToken = randomUUID();
+const registrationAccessToken = randomUUID();
 const userId = "01900000-0000-7000-8000-0000000000aa";
 // Unsigned synthetic JWT: the collection only decodes the subject; the mock checks the bearer value.
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -46,6 +47,7 @@ const server = http.createServer(async (req, res) => {
     assert.ok(Object.hasOwn(routes, route));
     visits.push(route);
     if (route.includes("/accounts") || route.includes("/email-verifications")) {
+      assert.ok(req.headers.authorization === `Bearer ${registrationAccessToken}`);
       let raw = "";
       for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw);
@@ -96,7 +98,7 @@ async function main() {
     const vars = {
       authUrl: origin, challengeUrl: origin, bffUrl: origin, userUrl: origin,
       rewardUrl: origin, notificationUrl: origin, testEmail, testPassword,
-      verificationToken, accessToken, challengeId, joinKey, completionKey,
+      verificationToken, registrationAccessToken, accessToken, challengeId, joinKey, completionKey,
     };
     await fs.writeFile(env, "vars {\n" + Object.entries(vars).map(([key, value]) =>
       `  ${key}: ${value}`).join("\n") + "\n}\n", { mode: 0o600 });

@@ -7,7 +7,11 @@ meta {
 post {
   url: {{authUrl}}/api/v1/email-verifications
   body: json
-  auth: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{registrationAccessToken}}
 }
 
 body:json {
