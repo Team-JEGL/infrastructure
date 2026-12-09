@@ -23,7 +23,7 @@
 | 브로커 중복 재생 | 실제 Outbox 이벤트를 같은 키·ID·`content-type` 헤더로 재게시. 두 그룹이 끝까지 소비한 뒤 Reward inbox 1행, 알림 1건, 잔액 불변, **양쪽 DLT에 해당 이벤트 0건** |
 | Kafka 장애·Outbox 복구 | Kafka 중단 중 완료 성공·`published_at` NULL·잔액 불변 → 재기동 뒤 발행, XP 14·포인트 6, 복구 알림 1건 |
 | DLT: 재시도 불가 이벤트 | `userId`가 잘못된 완료 이벤트 게시. Reward는 원본 키·값을 `challenge.participation.events.reward-service.dlt`로, Notification은 `INVALID_EVENT` 포인터(토픽·오프셋·eventId)를 `ops01a.notification.dlt`로 보내고 두 그룹 모두 다음 오프셋으로 진행. inbox·알림 0건, 잔액 불변 |
-| DLT: 재시도 소진 → 재처리 → 멱등성 | `reward_db` 접속 차단 중 세 번째 완료. Reward가 3회 시도 후 DLT 기록(Notification은 정상 알림). 차단 해제 뒤 잔액 불변 확인, DLT 레코드 키·값이 Outbox 원본과 일치함을 확인한 뒤 원 토픽으로 2회 재게시. XP 21·포인트 9, inbox 1행, 알림 1건, DLT 레코드 1건 유지, User XP 21 |
+| DLT: 재시도 소진 → 재처리 → 멱등성 | `reward_db` 접속 차단 중 세 번째 완료. Reward가 최초 처리와 재시도 2회, 총 3회 시도 후 DLT 기록(Notification은 정상 알림). 차단 해제 뒤 잔액 불변 확인, DLT 레코드 키·값이 Outbox 원본과 일치함을 확인한 뒤 원 토픽으로 2회 재게시. XP 21·포인트 9, inbox 1행, 알림 1건, DLT 레코드 1건 유지, User XP 21 |
 | 배지 지급 → 알림, SSE | 계약 형식의 합성 `badge.award.granted.v1`로 알림 생성, SSE 실시간 `notification.created` ID 일치, `Last-Event-ID` 재접속 재생. 실제 지급 진입점은 `INCOMPLETE` |
 | 서비스 재시작·데이터 보존 | 앱 6개·PostgreSQL 재시작 전후 보상 요약·원장·알림 스냅샷 동일, 완료 재요청 ID 유지, User 레벨 2·XP 21 |
 | 회원가입 → 이메일 인증 → 프로필 | 아래 의존 관계 참조. 마지막에 실행하며 결과를 `PASS`/`BLOCKED`/`FAIL`로 분류 |
