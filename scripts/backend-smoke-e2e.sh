@@ -28,7 +28,10 @@ e2e_sql() {
 e2e_wait() {
   local description=$1 deadline=$((SECONDS + ${e2e_wait_seconds:-90}))
   shift
-  until "$@"; do
+  local status
+  while true; do
+    if "$@"; then return 0; else status=$?; fi
+    if (( status == 2 )); then return 2; fi
     if (( SECONDS >= deadline )); then
       printf 'Timed out: %s\n' "$description" >&2
       return 1
@@ -51,19 +54,19 @@ e2e_api() {
 }
 
 e2e_seed() {
-  e2e_sql user_db -c "INSERT INTO profile
+  if [[ ${1:-} == seed-profile ]]; then
+    e2e_sql user_db -c "INSERT INTO profile
     (user_id, locale, time_zone, level, total_experience, created_at, updated_at)
     VALUES ('$test_user', 'en', 'UTC', 1, 0, now(), now())"
-  e2e_sql challenge_db <<'SQL'
+  fi
+  e2e_sql challenge_db -v first="$first" -v second="$second" -v third="$third" <<'SQL'
 INSERT INTO challenge (id, version, definition, status, created_at, updated_at)
 SELECT id, 1, '{
   "title":"Integration E2E","description":"","type":"COMPLETION","participationMode":"MANUAL",
   "progressMode":"MANUAL","period":{"kind":"ALWAYS","startsAt":null,"endsAt":null},
   "target":null,"rewards":[{"kind":"EXPERIENCE","amount":7},{"kind":"POINT","amount":3}]
 }', 'PUBLISHED', now(), now()
-FROM (VALUES ('01900000-0000-7000-8000-000000000010'::uuid),
-             ('01900000-0000-7000-8000-000000000020'::uuid),
-             ('01900000-0000-7000-8000-000000000050'::uuid)) AS fixture(id);
+FROM (VALUES (:'first'::uuid), (:'second'::uuid), (:'third'::uuid)) AS fixture(id);
 SQL
 }
 
@@ -111,24 +114,49 @@ e2e_publish() {
       --command-property request.timeout.ms=10000
 }
 
-# Print "key<TAB>value" for every record of a dead-letter topic whose JSON value
-# matches the jq filter. Records are read from the beginning with a throwaway group.
+# Read a bounded snapshot of each DLT partition. The console consumer can
+# return success after a timeout, so also verify the number of records read.
 e2e_dlt_records() {
-  local topic=$1 filter=$2 line key value
-  e2e_kafka console-consumer --topic "$topic" --from-beginning --timeout-ms 8000 \
-    --formatter-property print.key=true --formatter-property 'key.separator=|' 2>/dev/null |
-    while IFS= read -r line; do
-      key=${line%%|*}
-      value=${line#*|}
-      if jq -e "$filter" <<<"$value" >/dev/null 2>&1; then
-        printf '%s\t%s\n' "$key" "$value"
-      fi
-    done
+  local topic=$1 filter=$2 earliest latest row partition offset count records line key value
+  local -A starts=()
+  earliest=$(e2e_kafka get-offsets --topic "$topic" --time earliest) || return 2
+  latest=$(e2e_kafka get-offsets --topic "$topic" --time latest) || return 2
+  [[ -n $earliest && -n $latest ]] || return 2
+  while IFS=: read -r row partition offset; do
+    [[ $row == "$topic" && $partition =~ ^[0-9]+$ && $offset =~ ^[0-9]+$ ]] || return 2
+    starts[$partition]=$offset
+  done <<<"$earliest"
+  while IFS=: read -r row partition offset; do
+    [[ $row == "$topic" && $partition =~ ^[0-9]+$ && $offset =~ ^[0-9]+$ ]] || return 2
+    [[ -v starts[$partition] ]] || return 2
+    count=$((offset - starts[partition]))
+    (( count >= 0 )) || return 2
+    if (( count > 0 )); then
+      records=$(e2e_kafka console-consumer --topic "$topic" --partition "$partition" \
+        --offset "${starts[$partition]}" --max-messages "$count" --timeout-ms 8000 \
+        --formatter-property print.key=true --formatter-property 'key.separator=|' </dev/null) || return 2
+      [[ -n $records && $(wc -l <<<"$records") == "$count" ]] || return 2
+      while IFS= read -r line; do
+        key=${line%%|*}
+        value=${line#*|}
+        if jq -e "$filter" <<<"$value" >/dev/null 2>&1; then
+          printf '%s\t%s\n' "$key" "$value"
+        fi
+      done <<<"$records"
+    fi
+    unset 'starts[$partition]'
+  done <<<"$latest"
+  [[ ${#starts[@]} == 0 ]] || return 2
 }
 
 e2e_dlt_count() {
-  local topic=$1 filter=$2 expected=$3
-  [[ $(e2e_dlt_records "$topic" "$filter" | grep -c .) == "$expected" ]]
+  local topic=$1 filter=$2 expected=$3 records count=0
+  if ! records=$(e2e_dlt_records "$topic" "$filter"); then
+    printf 'DLT lookup failed: %s\n' "$topic" >&2
+    return 2
+  fi
+  if [[ -n $records ]]; then count=$(wc -l <<<"$records"); fi
+  [[ $count == "$expected" ]]
 }
 
 e2e_caught_up() {
@@ -163,7 +191,8 @@ e2e_duplicate() {
 
 # Non-retryable poison record: both consumers must dead-letter it and keep consuming.
 e2e_poison() {
-  local poison=01900000-0000-7000-8000-000000000060 record
+  local poison record dead
+  poison=$(e2e_uuid)
   record=$(e2e_sql challenge_db -c "SELECT payload FROM completion_outbox WHERE participation_id = '$participation'")
   record=$(jq -c --arg id "$poison" '.id = $id | .data.userId = "not-a-uuid"' <<<"$record")
   e2e_publish challenge.participation.events "$participation" "$record"
@@ -171,7 +200,8 @@ e2e_poison() {
   e2e_wait 'Notification group passed the poison record' e2e_caught_up ops01a-notification.web
   e2e_wait 'Reward DLT copy of the poison record' \
     e2e_dlt_count "$reward_dlt" ".id == \"$poison\" and .data.userId == \"not-a-uuid\"" 1
-  [[ $(e2e_dlt_records "$reward_dlt" ".id == \"$poison\"" | cut -f1) == "$participation" ]]
+  dead=$(e2e_dlt_records "$reward_dlt" ".id == \"$poison\"")
+  [[ ${dead%%$'\t'*} == "$participation" ]]
   e2e_wait 'Notification DLT pointer for the poison record' e2e_dlt_count "$notification_dlt" \
     ".eventId == \"$poison\" and .reason == \"INVALID_EVENT\" and .topic == \"challenge.participation.events\"" 1
   [[ $(e2e_sql reward_db -c "SELECT count(*) FROM reward_inbox WHERE event_id = '$poison'") == 0 ]]
@@ -191,9 +221,9 @@ e2e_reward_db() {
 # Retryable failure: Reward exhausts its retries while reward_db refuses connections,
 # then an operator replays the dead-lettered record. A second replay must be a no-op.
 e2e_dead_letter_replay() {
-  local third=01900000-0000-7000-8000-000000000050 record event_id dead key value replay
+  local record event_id dead key value replay
   e2e_reward_db false
-  if ! e2e_complete "$third" 01900000-0000-7000-8000-000000000051 01900000-0000-7000-8000-000000000052; then
+  if ! e2e_complete "$third" "$join_third" "$complete_third"; then
     e2e_reward_db true
     return 1
   fi
@@ -254,9 +284,10 @@ e2e_stream_received() {
 }
 
 e2e_badge_and_sse() {
-  local event=01900000-0000-7000-8000-000000000030
-  local award=01900000-0000-7000-8000-000000000031
-  local badge=01900000-0000-7000-8000-000000000032
+  local event award badge
+  event=$(e2e_uuid)
+  award=$(e2e_uuid)
+  badge=$(e2e_uuid)
   local payload notification_id stream_pid rc=0
   payload=$(jq -cn --arg id "$event" --arg award "$award" --arg badge "$badge" --arg user "$test_user" \
     --arg now "$(date -u +%FT%TZ)" '{
