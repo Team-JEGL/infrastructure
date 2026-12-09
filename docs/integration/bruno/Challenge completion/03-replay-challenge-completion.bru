@@ -1,0 +1,29 @@
+meta {
+  name: Replay challenge completion
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{challengeUrl}}/api/v1/participations/{{participationId}}/completions
+  body: none
+  auth: bearer
+}
+
+headers {
+  Idempotency-Key: {{completionKey}}
+}
+
+auth:bearer {
+  token: {{accessToken}}
+}
+
+assert {
+  res.status: eq 201
+}
+
+tests {
+  test("Replay challenge completion", function () {
+    expect(Boolean(bru.getVar("completionId")) && res.getBody().completionId === bru.getVar("completionId")).to.equal(true);
+  });
+}

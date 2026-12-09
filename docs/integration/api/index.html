@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Common Platform 통합 API</title>
+  <link rel="stylesheet" href="./swagger-ui/swagger-ui.css">
+  <link rel="stylesheet" href="./page.css">
+  <script defer src="./swagger-ui/swagger-ui-bundle.js"></script>
+  <script defer src="./page.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Common Platform 통합 API</h1>
+    <p>MN56 격리 테스트 환경 · 서비스별 테스트 API 명세</p>
+    <nav aria-label="서비스별 Swagger UI">
+      <a href="?service=auth">Auth</a>
+      <a href="?service=user">User</a>
+      <a href="?service=challenge">Challenge</a>
+      <a href="?service=reward">Reward</a>
+      <a href="?service=notification">Notification</a>
+      <a href="?service=web-bff">Web BFF</a>
+    </nav>
+    <p><a href="../kafka-ui/">Kafka UI</a> · <a id="spec" href="./openapi/auth.json">OpenAPI JSON</a></p>
+    <p>API 호출은 저장소의 <code>docs/integration/bruno/</code> 컬렉션에서 실행하세요.</p>
+  </header>
+  <main id="swagger-ui" aria-label="선택한 서비스의 API 명세">
+    <p>Swagger UI를 초기화하는 중입니다.</p>
+  </main>
+  <noscript>Swagger UI를 보려면 JavaScript를 사용 설정하세요. 서비스별 OpenAPI JSON은 openapi/ 경로에서 제공됩니다.</noscript>
+</body>
+</html>

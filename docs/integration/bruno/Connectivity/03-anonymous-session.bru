@@ -1,0 +1,22 @@
+meta {
+  name: Anonymous session
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{bffUrl}}/api/v1/session
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("Anonymous session", function () {
+    expect(res.getBody().authenticated).to.equal(false);
+    expect(Boolean(res.getBody().csrfToken)).to.equal(true);
+  });
+}
