@@ -2,6 +2,8 @@
 
 MN56 로컬 Docker Engine에서 백엔드 6개와 Kafka·Kafka UI·PostgreSQL·Redis·SeaweedFS·Mailpit을 UUID Compose 프로젝트로 실행합니다. 공개 포트는 모두 `127.0.0.1`에만 바인딩하고, PostgreSQL과 Redis는 내부 데이터 네트워크에만 연결합니다. 운영 환경이나 다른 Compose 프로젝트의 리소스는 사용하지 않습니다.
 
+> **동시 실행 1세트·정리·방치 감지·모니터링.** 테스트 환경은 호스트당 한 세트만 기동할 수 있습니다. 모든 컨테이너에는 소유 label(`jegl.*`)과 swap 금지(`memswap_limit`)가 붙습니다. 일회성 실행은 `scripts/mn56-test-run.sh`, 방치 세트 점검은 `scripts/mn56-test-janitor.sh`, 메모리 측정은 `scripts/mn56-test-usage.sh`를 사용하세요. 자세한 내용은 [테스트 환경 가드](mn56-test-guard.md)를 참고하세요.
+
 ## 재현
 
 JDK 25, Docker Engine 28 이상과 `!reset`을 지원하는 Compose, Git, OpenSSL, curl, jq가 필요합니다. [MN56 리비전 목록](../scripts/mn56-revisions.tsv)은 backend-smoke 목록과 같고, Auth만 PR #13(Auth→Notification 메일 페이로드 정렬)이 반영된 `f341322`를 사용합니다.

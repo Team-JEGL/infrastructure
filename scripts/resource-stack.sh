@@ -16,6 +16,7 @@ stack_init() {
   trap stack_cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  trap 'exit 129' HUP
 }
 
 stack_cleanup() {
@@ -98,6 +99,9 @@ start() {
 
 start_infra() {
   local service
+  # shellcheck source=scripts/mn56-test-guard.sh
+  source scripts/mn56-test-guard.sh
+  guard_begin oneshot "$project"
   stack_started=true
   for service in "${infra[@]}"; do start "$service"; done
   provision_topics

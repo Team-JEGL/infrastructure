@@ -1,0 +1,12 @@
+# Example only; see mn56-test-janitor.service.example. Enable after approval:
+#   systemctl --user daemon-reload && systemctl --user enable --now mn56-test-janitor.timer
+[Unit]
+Description=Hourly report of abandoned MN56 integration test environments
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

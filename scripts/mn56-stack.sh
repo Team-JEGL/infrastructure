@@ -100,6 +100,15 @@ if [[ -d $state/interface ]]; then
   kafka_ui_base_path=/integration/kafka-ui
 fi
 
+# One test environment per host, owner labels and cleanup: docs/mn56-test-guard.md
+# shellcheck source=scripts/mn56-test-guard.sh
+source scripts/mn56-test-guard.sh
+case $action in
+  start|interface) guard_action=$action; guard_begin long "$project"; guard_traps ;;
+  init|check) ;;
+  *) guard_reuse ;;
+esac
+
 check_config() {
   timeout 20 "${compose[@]}" config --format json |
     jq -e --arg project "$project" --argjson services "$service_count" --argjson ports "$port_count" '
