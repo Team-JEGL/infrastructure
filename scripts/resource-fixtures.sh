@@ -4,7 +4,11 @@ set -euo pipefail
 jars=${1:?Supply the bootJar directory}
 work=${2:?Supply a temporary fixtures directory}
 mode=${3:-measurement}
-[[ $mode == measurement || $mode == smoke ]]
+case $mode in
+  measurement|smoke) tls_days=2; auth_san=dns:auth-service ;;
+  mn56) tls_days=30; auth_san=dns:auth-service,ip:127.0.0.1 ;;
+  *) echo "Unknown fixture mode: $mode" >&2; exit 2 ;;
+esac
 cd "$work"
 mkdir data auth-service user-service challenge-service reward-service notification-service web-bff
 
@@ -26,8 +30,8 @@ jq -n --arg key "$storage_key" --arg secret "$storage_secret" '{
 
 export FIXTURE_STORE_PASSWORD
 FIXTURE_STORE_PASSWORD=$(openssl rand -hex 24)
-keytool -genkeypair -alias auth -keyalg RSA -keysize 2048 -validity 2 \
-  -dname CN=auth-service -ext SAN=dns:auth-service -storetype PKCS12 \
+keytool -genkeypair -alias auth -keyalg RSA -keysize 2048 -validity "$tls_days" \
+  -dname CN=auth-service -ext "SAN=$auth_san" -storetype PKCS12 \
   -keystore auth-service/tls.p12 -storepass:env FIXTURE_STORE_PASSWORD
 keytool -exportcert -alias auth -keystore auth-service/tls.p12 \
   -storepass:env FIXTURE_STORE_PASSWORD -rfc -file auth.cer
@@ -99,6 +103,16 @@ JAVA
 timeout 30 java SigningKey.java "$mode"
 
 issuer=https://auth-service:8443
+client_jwks=https://browser.example.test/jwks
+if [[ $mode == mn56 ]]; then
+  # Test-only web-bff client: Auth reads its public key from a network-local JWKS.
+  mkdir oauth-client
+  jq -ce '{keys: [del(.d) | select(.kid == "web-bff" and .n and .e)]} | select(.keys | length == 1)' \
+    web-bff/signing.jwk >oauth-client/jwks.json
+  chmod 0755 oauth-client
+  chmod 0644 oauth-client/jwks.json
+  client_jwks=http://oauth-client-jwks/jwks.json
+fi
 for service in auth-service user-service challenge-service reward-service notification-service web-bff; do
   cp "$jars/$service.jar" "$service/app.jar"
   if [[ $service != web-bff ]]; then
@@ -119,7 +133,7 @@ server.ssl.key-store-password=$FIXTURE_STORE_PASSWORD
 auth.oauth.issuer=$issuer
 auth.oauth.signing-jwk=/fixtures/signing.jwk
 auth.oauth.clients[0].id=web-bff
-auth.oauth.clients[0].jwks-uri=https://browser.example.test/jwks
+auth.oauth.clients[0].jwks-uri=$client_jwks
 auth.oauth.clients[0].redirect-uri=https://browser.example.test/api/v1/auth/callback
 auth.oauth.clients[0].user-scopes=openid,auth.session:manage
 auth.account.minimum-password-length=12
@@ -131,6 +145,10 @@ auth.account.verification-page=https://browser.example.test/verify
 auth.account.notification-timeout=2s
 auth.account.verification-outbox-key=$(openssl rand -base64 32)
 PROPERTIES
+if [[ $mode == mn56 ]]; then
+  # Auth allows auth.account:register only for the web-bff client credentials grant.
+  echo 'auth.oauth.clients[0].service-scopes=auth.account:register' >>auth-service/application.properties
+fi
 
 cat >>user-service/application.properties <<PROPERTIES
 spring.security.oauth2.resourceserver.jwt.issuer-uri=$issuer

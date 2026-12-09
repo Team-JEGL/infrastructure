@@ -1,0 +1,31 @@
+meta {
+  name: Complete challenge
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{challengeUrl}}/api/v1/participations/{{participationId}}/completions
+  body: none
+  auth: bearer
+}
+
+headers {
+  Idempotency-Key: {{completionKey}}
+}
+
+auth:bearer {
+  token: {{accessToken}}
+}
+
+assert {
+  res.status: eq 201
+}
+
+tests {
+  test("Complete challenge", function () {
+    const body = res.getBody();
+    expect(Boolean(body.completionId) && body.completionSequence === 1).to.equal(true);
+    bru.setVar("completionId", body.completionId);
+  });
+}

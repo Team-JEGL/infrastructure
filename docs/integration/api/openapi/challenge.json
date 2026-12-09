@@ -1,0 +1,107 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Challenge",
+    "version": "1.0.0",
+    "description": "MN56 통합 테스트 요청에 사용하는 명세입니다. 실제 호출은 Bruno 컬렉션을 사용하세요."
+  },
+  "paths": {
+    "/api/v1/challenges": {
+      "get": {
+        "summary": "List published challenges",
+        "responses": {
+          "200": {
+            "description": "List published challenges"
+          }
+        }
+      }
+    },
+    "/api/v1/challenges/{challengeId}/participations": {
+      "post": {
+        "summary": "Join challenge",
+        "responses": {
+          "201": {
+            "description": "Join challenge"
+          },
+          "401": {
+            "description": "User access token missing or invalid"
+          }
+        },
+        "description": "Use a published manual challenge and a UUIDv7 idempotency key.",
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "challengeId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/participations/{participationId}/completions": {
+      "post": {
+        "summary": "Complete challenge",
+        "responses": {
+          "201": {
+            "description": "Replay challenge completion"
+          },
+          "401": {
+            "description": "User access token missing or invalid"
+          }
+        },
+        "security": [
+          {
+            "userBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "participationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "description": "Repeat with the same UUIDv7 idempotency key to retrieve the same completion."
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "userBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    }
+  }
+}

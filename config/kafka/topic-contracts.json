@@ -6,7 +6,7 @@
     "ai-team": "4f760c8",
     "infrastructure": "6628968",
     "auth-service": "721999f",
-    "user-service": "7534006",
+    "user-service": "280f4a49aa0c2dc2d24223e61e5ca2b814ea2317",
     "challenge-service": "1c5c7d8",
     "reward-service": "48d47be",
     "notification-service": "afab561"
@@ -61,6 +61,11 @@
           "groupEnv": "NOTIFICATION_CONSUMER_GROUP",
           "groupSuffix": ".web",
           "deadLetter": "notification"
+        },
+        {
+          "service": "user-service",
+          "group": "user-service-growth",
+          "deadLetter": "user-growth-level"
         }
       ]
     },
@@ -71,7 +76,13 @@
       "eventTypes": [
         "reward.experience.granted.v1"
       ],
-      "consumers": []
+      "consumers": [
+        {
+          "service": "user-service",
+          "group": "user-service-growth",
+          "deadLetter": "user-growth-experience"
+        }
+      ]
     },
     {
       "name": "badge.award.events",
@@ -368,6 +379,16 @@
       "status": "configured",
       "nameEnv": "NOTIFICATION_DLT_TOPIC",
       "payload": "pointer"
+    },
+    {
+      "id": "user-growth-experience",
+      "status": "hardcoded",
+      "name": "reward.experience.events.user-service.dlt"
+    },
+    {
+      "id": "user-growth-level",
+      "status": "hardcoded",
+      "name": "reward.level.events.user-service.dlt"
     }
   ],
   "proposedDeadLetterNaming": {

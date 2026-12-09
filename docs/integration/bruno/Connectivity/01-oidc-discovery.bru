@@ -1,0 +1,21 @@
+meta {
+  name: OIDC discovery
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{authUrl}}/.well-known/openid-configuration
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("OIDC discovery", function () {
+    expect(Boolean(res.getBody().issuer && res.getBody().jwks_uri)).to.equal(true);
+  });
+}

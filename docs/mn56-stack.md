@@ -1,0 +1,44 @@
+# MN56 격리 통합 테스트 스택
+
+MN56 로컬 Docker Engine에서 백엔드 6개와 Kafka·Kafka UI·PostgreSQL·Redis·SeaweedFS·Mailpit을 UUID Compose 프로젝트로 실행합니다. 공개 포트는 모두 `127.0.0.1`에만 바인딩하고, PostgreSQL과 Redis는 내부 데이터 네트워크에만 연결합니다. 운영 환경이나 다른 Compose 프로젝트의 리소스는 사용하지 않습니다.
+
+## 재현
+
+JDK 25, Docker Engine 28 이상과 `!reset`을 지원하는 Compose, Git, OpenSSL, curl, jq가 필요합니다. [MN56 리비전 목록](../scripts/mn56-revisions.tsv)은 backend-smoke 목록과 같고, Auth만 PR #13(Auth→Notification 메일 페이로드 정렬)이 반영된 `f341322`를 사용합니다.
+
+```bash
+jars=$(mktemp -d)
+state="$HOME/.local/state/common-platform-mn56-<name>"   # 새 경로
+bash scripts/resource-build.sh "$jars" scripts/mn56-revisions.tsv
+bash scripts/mn56-stack.sh init "$state" "$jars"
+bash scripts/mn56-stack.sh start "$state"
+bash scripts/mn56-stack.sh interface "$state" <docs-commit>   # 선택: 18086 문서·Kafka UI 프록시
+bash scripts/mn56-stack.sh signup "$state"                    # 가입→메일→인증→프로필 E2E
+bash scripts/mn56-stack.sh stop "$state"                      # 데이터 보존
+```
+
+포트 18080~18086과 18443은 한 번에 하나의 MN56 프로젝트만 사용할 수 있습니다. 다른 state로 기동하기 전에 기존 프로젝트를 `stop`하세요.
+
+## 테스트 OAuth 클라이언트
+
+Auth는 `auth.account:register` 서비스 scope를 코드상 `web-bff` 클라이언트의 client credentials grant에만 허용하며, 토큰 엔드포인트 인증은 `private_key_jwt`만 지원합니다. `mn56` fixture 모드는 이 승인된 경로만 구성합니다.
+
+- `web-bff/signing.jwk`(테스트 전용, 매 state마다 새로 생성)의 공개 키만 `oauth-client/jwks.json`으로 내보냅니다.
+- 프로젝트 브리지 안의 `oauth-client-jwks` 컨테이너가 이 JWKS를 제공합니다. 호스트 포트는 게시하지 않습니다.
+- Auth의 `web-bff` 클라이언트에 `jwks-uri=http://oauth-client-jwks/jwks.json`과 `service-scopes=auth.account:register`를 지정합니다. `measurement`와 `smoke` 모드의 설정은 바뀌지 않습니다.
+- `scripts/mn56-client-assertion.java`는 60초 유효한 client assertion을 만듭니다. 토큰 요청에는 `client_id=web-bff`가 필요합니다.
+
+`signup`은 토큰, 비밀번호, 인증 링크를 출력하지 않고 state 안의 임시 디렉터리에만 두었다가 종료 시 삭제합니다.
+
+## 가입 E2E 결과 (2026-12-08, Auth `f341322`)
+
+| 단계 | 결과 |
+| --- | --- |
+| 무인증 `POST /api/v1/accounts` | 401 |
+| `web-bff`의 허용되지 않은 scope(`notification.email:send`) 요청 | 400 `invalid_scope` |
+| `auth.account:register` client credentials 토큰 | 200. `sub`·`client_id` `web-bff`, `aud` `auth-service`, `roles` 없음 |
+| 서비스 토큰으로 가입 | 202 `VERIFICATION_PENDING`, Auth DB에 미활성 계정 생성 |
+| 인증 메일 Mailpit 수신 | **실패.** 30초 동안 메일 없음. Auth 메일 outbox 1건이 남아 재시도하며 `Verification email delivery failed` 경고가 반복됨. Notification `email_request` 0건 |
+| 이메일 인증, 계정 활성화, User 프로필 생성 | 미실행(메일 단계에서 중단) |
+
+원인: Auth `f341322`의 `VerificationEmail` 클라이언트는 `Authorization` 헤더 없이 `POST /api/v1/emails`를 호출합니다. Notification `afab561`은 이 경로에 `svc-auth-service` 클라이언트(`notification.email:send` scope)의 bearer 토큰을 요구하므로 무인증 요청에 401을 반환합니다. PR #13은 요청 본문만 Notification 계약에 맞췄습니다. Auth가 자신의 토큰 엔드포인트에서 `svc-auth-service` 서비스 토큰을 받아 붙이도록 auth-service를 수정해야 메일 이후 단계를 검증할 수 있습니다. 이 저장소에서 인증을 우회하는 설정은 추가하지 않았습니다.

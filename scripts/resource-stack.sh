@@ -48,7 +48,7 @@ broker() {
 smoke() {
   case $1 in
     kafka) broker --list ;;
-    kafka-ui) http "$1" 8080 /actuator/health 200 ;;
+    kafka-ui) http "$1" 8080 "${kafka_ui_base_path:-}/actuator/health" 200 ;;
     postgres)
       timeout 5 "${compose[@]}" exec -T --user postgres postgres \
         psql -XAt -v ON_ERROR_STOP=1 -d auth_db -c 'SELECT 1' | grep -Fxq 1 ;;
@@ -66,6 +66,7 @@ smoke() {
     reward-service) http "$1" 8080 /api/v1/rewards/me 401 ;;
     notification-service) http "$1" 8080 /api/v1/notifications 401 ;;
     web-bff) http "$1" 8080 /api/v1/session 200 ;;
+    oauth-client-jwks) http "$1" 80 /jwks.json 200 ;;
   esac
 }
 
@@ -96,10 +97,15 @@ start() {
 }
 
 start_infra() {
-  local service topics topic
-  local -a topic_names
+  local service
   stack_started=true
   for service in "${infra[@]}"; do start "$service"; done
+  provision_topics
+}
+
+provision_topics() {
+  local topics topic
+  local -a topic_names
   topics=$(jq -r '[.topics[], .deadLetters[] | .name // empty] |
     unique[]' config/kafka/topic-contracts.json)
   readarray -t topic_names <<< "$topics"

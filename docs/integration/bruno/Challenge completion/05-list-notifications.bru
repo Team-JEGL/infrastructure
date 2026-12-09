@@ -1,0 +1,25 @@
+meta {
+  name: List notifications
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{notificationUrl}}/api/v1/notifications
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{accessToken}}
+}
+
+assert {
+  res.status: eq 200
+}
+
+tests {
+  test("List notifications", function () {
+    expect(Array.isArray(res.getBody().items)).to.equal(true);
+  });
+}

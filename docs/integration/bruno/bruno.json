@@ -1,0 +1,7 @@
+{
+  "version": "1",
+  "name": "Common Platform MN56",
+  "type": "collection",
+  "ignore": ["node_modules", ".git"],
+  "size": 0
+}

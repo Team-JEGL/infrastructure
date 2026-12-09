@@ -1,0 +1,32 @@
+meta {
+  name: Register test account
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{authUrl}}/api/v1/accounts
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{registrationAccessToken}}
+}
+
+body:json {
+  {
+    "email": "{{testEmail}}",
+    "password": "{{testPassword}}"
+  }
+}
+
+assert {
+  res.status: eq 202
+}
+
+tests {
+  test("Register test account", function () {
+    expect(res.getBody().status === "VERIFICATION_PENDING").to.equal(true);
+  });
+}
