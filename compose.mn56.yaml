@@ -1,0 +1,51 @@
+# Apply last, through scripts/mn56-stack.sh. The data network stays internal.
+services:
+  auth-service:
+    ports: ["127.0.0.1:18443:8443"]
+  user-service:
+    environment:
+      JDK_JAVA_OPTIONS: "-Djavax.net.ssl.trustStore=/auth-trust/trust.jks"
+    volumes:
+      - "${RESOURCE_FIXTURES:?Generate the integration fixtures first}/web-bff/trust.jks:/auth-trust/trust.jks:ro"
+    ports: ["127.0.0.1:18081:8080"]
+  challenge-service:
+    ports: ["127.0.0.1:18082:8080"]
+  reward-service:
+    ports: ["127.0.0.1:18083:8080"]
+  notification-service:
+    ports: ["127.0.0.1:18084:8080"]
+  web-bff:
+    ports: ["127.0.0.1:18085:8080"]
+  kafka-ui:
+    environment:
+      KAFKA_CLUSTERS_0_NAME: mn56-integration
+    ports: ["127.0.0.1:18080:8080"]
+  mailpit:
+    environment:
+      MP_DATABASE: /data/mailpit.db
+    volumes:
+      - mailpit-data:/data
+    ports: ["127.0.0.1:18025:8025"]
+  seaweedfs:
+    ports: ["127.0.0.1:18333:8333"]
+  # Public JWKS of the test-only web-bff OAuth client, reachable only on this
+  # project's bridge. Auth verifies the client's private_key_jwt with it.
+  oauth-client-jwks:
+    image: nginx:alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    volumes:
+      - type: bind
+        source: ${RESOURCE_FIXTURES}/oauth-client
+        target: /usr/share/nginx/html
+        read_only: true
+        bind:
+          create_host_path: false
+    mem_limit: 32m
+
+volumes:
+  mailpit-data:
+
+networks:
+  # A project-private bridge supports loopback publishing. PostgreSQL and Redis
+  # are attached only to the separate internal data network.
+  default:
+    internal: false

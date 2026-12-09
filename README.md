@@ -176,3 +176,7 @@ scripts/postgres-restore.sh /secure/path/new-backup -p platform-data-restore -f 
 ## 기존 백엔드 통합 스모크
 
 [격리 실행 절차와 검증 범위](docs/backend-smoke.md)에서 고정된 서비스 리비전 빌드, Compose 설정 검사 및 사용자 흐름 실행 명령을 확인할 수 있습니다.
+
+## MN56 격리 통합 테스트 스택
+
+[MN56 스택 절차, 테스트 OAuth 클라이언트와 가입 E2E 결과](docs/mn56-stack.md)를 참고합니다.
