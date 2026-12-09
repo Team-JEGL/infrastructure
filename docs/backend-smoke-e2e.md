@@ -35,10 +35,10 @@
 | 관찰 | 분류 |
 | --- | --- |
 | `POST /api/v1/accounts`가 401 | `BLOCKED [dependency: isolated-environment sign-up 401 task]` |
-| 202 이후 Mailpit 메일 없음, Auth Outbox 미발송 행 있음, Auth 로그에 `Verification email delivery failed` 경고 있음, Auth와 같은 무인증 `POST /api/v1/emails` 프로브가 Notification에서 401 | `BLOCKED [dependency: Auth → Notification service authentication, HTTP 401]` |
-| 위 외의 가입 응답, 401 근거 없는 메일 미도착, 인증 204 실패, 프로필 미생성 | `FAIL` (제품 결함) |
+| 202 이후 Mailpit 메일 없음 | `FAIL`. 해당 계정의 미발송 Outbox 행과 Auth 전달 경고를 기록. 실제 전달 응답 상태를 관측할 수 없으면 원인은 미확정 |
+| 위 외의 가입 응답, 인증 204 실패, 프로필 미생성 | `FAIL` (제품 결함) |
 
-고정 Auth(`543b4ac`, MN56의 `f341322`도 동일)는 메일 전송 실패를 `RestClientException`으로 잡고 HTTP 상태 없이 경고만 남긴다. 그래서 401은 Auth 로그가 아니라 Auth와 같은 요청(`Idempotency-Key`, JSON 본문, `Authorization` 없음)을 Notification에 직접 보내 확인한다. 프로브 수신자는 `auth-probe@example.test`다.
+고정 Auth(`543b4ac`, MN56의 `f341322`도 동일)는 메일 전송 실패의 HTTP 상태를 기록하지 않는다. 별도 무인증 요청에서 받은 401은 기존 정책을 확인한 관찰이며 실제 전달 응답의 상태를 입증하지 않는다.
 
 `BLOCKED`는 종료 코드 3으로 끝나 제품 실패(1)와 구분된다. 의존 작업이 끝나면 같은 명령으로 재실행해 `PASS`를 확인한다.
 

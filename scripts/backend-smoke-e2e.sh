@@ -364,21 +364,11 @@ e2e_mail_token() {
       select(length == 1) | first'
 }
 
-# Mirrors the pinned Auth VerificationEmail request (Idempotency-Key, JSON body, no
-# Authorization) and prints Notification's HTTP status.
-e2e_unauthenticated_email() {
-  jq -cn '{recipient:"auth-probe@example.test",template:"EMAIL_VERIFICATION",locale:"ko-KR",
-    variables:{actionUrl:"https://example.test/verify?token=probe"}}' |
-    curl "${curl_args[@]}" -H "Idempotency-Key: $(cat /proc/sys/kernel/random/uuid)" \
-      -H 'Content-Type: application/json' --data-binary @- -o /dev/null -w '%{http_code}' \
-      "http://${addresses[notification-service]}:8080/api/v1/emails"
-}
-
 # Registration depends on work outside this runner: the isolated-environment task that
 # fixes the HTTP 401 on the sign-up path (caller credential and Auth → Notification
 # service authentication). Returns 0 = PASS, 3 = BLOCKED by that dependency, 1 = FAIL.
 e2e_registration() {
-  local email="e2e-$project@example.test" token account pending failed probe status
+  local email="e2e-$project@example.test" token account pending failed status outbox_ids outbox_id warnings
   # Model the BFF credential with the private fixture key. The Auth → Notification
   # service token must still be obtained and sent by the application under test.
   if ! jq -er '.n, .d' "$RESOURCE_FIXTURES/auth-service/signing.jwk" |
@@ -401,20 +391,19 @@ e2e_registration() {
     return 1
   fi
   if ! token=$(e2e_wait 'Mailpit verification message' e2e_mail_token "$email"); then
-    pending=$(e2e_sql auth_db -c "SELECT count(*) FROM verification_email_outbox o
-      JOIN account a ON a.id = o.account_id WHERE a.email = '$email' AND a.activated_at IS NULL") || pending=unknown
-    # The pinned Auth catches RestClientException and logs no HTTP status, so the 401 is
-    # observed by sending Notification the same request Auth sends: no Authorization header.
-    failed=$(timeout 15 "${compose[@]}" logs --no-color auth-service 2>/dev/null |
-      grep -Fc 'Verification email delivery failed') || failed=0
-    probe=$(e2e_unauthenticated_email) || probe=none
-    if [[ $pending =~ ^[1-9][0-9]*$ ]] && (( failed > 0 )) && [[ $probe == 401 ]]; then
-      printf 'BLOCKED registration [dependency: Auth → Notification service authentication, HTTP 401]: no Mailpit message, pending Auth outbox rows=%s, Auth delivery-failure warnings=%s, unauthenticated POST /api/v1/emails=HTTP %s\n' \
-        "$pending" "$failed" "$probe" >&2
-      return 3
-    fi
-    printf 'FAIL registration: no Mailpit message without 401 evidence, pending Auth outbox rows=%s, Auth delivery-failure warnings=%s, unauthenticated POST /api/v1/emails=HTTP %s\n' \
-      "$pending" "$failed" "$probe" >&2
+    outbox_ids=$(e2e_sql auth_db -c "SELECT o.id FROM verification_email_outbox o
+      JOIN account a ON a.id = o.account_id WHERE a.email = '$email' AND a.activated_at IS NULL") || outbox_ids=
+    pending=0
+    failed=0
+    while read -r outbox_id; do
+      [[ $outbox_id =~ ^[0-9a-f-]{36}$ ]] || continue
+      pending=$((pending + 1))
+      warnings=$(timeout 15 "${compose[@]}" logs --no-color auth-service 2>/dev/null |
+        grep -Fc "Verification email delivery failed for outbox entry $outbox_id") || warnings=0
+      failed=$((failed + warnings))
+    done <<<"$outbox_ids"
+    printf 'FAIL registration: Mailpit message absent, pending Auth outbox rows=%s, Auth delivery-failure warnings=%s; downstream HTTP status unverified\n' \
+      "$pending" "$failed" >&2
     return 1
   fi
   # Past the dependency: every remaining failure belongs to the product flow.
@@ -431,23 +420,35 @@ e2e_registration() {
   printf 'PASS registration: Mailpit verification, activated account and projected User profile=%s\n' "$account"
 }
 
-e2e_run() {
-  local test_user=01900000-0000-7000-8000-000000000001
-  local first=01900000-0000-7000-8000-000000000010
-  local second=01900000-0000-7000-8000-000000000020
-  local participation complete_path completion before after service registration=0
+e2e_uuid() {
+  local timestamp random
+  printf -v timestamp '%012x' "$(date +%s%3N)"
+  random=$(openssl rand -hex 9)
+  printf '%s-%s-7%s-8%s-%s\n' "${timestamp:0:8}" "${timestamp:8:4}"     "${random:0:3}" "${random:3:3}" "${random:6:12}"
+}
+
+e2e_core() {
+  local test_user=$1 seed_mode=${2:-}
+  local first second third join_first complete_first join_second complete_second join_third complete_third
+  first=$(e2e_uuid)
+  second=$(e2e_uuid)
+  third=$(e2e_uuid)
+  join_first=$(e2e_uuid)
+  complete_first=$(e2e_uuid)
+  join_second=$(e2e_uuid)
+  complete_second=$(e2e_uuid)
+  join_third=$(e2e_uuid)
+  complete_third=$(e2e_uuid)
+  local participation complete_path completion before after service
   local reward_dlt=challenge.participation.events.reward-service.dlt notification_dlt=ops01a.notification.dlt
-  # This runner has no switch for an existing Compose project or endpoint.
-  [[ $stack_started == true && $project == backend-smoke-* ]]
-  printf 'Authorization: Bearer %s\n' "$(cat "$RESOURCE_FIXTURES/smoke.token")" >"$RESOURCE_FIXTURES/bearer.header"
   # The pinned User growth consumer dead-letters to <topic>.user-service.dlt, which the
   # shared stack does not declare and the broker will not auto-create.
   broker --create --if-not-exists --partitions 3 --replication-factor 1 --topic reward.level.events.user-service.dlt
   broker --create --if-not-exists --partitions 3 --replication-factor 1 --topic reward.experience.events.user-service.dlt
-  e2e_seed
+  e2e_seed "$seed_mode"
 
   echo 'CASE challenge rewards and level notification'
-  e2e_complete "$first" 01900000-0000-7000-8000-000000000011 01900000-0000-7000-8000-000000000012
+  e2e_complete "$first" "$join_first" "$complete_first"
   e2e_wait 'initial XP and point balance' e2e_balance 7 3
   e2e_wait 'challenge notification' e2e_notification CHALLENGE_COMPLETED challengeId "\"$first\""
   echo 'PASS challenge: joined, completed, XP=7, points=3, one unread completion notification'
@@ -456,13 +457,13 @@ e2e_run() {
   echo 'PASS level: Reward and User level=2, User XP=7, one level notification'
 
   echo 'CASE HTTP idempotency and broker replay'
-  e2e_replay 01900000-0000-7000-8000-000000000012
+  e2e_replay "$complete_first"
   e2e_duplicate
 
   echo 'CASE Kafka outage and recovery'
   timeout 45 "${compose[@]}" stop kafka
   [[ $(timeout 10 docker inspect -f '{{.State.Running}}' "${ids[kafka]}") == false ]]
-  e2e_complete "$second" 01900000-0000-7000-8000-000000000021 01900000-0000-7000-8000-000000000022
+  e2e_complete "$second" "$join_second" "$complete_second"
   e2e_outbox_status NULL
   e2e_balance 7 3
   [[ $(e2e_sql notification_db -c "SELECT count(*) FROM web_notification WHERE params->>'challengeId' = '$second'") == 0 ]]
@@ -482,6 +483,10 @@ e2e_run() {
   echo 'CASE badge event and SSE'
   e2e_badge_and_sse
 
+  # The MN56 stack can have locally supplied Compose overrides. Leave its app
+  # containers configured as started. The Kafka recovery case already ran.
+  [[ $seed_mode == seed-profile ]] || return 0
+
   echo 'CASE restart and persistence'
   before=$(e2e_snapshot)
   timeout 45 "${compose[@]}" stop "${apps[@]}" postgres
@@ -489,7 +494,7 @@ e2e_run() {
   for service in "${apps[@]}"; do start "$service"; done
   after=$(e2e_snapshot)
   [[ $before == "$after" ]]
-  e2e_replay 01900000-0000-7000-8000-000000000052
+  e2e_replay "$complete_third"
   e2e_profile "$test_user" '2:21'
   echo 'PASS restart: identical ledger, balances and notifications after app/PostgreSQL restart; same completion ID and User projection'
   echo 'Resource snapshot (per-container CPU and memory after restart):'
@@ -502,6 +507,14 @@ e2e_run() {
   echo 'Kafka mounted data footprint (KiB):'
   timeout 15 "${compose[@]}" exec -T kafka du -sk /var/lib/kafka/data ||
     echo 'UNAVAILABLE Kafka data footprint' >&2
+
+}
+
+e2e_run() {
+  local registration=0
+  [[ $stack_started == true && $project == backend-smoke-* ]]
+  printf 'Authorization: Bearer %s\n' "$(cat "$RESOURCE_FIXTURES/smoke.token")" >"$RESOURCE_FIXTURES/bearer.header"
+  e2e_core 01900000-0000-7000-8000-000000000001 seed-profile
 
   echo 'CASE registration (depends on the isolated-environment sign-up 401 task)'
   e2e_registration || registration=$?
