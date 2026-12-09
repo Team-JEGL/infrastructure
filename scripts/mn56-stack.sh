@@ -319,6 +319,17 @@ signup_e2e() (
 )
 
 check_config
+if [[ $action == start ]]; then
+  if [[ ! -r $state/oauth-client/jwks.json ]] ||
+    ! jq -e 'any(.keys[]; .kid == "web-bff" and .n and .e and (has("d") | not))' \
+      "$state/oauth-client/jwks.json" >/dev/null 2>&1 ||
+    ! grep -Fxq 'auth.oauth.clients[0].service-scopes=auth.account:register' \
+      "$state/auth-service/application.properties"; then
+    echo 'This MN56 state predates the test OAuth client or its fixtures are incomplete.' >&2
+    echo 'Use init with a new state directory, then start it. Use stop on the old state to free loopback ports and preserve its volumes.' >&2
+    exit 2
+  fi
+fi
 case $action in
   init|check) exit 0 ;;
 esac
