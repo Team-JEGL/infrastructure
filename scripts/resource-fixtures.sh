@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 jars=${1:?Supply the bootJar directory}
 work=${2:?Supply a temporary fixtures directory}
@@ -84,7 +85,9 @@ class SigningKey {
     public static void main(String[] args) throws Exception {
         var generator = KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);
-        for (String service : new String[]{"auth-service", "web-bff"}) {
+        for (String service : args[0].equals("mn56")
+                ? new String[]{"auth-service", "web-bff", "svc-auth-service"}
+                : new String[]{"auth-service", "web-bff"}) {
             var pair = generator.generateKeyPair();
             var pub = (RSAPublicKey) pair.getPublic();
             var key = (RSAPrivateKey) pair.getPrivate();
@@ -92,7 +95,10 @@ class SigningKey {
                 {"kty":"RSA","kid":"%s","alg":"RS256","use":"sig","n":"%s","e":"%s","d":"%s"}
                 """.formatted(service, encode(pub.getModulus()), encode(pub.getPublicExponent()),
                               encode(key.getPrivateExponent()));
-            Files.writeString(Path.of(service, "signing.jwk"), jwk);
+            var path = service.equals("svc-auth-service")
+                ? Path.of("auth-service", "notification-client.jwk")
+                : Path.of(service, "signing.jwk");
+            Files.writeString(path, jwk);
             if (args[0].equals("smoke") && service.equals("auth-service")) {
                 writeSmokeToken(pair.getPrivate());
             }
@@ -104,14 +110,20 @@ timeout 30 java SigningKey.java "$mode"
 
 issuer=https://auth-service:8443
 client_jwks=https://browser.example.test/jwks
+client_user_scopes=openid,auth.session:manage
+notification_url=http://notification-service:8080/api/v1/emails
 if [[ $mode == mn56 ]]; then
   # Test-only web-bff client: Auth reads its public key from a network-local JWKS.
   mkdir oauth-client
   jq -ce '{keys: [del(.d) | select(.kid == "web-bff" and .n and .e)]} | select(.keys | length == 1)' \
     web-bff/signing.jwk >oauth-client/jwks.json
+  jq -ce '{keys: [del(.d)]}' auth-service/notification-client.jwk >oauth-client/notification.json
+  cp web-bff/trust.jks auth-service/trust.jks
   chmod 0755 oauth-client
-  chmod 0644 oauth-client/jwks.json
+  chmod 0644 oauth-client/{jwks,notification}.json
   client_jwks=http://oauth-client-jwks/jwks.json
+  client_user_scopes=openid,auth.session:manage,user.profile:read,challenge.participation:write,reward:read,notification:read
+  notification_url=http://notification-service:8080
 fi
 for service in auth-service user-service challenge-service reward-service notification-service web-bff; do
   cp "$jars/$service.jar" "$service/app.jar"
@@ -135,19 +147,37 @@ auth.oauth.signing-jwk=/fixtures/signing.jwk
 auth.oauth.clients[0].id=web-bff
 auth.oauth.clients[0].jwks-uri=$client_jwks
 auth.oauth.clients[0].redirect-uri=https://browser.example.test/api/v1/auth/callback
-auth.oauth.clients[0].user-scopes=openid,auth.session:manage
+auth.oauth.clients[0].user-scopes=$client_user_scopes
 auth.account.minimum-password-length=12
 auth.account.verification-lifetime=15m
 auth.account.maximum-failures=5
 auth.account.lock-duration=1m
-auth.account.notification-url=http://notification-service:8080/api/v1/emails
+auth.account.notification-url=$notification_url
 auth.account.verification-page=https://browser.example.test/verify
 auth.account.notification-timeout=2s
 auth.account.verification-outbox-key=$(openssl rand -base64 32)
 PROPERTIES
 if [[ $mode == mn56 ]]; then
   # Auth allows auth.account:register only for the web-bff client credentials grant.
-  echo 'auth.oauth.clients[0].service-scopes=auth.account:register' >>auth-service/application.properties
+  cat >>auth-service/application.properties <<'PROPERTIES'
+auth.oauth.clients[0].service-scopes=auth.account:register
+auth.oauth.clients[0].post-logout-redirect-uri=https://browser.example.test/
+# Explicitly failing HTTPS RP test target. The pinned Web BFF has no receiver.
+auth.oauth.clients[0].back-channel-logout-uri=https://auth-service:8443/mn56-unavailable-logout-receiver
+auth.oauth.back-channel-logout.initial-backoff=5s
+auth.oauth.clients[1].id=svc-auth-service
+auth.oauth.clients[1].jwks-uri=http://oauth-client-jwks/notification.json
+auth.oauth.clients[1].service-scopes=notification.email:send
+auth.account.notification-client.jwk=/fixtures/notification-client.jwk
+PROPERTIES
+  cat >>reward-service/application.properties <<'PROPERTIES'
+reward.level-policy.version=1
+reward.level-policy.levels[0].level=1
+reward.level-policy.levels[0].required-total-experience=0
+reward.level-policy.levels[1].level=2
+reward.level-policy.levels[1].required-total-experience=7
+spring.datasource.hikari.connection-timeout=2000
+PROPERTIES
 fi
 
 cat >>user-service/application.properties <<PROPERTIES

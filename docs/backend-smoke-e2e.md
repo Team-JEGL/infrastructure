@@ -9,6 +9,7 @@
 | 0 | 모든 흐름 통과(현 고정 리비전에서는 배지 지급 진입점이 없어 나오지 않는다) |
 | 1 | 제품 결함 또는 실행기 오류. 핵심 흐름 중 하나라도 실패하면 그 지점에서 중단한다 |
 | 3 | 핵심 흐름은 모두 통과했고, 외부 의존(가입 401)으로 차단됐거나 상위 저장소 미구현(배지 지급 진입점) 항목만 남음 |
+| 4 | Kafka 레코드 조회 실패 |
 | 2 | 사용법 오류 또는 Docker 사전 점검 실패 |
 
 로그의 `PASS`, `BLOCKED [dependency: …]`, `FAIL`, `INCOMPLETE` 접두어와 마지막 `SUMMARY` 블록으로 원인을 구분한다.
@@ -30,7 +31,7 @@
 
 ### 가입 경로 의존 관계
 
-가입 경로의 HTTP 401은 병행 중인 격리 환경 마무리 작업의 범위다. 실행기는 실패 지점을 다음처럼 나눈다.
+고정 Auth를 사용하는 기존 실행기는 직접 관측한 등록 응답과 메일 전달 결과를 사용한다.
 
 | 관찰 | 분류 |
 | --- | --- |
@@ -61,11 +62,11 @@
 | SSE 실시간·`Last-Event-ID` 재접속 | PASS |
 | 배지 | PARTIAL/INCOMPLETE (합성 이벤트로 알림만 확인, Reward `a96278f`에 지급 진입점 없음) |
 | 앱 6개·PostgreSQL 재시작 후 보존 | PASS |
-| 회원가입 | BLOCKED: 가입 202 후 메일 없음, Auth 미발송 Outbox 1행, `Verification email delivery failed` 경고 18건, 무인증 `POST /api/v1/emails` HTTP 401 |
+| 회원가입 | 가입 202 후 메일 없음. 미발송 Auth outbox 1행과 전달 경고 18건을 관측했다. 당시 기록은 BLOCKED였고 현재 판정은 FAIL이다. |
 
 - 재시도 소진 사례에서 `reward_db` 접속을 다시 연 직후 `rewards/me`가 한 번 HTTP 500을 냈다. 커넥션 풀이 회복되는 동안의 응답이며 같은 대기 안의 재시도에서 통과했다(stderr 기록, 판정 영향 없음).
 - 재시작 후 자원(참고): 앱 컨테이너 RAM 214–275 MiB, Kafka 437 MiB, PostgreSQL 120 MiB, DB 5개 각 약 8.2–8.4 MB, Kafka 데이터 1,352 KiB.
-- 같은 날 앞선 실행(커밋 `9af17f0`)도 핵심 흐름은 모두 통과했지만 가입이 `FAIL`(종료 코드 1)로 오분류됐다. 원인은 분류기가 Auth 로그의 `401`을 찾았는데 Auth는 상태 코드를 로그에 남기지 않기 때문이다. 이 결함을 고친 것이 위 실행이다.
+- 당시 별도 무인증 프로브의 401을 원인으로 분류했던 기록이다. 현재 실행기는 실제 등록 요청의 401만 BLOCKED로 분류한다.
 - `shellcheck -x scripts/backend-smoke.sh scripts/backend-smoke-e2e.sh scripts/backend-smoke-e2e-postgres.sh` 통과(ShellCheck 0.11.0). `--check-config --e2e`에서 12개 서비스 Compose 격리 검사 통과.
 - 고정 소스 확인: Reward `CompletionEventReader`는 `content-type: application/cloudevents+json`이 없으면 `InvalidCompletionEvent`(재시도 불가)로 DLT 처리한다. 이전 브랜치의 중복 재생은 헤더 없이 게시했으므로 "inbox 1행"이 중복 제거가 아니라 거부로도 성립했다. 지금은 헤더를 붙이고 DLT 0건도 함께 검사한다.
 
@@ -121,19 +122,45 @@ PG_BIN_DIR=/usr/lib/postgresql/18/bin timeout 100 bash scripts/backend-smoke-e2e
 
 ## 최신 Auth를 사용하는 MN56 실측 실행기
 
-Infrastructure draft #14~#16의 내용을 합친 로컬 체크아웃에서 실행합니다.
-기동된 MN56 테스트 state와 JDK 25, Node.js, jq가 필요합니다.
-기존 부트 JAR 스모크는 고정 리비전을 계속 사용합니다.
+이 브랜치에는 MN56 환경과 인터페이스 변경이 포함되어 있습니다. [격리 스택 절차](mn56-stack.md)에서 고정 SHA의 JAR를 준비하고 새 state를 `init`, `start` 하세요. JDK 25, Node.js, jq가 필요합니다.
 
 ```bash
 timeout 220 sg docker -c 'bash scripts/mn56-auth-e2e.sh /absolute/path/to/mn56-state'
 timeout -k 30 650 sg docker -c 'bash scripts/mn56-auth-e2e.sh /absolute/path/to/mn56-state --core'
+timeout -k 30 650 sg docker -c 'bash scripts/mn56-auth-e2e.sh /absolute/path/to/mn56-state --core --backchannel'  # 선택
 ```
 
-- Auth는 main에 서비스 토큰 PR #14를 적용한 빌드를 사용합니다. 기존 V6 state를 업그레이드할 때 구버전 Auth를 중지한 뒤 V7, V8 순으로 Flyway를 적용합니다. V7은 기존 outbox 열을 이름 변경합니다.
-- `web-bff` 등록 권한은 `auth.account:register`입니다. 브라우저 테스트에는 `openid,auth.session:manage,user.profile:read,challenge.participation:write,reward:read,notification:read`를 허용합니다. 테스트 리다이렉트는 `https://browser.example.test/api/v1/auth/callback`, 로그아웃 리다이렉트는 `https://browser.example.test/`입니다.
-- Auth의 별도 `svc-auth-service` OAuth 클라이언트에 `notification.email:send`를 부여합니다. 스택 전용 새 RS256 키의 개인 JWK는 로컬 0600 파일로 마운트하고 공개 JWK만 내부 JWKS 서버에 게시합니다. `auth.account.notification-client.jwk`는 마운트한 경로를 가리킵니다. Auth JVM은 스택의 TLS 인증서를 신뢰해야 자기 토큰 엔드포인트에 접속할 수 있습니다. Notification 기본 주소는 `http://notification-service:8080`이며 Auth가 메일 API 경로를 붙입니다.
-- 로그아웃 검사에는 테스트 전용 HTTPS Back-Channel Logout 대상과 실측 가능한 outbox가 필요합니다. MN56에서는 의도적으로 수신 불가한 테스트 경로를 설정해 큐 적재를 관찰했습니다. 세션 폐기와 refresh 거절은 Auth에서 검증됩니다.
-- `--core`는 새로 인증한 계정의 실제 액세스 토큰을 사용합니다. DB에 수동 완료형 게시 챌린지를 구성하고 참여·완료, 보상과 레벨, SSE, HTTP·Kafka 멱등성, Kafka 복구와 DLT 원본 재처리를 확인합니다. Reward에 레벨 2 임계치 7과 Hikari 연결 대기 2초를 적용한 격리 스택에서 사용합니다. 실행 중 Kafka를 재기동하고 Reward DB 연결을 잠시 차단하므로 같은 스택에서 다른 테스트와 동시에 실행하지 않습니다.
-- 게시·별도 진행 API 및 실제 배지 지급 진입점은 서비스가 제공해야 합니다. SSE 테스트에 사용하는 배지 이벤트는 합성입니다. MN56이 사용하는 Web BFF에는 Back-Channel Logout 수신 경로가 없습니다.
-- 결과는 테스트 계정의 상태, Kafka 이벤트, 성공·실패 및 상태 코드만 출력합니다. 로그인과 메일 인증에 쓰는 임시 비밀 파일은 종료 때 제거합니다.
+- fixture가 `svc-auth-service`용 새 RS256 키를 0600 로컬 파일에 생성하고 공개 JWK만 내부 JWKS에 게시합니다. Auth의 trust store는 같은 스택의 TLS 인증서를 신뢰합니다.
+- `--core`는 같은 실행에서 활성화한 사용자의 액세스 토큰으로 참여·완료, 보상·레벨, SSE, HTTP·Kafka 멱등성, Kafka 복구, DLT 재처리를 확인합니다. Kafka를 재기동하고 Reward DB 연결을 잠시 차단합니다. 중단 시 종료 처리에서 이 실행이 변경한 서비스를 복구합니다.
+- Auth OP 로그아웃과 세션 폐기는 기본 실행에 포함됩니다. `--backchannel`을 추가하면 실패하는 격리 HTTPS 대상으로 보내는 Auth outbox 적재를 별도로 확인합니다. 고정 Web BFF에는 Back-Channel Logout 수신 경로가 없으므로 제품 전달은 미구현입니다.
+- 종료 코드는 0 성공, 1 검증 실패, 2 잘못된 인자, 4 Kafka 레코드 조회 실패입니다. 기존 고정 스모크의 직접 가입 401은 3입니다.
+- DLT 조회는 파티션 오프셋 차이와 실제 레코드 수를 비교합니다. 트랜잭션 제어 레코드나 오프셋 공백으로 일치하지 않으면 조회 실패로 처리합니다.
+
+### 새 state 실측 기록
+
+MN56에서 장기 스택과 다른 루프백 포트(`MN56_PORT_OFFSET=1000`)로 새 state를 초기화했다. 버전 관리된 fixture와 Compose 설정을 사용했고, 아래 SHA의 검증된 JAR를 재사용했다. 새 Auth DB의 Flyway V1–V8 성공을 확인했다.
+문서의 기본 명령과 선택 옵션을 포함한 `--core --backchannel` 명령을 실행했으며 모두 종료 코드 0이었다. 최초 `--core` 실행은 작업 세션 중단으로 멈춰 같은 신규 state에서 다시 실행했다.
+
+| 서비스 | 빌드 SHA |
+| --- | --- |
+| Auth | `59fb423230d0ad62de1cc7b0ee8d1c72b437a640` |
+| User | `280f4a49aa0c2dc2d24223e61e5ca2b814ea2317` |
+| Challenge | `d79abfb373bdc8372c959d191ce0f24e25b9a51b` |
+| Reward | `a96278f2e875b9ea6d6e3ce54af871f215c52920` |
+| Notification | `afab561eb7c8bf81e2177c0888b2ca465e5f80f8` |
+| Web BFF | `5dd79623e232112d9c6ff55942617a733519b8af` |
+
+| 필수 시나리오 | 결과 | 근거 |
+| --- | --- | --- |
+| 회원가입·인증 메일 | 통과 | Auth HTTP 202·미활성 계정 및 등록 이벤트, 해당 계정의 Notification `SENT`·전달 Kafka 레코드·Mailpit 수신 |
+| 이메일 인증·활성화 | 통과 | HTTP 204, Auth 활성화 시각과 활성화 Kafka 레코드 |
+| Kafka 프로필 자동 생성 | 통과 | 활성화 이벤트 소비 후 같은 계정 ID의 User DB 프로필, 레벨 1·XP 0 |
+| 로그인·토큰 갱신 | 통과 | PKCE 코드 교환, refresh 회전, 같은 Auth DB 세션 ID |
+| 챌린지 생성·참여·진행·완료 | 미구현 | 게시 fixture에서 참여·완료와 Kafka 발행 성공. Challenge 게시·별도 진행 갱신 API가 없다. 초안 생성은 앞선 MN56 검증에서 테스트 관리 토큰으로 확인했다. |
+| 완료 보상 지급 | 통과 | 완료 이벤트 소비 후 보상 XP 7·포인트 3 |
+| XP·레벨 동기화 | 통과 | Reward·User 레벨 2, User XP 7 및 레벨 알림. 복구까지 실행한 뒤 User XP 21. |
+| 배지 획득·알림 | 미구현 | Reward 제품 지급 진입점이 없다. 합성 배지 이벤트에 대한 Notification 알림 생성은 확인했다. |
+| SSE 실시간 알림 | 통과 | 합성 배지 이벤트의 알림 ID와 실시간 SSE ID 일치, `Last-Event-ID` 재접속 재생 |
+| 로그아웃·세션 폐기·Back-Channel Logout | 미구현 | Auth 세션 폐기, refresh 거절, 선택 실행의 outbox 적재 확인. 고정 Web BFF에는 수신 API가 없다. 수신 구현은 Web BFF PR #3에서 별도 진행 중이다. |
+| Kafka 장애 복구 | 통과 | 중단 중 완료 outbox 보존, 재기동 후 이벤트 발행·보상·알림, DLT 원본 재처리 후 XP 21·포인트 9 |
+| 중복 이벤트·요청 | 통과 | 같은 완료 ID, 동일 Kafka 레코드 재게시 후 inbox와 알림 각 1건, DLT 0건 |

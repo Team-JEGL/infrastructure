@@ -7,7 +7,7 @@ services:
       test: [CMD, /bin/busybox, wget, -q, -O, /dev/null, "http://127.0.0.1:8080/integration/kafka-ui/actuator/health"]
   integration-interface:
     image: nginx:alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
-    ports: ["127.0.0.1:18086:8080"]
+    ports: ["127.0.0.1:${MN56_PORT_18086:-18086}:8080"]
     volumes:
       - type: bind
         source: ${RESOURCE_FIXTURES}/interface/api

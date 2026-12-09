@@ -2,9 +2,23 @@
 set -Eeuo pipefail
 umask 077
 
-state=$(realpath -- "${1:?Supply a running MN56 state directory}")
-mode=${2:-}
-[[ $# -le 2 && ( -z $mode || $mode == --core ) ]]
+if [[ $# == 0 || -z $1 ]]; then
+  echo 'Usage: bash scripts/mn56-auth-e2e.sh STATE [--core] [--backchannel]' >&2
+  exit 2
+fi
+state=$(realpath -- "$1")
+shift
+core=false
+backchannel=false
+for option in "$@"; do
+  case $option in
+    --core) core=true ;;
+    --backchannel) backchannel=true ;;
+    *) printf 'Unknown MN56 E2E option: %s\n' "$option" >&2
+       echo 'Usage: bash scripts/mn56-auth-e2e.sh STATE [--core] [--backchannel]' >&2
+       exit 2 ;;
+  esac
+done
 [[ -d $state && -O $state && $(stat -c %a "$state") == 700 ]]
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=scripts/resource-stack.sh
@@ -14,6 +28,9 @@ source scripts/backend-smoke-e2e.sh
 uuid=$(cat "$state/project-id")
 [[ $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
 project="mn56-test-$uuid"
+offset=0
+if [[ -f $state/port-offset ]]; then offset=$(cat "$state/port-offset"); fi
+mn56_ports "$offset"
 endpoint=$(cat "$state/docker-endpoint")
 [[ $endpoint == unix:///* && "${DOCKER_HOST:-$endpoint}" == "$endpoint" ]]
 unset DOCKER_CONTEXT COMPOSE_ENV_FILES COMPOSE_PROFILES
@@ -24,6 +41,7 @@ export KAFKA_CLUSTER_ID
 compose=(docker compose --env-file /dev/null -p "$project" -f compose.yaml -f compose.data.yaml
   -f compose.mail-storage.yaml -f compose.resources.measure.yaml -f compose.resources.yaml
   -f compose.backend-smoke.yaml -f compose.mn56.yaml)
+if [[ -d $state/interface ]]; then compose+=(-f compose.mn56-interface.yaml); fi
 [[ -r $state/.lock && -r $state/web-bff/signing.jwk ]]
 exec 9<>"$state/.lock"
 flock -n 9
@@ -38,14 +56,33 @@ curl_args=(--noproxy '*' --silent --show-error --max-time 10)
 issuer=https://auth-service:8443
 redirect=https://browser.example.test/api/v1/auth/callback
 work=$(mktemp -d "$state/auth-e2e.XXXXXX")
+e2e_restore_reward=false
+e2e_restore_kafka=false
 cleanup() {
+  local status=$?
+  trap - EXIT
+  if [[ $e2e_restore_kafka == true ]]; then
+    if ! timeout 20 "${compose[@]}" start kafka; then
+      echo 'Cleanup failed to restart Kafka' >&2
+      if (( status == 0 )); then status=1; fi
+    fi
+  fi
+  if [[ $e2e_restore_reward == true ]]; then
+    if ! e2e_reward_db true; then
+      echo 'Cleanup failed to reopen reward_db' >&2
+      if (( status == 0 )); then status=1; fi
+    fi
+  fi
   rm -rf -- "$work"
   rm -f -- "$state/registration.header" "$state/auth-body.json" "$state/auth-status"
-  if [[ $mode == --core ]]; then
+  if [[ $core == true ]]; then
     rm -f -- "$state/bearer.header" "$state/body.json" "$state/sse.events" "$state/sse.headers"
   fi
+  exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap 'printf "MN56 Auth E2E failed at line %s\n" "$LINENO" >&2' ERR
 
 auth_call() {
@@ -71,12 +108,6 @@ account_outbox_count() {
   [[ $(e2e_sql auth_db -c "SELECT count(*) FROM activation_outbox WHERE account_id='$account' AND published_at IS NOT NULL") == "$1" ]]
 }
 
-delivery_count() {
-  e2e_sql notification_db -c "SELECT count(*) FROM email_request
-    WHERE client_id='svc-auth-service' AND published_at IS NOT NULL"
-}
-
-initial_delivery_count=$(delivery_count)
 email=$(printf 'mn56-auth-e2e-%s@example.test' "$(openssl rand -hex 8)")
 openssl rand -hex 24 | tr -d '\n' >"$work/password"
 [[ $(token_request client_credentials "$work/service.json" --data scope=auth.account:register) == 200 ]]
@@ -87,10 +118,16 @@ account=$(e2e_sql auth_db -c "SELECT id FROM account WHERE email='$email' AND ac
 e2e_wait 'Mailpit verification message' e2e_mail_token "$email" >"$work/mail-token"
 e2e_wait 'Auth registered outbox published' account_outbox_count 1
 e2e_dlt_count auth.account.events ".type == \"auth.account.registered.v1\" and .data.accountId == \"$account\"" 1
-[[ $(delivery_count) == "$((initial_delivery_count + 1))" ]]
-delivery=$(e2e_sql notification_db -c "SELECT r.delivery_id FROM email_request r
-  JOIN delivery_inbox i ON i.event_id = r.delivery_id WHERE r.client_id='svc-auth-service'
-  AND r.published_at IS NOT NULL AND i.state='SENT' ORDER BY r.created_at DESC LIMIT 1")
+# For first registration Auth sends the account ID as its mail idempotency key.
+delivery_sent() {
+  local delivery
+  delivery=$(e2e_sql notification_db -c "SELECT r.delivery_id FROM email_request r
+    JOIN delivery_inbox i ON i.event_id = r.delivery_id WHERE r.client_id='svc-auth-service'
+    AND r.idempotency_key='$account' AND r.published_at IS NOT NULL AND i.state='SENT'") || return
+  [[ $delivery =~ ^[0-9a-f-]{36}$ ]] || return 1
+  printf '%s\n' "$delivery"
+}
+delivery=$(e2e_wait 'Notification SENT for this account' delivery_sent)
 [[ $delivery =~ ^[0-9a-f-]{36}$ ]]
 e2e_dlt_count ops01a.notification.delivery ".deliveryId == \"$delivery\"" 1
 echo 'PASS registration: HTTP 202, pending Auth account, registered and delivery Kafka events, Notification SENT and Mailpit message'
@@ -148,7 +185,7 @@ fi
 [[ $(e2e_sql auth_db -c "SELECT count(*) FROM oauth2_authorization WHERE session_id='$sid' AND NOT session_revoked") == 1 ]]
 echo 'PASS login: browser form, PKCE code, private_key_jwt exchange, refresh rotation and active Auth session'
 
-if [[ $mode == --core ]]; then
+if [[ $core == true ]]; then
   jq -er '"Authorization: Bearer " + .access_token' "$work/rotated.json" >"$state/bearer.header"
   e2e_core "$account"
 fi
@@ -165,5 +202,10 @@ fi
 [[ $(token_request refresh_token "$work/rejected.json" --data-urlencode "refresh_token@$work/rotated") == 400 ]]
 jq -e '.error == "invalid_grant"' "$work/rejected.json" >/dev/null
 [[ $(e2e_sql auth_db -c "SELECT session_revoked FROM oauth2_authorization WHERE session_id='$sid'") == t ]]
-[[ $(e2e_sql auth_db -c "SELECT count(*) FROM backchannel_logout_outbox WHERE session_id='$sid' AND client_id='web-bff'") == 1 ]]
-echo 'PASS logout: Auth session revoked, rotated refresh rejected and back-channel logout queued'
+echo 'PASS logout: Auth session revoked and rotated refresh rejected'
+if [[ $backchannel == true ]]; then
+  [[ $(e2e_sql auth_db -c "SELECT count(*) FROM backchannel_logout_outbox WHERE session_id='$sid' AND client_id='web-bff'") == 1 ]]
+  echo 'PASS back-channel logout outbox: notification queued for the test HTTPS target'
+else
+  echo 'SKIP back-channel logout outbox assertion (enable with --backchannel)'
+fi

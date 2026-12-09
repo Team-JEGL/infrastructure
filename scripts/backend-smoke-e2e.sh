@@ -2,6 +2,7 @@
 # shellcheck shell=bash
 # Loaded by backend-smoke.sh after it creates private fixtures.
 # shellcheck disable=SC2154 # Uses the smoke entry point's Compose and address arrays.
+# shellcheck disable=SC2034 # The MN56 exit trap reads the recovery flags.
 
 e2e_init() {
   # The pinned Auth client appends /api/v1/emails itself.
@@ -31,7 +32,7 @@ e2e_wait() {
   local status
   while true; do
     if "$@"; then return 0; else status=$?; fi
-    if (( status == 2 )); then return 2; fi
+    if [[ $1 == e2e_dlt_count ]] && (( status == 4 )); then return 4; fi
     if (( SECONDS >= deadline )); then
       printf 'Timed out: %s\n' "$description" >&2
       return 1
@@ -119,23 +120,23 @@ e2e_publish() {
 e2e_dlt_records() {
   local topic=$1 filter=$2 earliest latest row partition offset count records line key value
   local -A starts=()
-  earliest=$(e2e_kafka get-offsets --topic "$topic" --time earliest) || return 2
-  latest=$(e2e_kafka get-offsets --topic "$topic" --time latest) || return 2
-  [[ -n $earliest && -n $latest ]] || return 2
+  earliest=$(e2e_kafka get-offsets --topic "$topic" --time earliest) || return 4
+  latest=$(e2e_kafka get-offsets --topic "$topic" --time latest) || return 4
+  [[ -n $earliest && -n $latest ]] || return 4
   while IFS=: read -r row partition offset; do
-    [[ $row == "$topic" && $partition =~ ^[0-9]+$ && $offset =~ ^[0-9]+$ ]] || return 2
+    [[ $row == "$topic" && $partition =~ ^[0-9]+$ && $offset =~ ^[0-9]+$ ]] || return 4
     starts[$partition]=$offset
   done <<<"$earliest"
   while IFS=: read -r row partition offset; do
-    [[ $row == "$topic" && $partition =~ ^[0-9]+$ && $offset =~ ^[0-9]+$ ]] || return 2
-    [[ -v starts[$partition] ]] || return 2
+    [[ $row == "$topic" && $partition =~ ^[0-9]+$ && $offset =~ ^[0-9]+$ ]] || return 4
+    [[ -v starts[$partition] ]] || return 4
     count=$((offset - starts[partition]))
-    (( count >= 0 )) || return 2
+    (( count >= 0 )) || return 4
     if (( count > 0 )); then
       records=$(e2e_kafka console-consumer --topic "$topic" --partition "$partition" \
         --offset "${starts[$partition]}" --max-messages "$count" --timeout-ms 8000 \
-        --formatter-property print.key=true --formatter-property 'key.separator=|' </dev/null) || return 2
-      [[ -n $records && $(wc -l <<<"$records") == "$count" ]] || return 2
+        --formatter-property print.key=true --formatter-property 'key.separator=|' </dev/null) || return 4
+      [[ -n $records && $(wc -l <<<"$records") == "$count" ]] || return 4
       while IFS= read -r line; do
         key=${line%%|*}
         value=${line#*|}
@@ -146,14 +147,14 @@ e2e_dlt_records() {
     fi
     unset 'starts[$partition]'
   done <<<"$latest"
-  [[ ${#starts[@]} == 0 ]] || return 2
+  [[ ${#starts[@]} == 0 ]] || return 4
 }
 
 e2e_dlt_count() {
   local topic=$1 filter=$2 expected=$3 records count=0
   if ! records=$(e2e_dlt_records "$topic" "$filter"); then
     printf 'DLT lookup failed: %s\n' "$topic" >&2
-    return 2
+    return 4
   fi
   if [[ -n $records ]]; then count=$(wc -l <<<"$records"); fi
   [[ $count == "$expected" ]]
@@ -222,19 +223,18 @@ e2e_reward_db() {
 # then an operator replays the dead-lettered record. A second replay must be a no-op.
 e2e_dead_letter_replay() {
   local record event_id dead key value replay
+  e2e_restore_reward=true
   e2e_reward_db false
   if ! e2e_complete "$third" "$join_third" "$complete_third"; then
     e2e_reward_db true
     return 1
   fi
-  if ! e2e_wait 'third outbox published' e2e_outbox_status 'NOT NULL' ||
-    ! record=$(e2e_sql challenge_db -c "SELECT payload FROM completion_outbox WHERE participation_id = '$participation'") ||
-    ! event_id=$(jq -er '.id' <<<"$record") ||
-    ! e2e_wait_seconds=150 e2e_wait 'Reward retries exhausted into DLT' e2e_dlt_count "$reward_dlt" ".id == \"$event_id\"" 1; then
-    e2e_reward_db true
-    return 1
-  fi
+  e2e_wait 'third outbox published' e2e_outbox_status 'NOT NULL'
+  record=$(e2e_sql challenge_db -c "SELECT payload FROM completion_outbox WHERE participation_id = '$participation'")
+  event_id=$(jq -er '.id' <<<"$record")
+  e2e_wait_seconds=150 e2e_wait 'Reward retries exhausted into DLT' e2e_dlt_count "$reward_dlt" ".id == \"$event_id\"" 1
   e2e_reward_db true
+  e2e_restore_reward=false
   printf 'Observed Reward dead-lettered event=%s after retries while reward_db refused connections\n' "$event_id"
   e2e_wait 'third challenge notification (Notification unaffected)' \
     e2e_notification CHALLENGE_COMPLETED challengeId "\"$third\""
@@ -364,9 +364,8 @@ e2e_mail_token() {
       select(length == 1) | first'
 }
 
-# Registration depends on work outside this runner: the isolated-environment task that
-# fixes the HTTP 401 on the sign-up path (caller credential and Auth → Notification
-# service authentication). Returns 0 = PASS, 3 = BLOCKED by that dependency, 1 = FAIL.
+# Returns 0 = PASS, 3 = BLOCKED for a direct registration HTTP 401, 1 = FAIL.
+# A missing verification email is a failure with correlated Auth outbox evidence.
 e2e_registration() {
   local email="e2e-$project@example.test" token account pending failed status outbox_ids outbox_id warnings
   # Model the BFF credential with the private fixture key. The Auth → Notification
@@ -406,7 +405,7 @@ e2e_registration() {
       "$pending" "$failed" >&2
     return 1
   fi
-  # Past the dependency: every remaining failure belongs to the product flow.
+  # Verify activation and profile projection once the email arrives.
   if ! e2e_auth_post email-verifications 204 < <(printf '%s\n' "$token" | jq -Rc '{token:.}') ||
     ! account=$(e2e_sql auth_db -c "SELECT id FROM account WHERE email = '$email' AND activated_at IS NOT NULL") ||
     [[ ! $account =~ ^[0-9a-f-]{36}$ ]]; then
@@ -461,6 +460,7 @@ e2e_core() {
   e2e_duplicate
 
   echo 'CASE Kafka outage and recovery'
+  e2e_restore_kafka=true
   timeout 45 "${compose[@]}" stop kafka
   [[ $(timeout 10 docker inspect -f '{{.State.Running}}' "${ids[kafka]}") == false ]]
   e2e_complete "$second" "$join_second" "$complete_second"
@@ -469,6 +469,7 @@ e2e_core() {
   [[ $(e2e_sql notification_db -c "SELECT count(*) FROM web_notification WHERE params->>'challengeId' = '$second'") == 0 ]]
   printf 'Observed Kafka stopped, completion=%s persisted, publication pending and balance unchanged\n' "$completion"
   start kafka
+  e2e_restore_kafka=false
   e2e_wait 'outbox published timestamp' e2e_outbox_status 'NOT NULL'
   e2e_wait 'recovered balance' e2e_balance 14 6
   e2e_wait 'recovered challenge notification' e2e_notification CHALLENGE_COMPLETED challengeId "\"$second\""
@@ -523,8 +524,8 @@ e2e_run() {
   echo 'PASS core: rewards, level sync, SSE, HTTP/broker idempotency, Kafka outage, DLT poison, DLT replay, restart'
   case $registration in
     0) echo 'PASS registration' ;;
-    3) echo 'BLOCKED registration: external dependency (sign-up 401), not counted as a product failure' ;;
-    *) echo 'FAIL registration: product failure after the dependency boundary' ;;
+    3) echo 'BLOCKED registration: direct registration request returned HTTP 401' ;;
+    *) echo 'FAIL registration: see the observed registration, delivery, activation or profile evidence' ;;
   esac
   echo 'INCOMPLETE badge: no product entry point invokes GrantBadge at Reward a96278f; synthetic event only'
   # 1 = product failure; 3 = core passed, dependency-blocked or upstream-incomplete items remain.

@@ -34,7 +34,9 @@ if [[ $action == init ]]; then
   for service in "${apps[@]}"; do
     [[ -s $jars/$service.jar ]] || { printf 'Missing bootJar: %s\n' "$service" >&2; exit 2; }
   done
+  mn56_ports "${MN56_PORT_OFFSET:-0}"
   mkdir -- "$state"
+  printf '%s\n' "${MN56_PORT_OFFSET:-0}" >"$state/port-offset"
   exec 9>"$state/.lock"
   flock -n 9
   timeout 90 bash scripts/resource-fixtures.sh "$jars" "$state" mn56
@@ -52,6 +54,9 @@ else
   flock -n 9 || { echo 'Another lifecycle operation is active.' >&2; exit 2; }
 fi
 
+offset=0
+if [[ -f $state/port-offset ]]; then offset=$(cat "$state/port-offset"); fi
+mn56_ports "$offset"
 uuid=$(cat "$state/project-id")
 kafka_id=$(cat "$state/kafka-id")
 [[ $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ &&
@@ -177,12 +182,12 @@ measure() {
 probe_ports() {
   local port path expected actual service
   timeout 10 curl --noproxy '*' --fail --silent --show-error --cacert "$state/auth.cer" \
-    https://127.0.0.1:18443/.well-known/openid-configuration |
+    "https://127.0.0.1:${MN56_PORT_18443}/.well-known/openid-configuration" |
     jq -e '.issuer == "https://auth-service:8443"' >/dev/null
   timeout 10 curl --noproxy '*' --fail --silent --show-error -o /dev/null \
-    "http://127.0.0.1:18080$kafka_ui_base_path/actuator/health"
+    "http://127.0.0.1:${MN56_PORT_18080}$kafka_ui_base_path/actuator/health"
   while read -r port path expected; do
-    actual=$(timeout 10 curl --noproxy '*' --silent --show-error -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port$path")
+    actual=$(timeout 10 curl --noproxy '*' --silent --show-error -o /dev/null -w '%{http_code}' "http://127.0.0.1:$((port + offset))$path")
     [[ $actual == "$expected" ]] || {
       printf 'Loopback probe failed on %s%s: expected %s, got %s.\n' "$port" "$path" "$expected" "$actual" >&2
       return 1
@@ -204,9 +209,9 @@ start_interface() {
   local path
   timeout 45 "${compose[@]}" up -d --no-deps integration-interface
   for path in /integration/api/ /integration/api/openapi/user.json /integration/kafka-ui/actuator/health; do
-    timeout 10 curl --noproxy '*' --fail --silent --show-error --retry 3 --retry-all-errors -o /dev/null "http://127.0.0.1:18086$path"
+    timeout 10 curl --noproxy '*' --fail --silent --show-error --retry 3 --retry-all-errors -o /dev/null "http://127.0.0.1:${MN56_PORT_18086}$path"
   done
-  echo 'Integration API documentation and Kafka UI proxy are ready on port 18086.'
+  printf 'Integration API documentation and Kafka UI proxy are ready on port %s.\n' "$MN56_PORT_18086"
 }
 
 sql() {
@@ -221,7 +226,7 @@ sql() {
 # activation and User profile creation. Never prints tokens or the password.
 # shellcheck disable=SC2015 # result always succeeds and records failures itself.
 signup_e2e() (
-  local issuer=https://auth-service:8443 auth=https://127.0.0.1:18443 mailpit=http://127.0.0.1:18025
+  local issuer=https://auth-service:8443 auth=https://127.0.0.1:${MN56_PORT_18443} mailpit=http://127.0.0.1:${MN56_PORT_18025}
   local work status email account message claims deadline profile=0 failed=0
   work=$(mktemp -d "$state/signup.XXXXXX")
   trap 'rm -rf -- "$work"' EXIT
@@ -284,9 +289,6 @@ signup_e2e() (
       "$(timeout 15 "${compose[@]}" logs --no-color --since 5m auth-service | grep -c 'Verification email delivery failed' || true)"
     printf '     Notification email requests stored: %s\n' \
       "$(sql notification_db <<<"select count(*) from email_request" 2>/dev/null || echo unknown)"
-    # Auth sends this request without an Authorization header; show Notification's answer to one.
-    printf '     Notification POST /api/v1/emails without bearer: HTTP %s\n' \
-      "$(call -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:18084/api/v1/emails)"
     echo "Signup E2E stopped before email verification; see the evidence above."
     return 3
   fi
@@ -320,7 +322,8 @@ signup_e2e() (
 
 check_config
 if [[ $action == start ]]; then
-  if [[ ! -r $state/oauth-client/jwks.json ]] ||
+  if [[ ! -r $state/oauth-client/jwks.json || ! -r $state/oauth-client/notification.json ||
+        ! -r $state/auth-service/notification-client.jwk || ! -r $state/auth-service/trust.jks ]] ||
     ! jq -e 'any(.keys[]; .kid == "web-bff" and .n and .e and (has("d") | not))' \
       "$state/oauth-client/jwks.json" >/dev/null 2>&1 ||
     ! grep -Fxq 'auth.oauth.clients[0].service-scopes=auth.account:register' \
