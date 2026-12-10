@@ -18,6 +18,19 @@ services:
     ports: ["127.0.0.1:${MN56_PORT_18084:-18084}:8080"]
   web-bff:
     ports: ["127.0.0.1:${MN56_PORT_18085:-18085}:8080"]
+  # Preserve an armed delivery briefly in tmpfs while forwarding to the actual BFF.
+  backchannel-relay:
+    image: eclipse-temurin:25-jre-noble@sha256:04c0a4b8142d7076cdf29a1620086935887ecb45568a24fb881234863a94ef7a
+    command: [java, -Xmx32m, -cp, /fixtures, Mn56BackchannelRelay]
+    volumes:
+      - type: bind
+        source: ${RESOURCE_FIXTURES}/backchannel-relay
+        target: /fixtures
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs: ["/capture:mode=0700,size=1m"]
+    mem_limit: 96m
   kafka-ui:
     environment:
       KAFKA_CLUSTERS_0_NAME: mn56-integration

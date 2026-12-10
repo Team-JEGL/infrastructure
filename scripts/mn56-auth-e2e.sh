@@ -25,6 +25,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source scripts/resource-stack.sh
 # shellcheck source=scripts/backend-smoke-e2e.sh
 source scripts/backend-smoke-e2e.sh
+# shellcheck source=scripts/mn56-backchannel-e2e.sh
+source scripts/mn56-backchannel-e2e.sh
 uuid=$(cat "$state/project-id")
 [[ $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
 project="mn56-test-$uuid"
@@ -56,6 +58,7 @@ curl_args=(--noproxy '*' --silent --show-error --max-time 10)
 issuer=https://auth-service:8443
 redirect=https://browser.example.test/api/v1/auth/callback
 work=$(mktemp -d "$state/auth-e2e.XXXXXX")
+e2e_relay_sid=
 e2e_restore_reward=false
 e2e_restore_kafka=false
 cleanup() {
@@ -72,6 +75,10 @@ cleanup() {
       echo 'Cleanup failed to reopen reward_db' >&2
       if (( status == 0 )); then status=1; fi
     fi
+  fi
+  if ! mn56_backchannel_cleanup; then
+    echo 'Cleanup failed to remove the captured logout delivery' >&2
+    if (( status == 0 )); then status=1; fi
   fi
   rm -rf -- "$work"
   rm -f -- "$state/registration.header" "$state/auth-body.json" "$state/auth-status"
@@ -204,8 +211,7 @@ jq -e '.error == "invalid_grant"' "$work/rejected.json" >/dev/null
 [[ $(e2e_sql auth_db -c "SELECT session_revoked FROM oauth2_authorization WHERE session_id='$sid'") == t ]]
 echo 'PASS logout: Auth session revoked and rotated refresh rejected'
 if [[ $backchannel == true ]]; then
-  [[ $(e2e_sql auth_db -c "SELECT count(*) FROM backchannel_logout_outbox WHERE session_id='$sid' AND client_id='web-bff'") == 1 ]]
-  echo 'PASS back-channel logout outbox: notification queued for the test HTTPS target'
+  mn56_backchannel_e2e
 else
-  echo 'SKIP back-channel logout outbox assertion (enable with --backchannel)'
+  echo 'SKIP BFF back-channel logout scenario (enable with --backchannel)'
 fi
