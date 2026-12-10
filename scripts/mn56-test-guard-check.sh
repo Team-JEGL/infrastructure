@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-export MN56_TEST_LOCK="$work/test.lock" MN56_TEST_CONFIG="$work/none.env" XDG_CONFIG_HOME="$work"
+export MN56_TEST_OFFLINE=1 MN56_TEST_LOCK="$work/test.lock" MN56_TEST_CONFIG="$work/none.env" XDG_CONFIG_HOME="$work"
 # shellcheck source=scripts/mn56-test-guard.sh
 source scripts/mn56-test-guard.sh
 failures=0
@@ -93,6 +93,8 @@ check 'run wrapper needs STATE -- COMMAND' bash -c '! bash scripts/mn56-test-run
 # --- Fixed lock path, permissions, fail-closed Docker listing --------------------
 check 'default lock is a fixed per-user path' test "$(env -u MN56_TEST_LOCK HOME="$work/home" bash -c \
   'source scripts/mn56-test-guard.sh; guard_lock_path')" = "$work/home/.local/state/mn56-test/lock"
+check 'MN56_TEST_LOCK is ignored outside offline checks' test "$(env -u MN56_TEST_OFFLINE HOME="$work/home" bash -c \
+  'source scripts/mn56-test-guard.sh; guard_lock_path')" = "$work/home/.local/state/mn56-test/lock"
 check 'state directory is private' test "$(stat -c %a "$work/home/.local/state/mn56-test")" = 700
 check 'lock file is 0600' test "$(stat -c %a "$MN56_TEST_LOCK")" = 600
 
@@ -104,13 +106,22 @@ cat >"$work/bin/docker" <<'FAKE'
 printf '%s\n' "$*" >>"$FAKE_LOG"
 [[ -n ${FAKE_FAIL:-} ]] && exit 1
 case "$1 $*" in
-  ps\ *service=postgres*) echo pg1 ;;
+  compose\ *\ down*)
+    # Record whether any tracked COMMAND process was still alive at "down".
+    if [[ -s ${FAKE_TREE_PIDS:-/nonexistent} ]]; then
+      while read -r pid; do [[ -d /proc/$pid ]] && echo "TREE-ALIVE-AT-DOWN $pid" >>"$FAKE_LOG"; done <"$FAKE_TREE_PIDS"
+    fi
+    true ;;
+  ps\ *service=postgres*) [[ -z ${FAKE_NO_PG:-} ]] && echo pg1; true ;;
+  ps\ *service=kafka-ui*) [[ -n ${FAKE_KUI:-} ]] && echo kui1; true ;;
   ps\ *service=kafka*) [[ -n ${FAKE_KAFKA_STOPPED:-} ]] && echo k1; true ;;
-  ps\ *) printf '%b' "${FAKE_PS:-}" ;;
+  ps\ *--format*) printf '%b' "${FAKE_PS:-}" ;;
+  ps\ *project=*) [[ -n ${FAKE_INSPECT:-} ]] && echo c1; true ;;
+  inspect\ *-f*) printf '%b' "${FAKE_KUI_ENV:-}" ;;
+  inspect\ *) printf '%s' "${FAKE_INSPECT:-[]}" ;;
   exec\ *ALTER*) [[ -n ${FAKE_ALTER_OK:-} ]] && echo t >"$FAKE_STATE"; true ;;
   exec\ *SELECT*) if [[ -n ${FAKE_PSQL_ERROR:-} ]]; then echo 'psql: connection refused' >&2; exit 2; fi
                   cat "$FAKE_STATE" 2>/dev/null || echo "${FAKE_ALLOW:-t}" ;;
-  start\ *) true ;;
   *) true ;;
 esac
 FAKE
@@ -165,32 +176,100 @@ rc=0; fake env -u MN56_TEST_LOCK_FD DOCKER_HOST=unix:///other.sock bash scripts/
   >/dev/null 2>&1 || rc=$?
 check 'wrapper rejects a different Docker socket' test "$rc" = 2
 
-# --- One-shot wrapper on HUP: whole COMMAND group stopped, lock released, cleanup ---
+# --- One-shot wrapper on HUP: the whole COMMAND tree stops before "down" --------------
+# COMMAND starts a nested GNU timeout, which puts itself in a new process group
+# (like backend-smoke-e2e.sh does), so signalling one process group is not enough.
 cat >"$work/fake-stack.sh" <<'STACK'
 echo mn56-test-11111111-2222-3333-4444-555555555555 >"$2/jegl-started"
 STACK
-: >"$FAKE_LOG"
-env -u MN56_TEST_LOCK_FD PATH="$work/bin:$PATH" MN56_TEST_STACK_SCRIPT="$work/fake-stack.sh" \
-  bash scripts/mn56-test-run.sh "$state" -- bash -c 'echo $$ >"$1"; sleep 600; echo never' _ "$work/cmd.pid" \
-  >"$work/hup.log" 2>&1 &
-wrapper=$!
-for _ in $(seq 50); do [[ -s $work/cmd.pid ]] && break; sleep 0.1; done
-cmd=$(cat "$work/cmd.pid")
-check 'COMMAND runs in its own process group' test "$(ps -o pgid= -p "$cmd" | tr -d ' ')" = "$cmd"
-check 'COMMAND does not hold the test lock' bash -c '! find /proc/$1/fd -lname "$2" 2>/dev/null | grep -q .' _ "$cmd" "$MN56_TEST_LOCK"
-kill -HUP "$wrapper"
-rc=0; wait "$wrapper" || rc=$?
-check 'wrapper exits 129 on HUP' test "$rc" = 129
-check 'no COMMAND process survives the wrapper' test -z "$(ps -o pid= -g "$cmd")"
-check 'lock free after the wrapper' bash -c 'env -u MN56_TEST_LOCK_FD flock -n "$MN56_TEST_LOCK" true'
-check 'started run is torn down after HUP' grep -q 'compose -p mn56-test-11111111-2222-3333-4444-555555555555 down' "$FAKE_LOG"
-check 'started marker removed' test ! -e "$state/jegl-started"
+cat >"$work/tree.sh" <<'TREE'
+timeout 600 sleep 600 &
+echo $! >>"$1"
+sleep 0.3
+ps -o pid= --ppid $! >>"$1"
+echo $$ >>"$1"
+wait
+TREE
+hup_case() {
+  local mode=$1 rc=0 wrapper
+  : >"$FAKE_LOG"; : >"$work/tree.pids"
+  env -u MN56_TEST_LOCK_FD PATH="$work/bin:$PATH" MN56_TEST_SCOPE="$mode" MN56_TEST_STACK_SCRIPT="$work/fake-stack.sh" \
+    FAKE_TREE_PIDS="$work/tree.pids" FAKE_NO_PG=1 \
+    bash scripts/mn56-test-run.sh "$state" -- bash "$work/tree.sh" "$work/tree.pids" >"$work/hup.log" 2>&1 &
+  wrapper=$!
+  for _ in $(seq 100); do [[ $(wc -l <"$work/tree.pids") -ge 3 ]] && break; sleep 0.1; done
+  local timeout_pid
+  timeout_pid=$(head -n 1 "$work/tree.pids")
+  check "[$mode] nested timeout has its own process group" test "$(ps -o pgid= -p "$timeout_pid" | tr -d ' ')" = "$timeout_pid"
+  check "[$mode] COMMAND does not hold the test lock" bash -c \
+    '! find /proc/$1/fd -lname "$2" 2>/dev/null | grep -q .' _ "$(tail -n 1 "$work/tree.pids")" "$MN56_TEST_LOCK"
+  kill -HUP "$wrapper"
+  wait "$wrapper" || rc=$?
+  check "[$mode] wrapper exits 129 on HUP (got $rc)" test "$rc" = 129
+  check "[$mode] no COMMAND process survives" bash -c 'while read -r p; do [[ -d /proc/$p ]] && exit 1; done <"$1"; true' _ "$work/tree.pids"
+  check "[$mode] down ran only after the tree was gone" bash -c \
+    'grep -q "compose -p mn56-test-11111111-2222-3333-4444-555555555555 down" "$1" && ! grep -q TREE-ALIVE "$1"' _ "$FAKE_LOG"
+  check "[$mode] lock free after the wrapper" bash -c 'env -u MN56_TEST_LOCK_FD flock -n "$MN56_TEST_LOCK" true'
+  check "[$mode] started marker removed" test ! -e "$state/jegl-started"
+}
+hup_case 0
+if timeout 10 systemd-run --user --scope --quiet --collect -- true 2>/dev/null; then
+  hup_case 1
+else
+  echo 'SKIP systemd user scope unavailable here; /proc tracking covered above'
+fi
 
 # --- Janitor without the lock only reports ----------------------------------------------
 out=$(env -u MN56_TEST_LOCK_FD bash -c 'exec 7>>"$MN56_TEST_LOCK"; flock 7
   env PATH="$1/bin:$PATH" bash scripts/mn56-test-janitor.sh --no-tmp --apply --volumes' _ "$work" 2>&1 || true)
 check 'janitor without the lock is report only' grep -q 'report only, nothing is changed' <<<"$out"
 check 'janitor without the lock reports dry run' grep -q 'Mode: dry run' <<<"$out"
+
+# --- Janitor: project lock before re-evaluation and removal; hold cases ----------------
+jan() { env -u MN56_TEST_LOCK_FD HOME="$work/home" PATH="$work/bin:$PATH" MN56_TEST_CEZAR_RUNS="$runs" \
+  FAKE_PS='mn56-test-aaaaaaaa-2222-3333-4444-555555555555\ttrue\n' "$@" bash scripts/mn56-test-janitor.sh --no-tmp --apply; }
+labels() { # pid pidstart boot created ttl state run
+  printf '[{"State":{"Running":true},"Config":{"Labels":{"jegl.test":"true","jegl.owner.pid":"%s","jegl.owner.pidstart":"%s","jegl.boot":"%s","jegl.created":"%s","jegl.ttl":"%s","jegl.state":"%s","jegl.owner.run":"%s"}}}]' "$@"; }
+recent=$(date -u +%Y-%m-%dT%H:%M:%SZ); old=$(date -u -d '-5 hours' +%Y-%m-%dT%H:%M:%SZ)
+jp=mn56-test-aaaaaaaa-2222-3333-4444-555555555555
+projlock=$work/home/.local/state/mn56-test/projects/$jp.lock
+dead_nostate=$(labels 999999999 1 "$boot" "$recent" 7200 - manual)
+: >"$FAKE_LOG"; mkdir -p "$(dirname "$projlock")"
+out=$(exec 8>>"$projlock"; flock 8; jan env FAKE_INSPECT="$dead_nostate" 2>&1)
+check 'stateless stale set: busy project lock skips' grep -q "Skipping $jp: .* is held" <<<"$out"
+check 'stateless stale set: no down while the lock is busy' bash -c '! grep -q "compose .* down" "$1"' _ "$FAKE_LOG"
+: >"$FAKE_LOG"
+out=$(jan env FAKE_INSPECT="$dead_nostate" 2>&1)
+check 'stateless stale set: removed under its project lock' grep -q "compose -p $jp down" "$FAKE_LOG"
+jstate=$work/jstate; mkdir -m 700 "$jstate"; : >"$jstate/.lock"
+: >"$FAKE_LOG"
+out=$(exec 8<>"$jstate/.lock"; flock 8; jan env FAKE_INSPECT="$(labels 999999999 1 "$boot" "$recent" 7200 "$jstate" manual)" 2>&1)
+check 'busy state lock (#16 E2E) skips removal' grep -q "Skipping $jp: $jstate/.lock is held" <<<"$out"
+check 'busy state lock: no down' bash -c '! grep -q "compose .* down" "$1"' _ "$FAKE_LOG"
+: >"$FAKE_LOG"
+out=$(jan env FAKE_INSPECT="$(labels 999999999 '' "$boot" "$old" 3600 - manual)" 2>&1)
+check 'TTL passed but no pidstart: hold, not removed' grep -qE "^$jp +hold" <<<"$out"
+out=$(jan env FAKE_INSPECT="$(labels 999999999 1 other-boot "$old" 3600 - manual)" 2>&1)
+check 'TTL passed after a reboot: hold' grep -qE "^$jp +hold" <<<"$out"
+out=$(jan env FAKE_INSPECT="$(labels $$ "$(guard_pid_start $$)" "$boot" "$recent" 7200 - 22222222-2222-3333-4444-555555555555)" 2>&1)
+check 'owner alive but empty run record: hold' grep -qE "^$jp +hold" <<<"$out"
+check 'hold cases never removed' bash -c '! grep -q "compose .* down" "$1"' _ "$FAKE_LOG"
+mixed='[{"State":{"Running":true},"Config":{"Labels":{"jegl.test":"true","jegl.owner.pid":"1","jegl.state":"/a"}}},{"State":{"Running":true},"Config":{"Labels":{"jegl.test":"true","jegl.owner.pid":"1","jegl.state":"/b"}}}]'
+out=$(jan env FAKE_INSPECT="$mixed" 2>&1)
+check 'containers disagreeing on owner labels: skip' grep -qE "^$jp +skip" <<<"$out"
+
+# --- interface failure on a running stack restores Kafka UI ---------------------------
+undo() { fake env FAKE_KUI=1 FAKE_KUI_ENV="$2" bash -c 'source scripts/mn56-test-guard.sh
+  compose=(docker compose -p P -f compose.yaml -f compose.mn56-interface.yaml -f "$1/jegl-guard.yaml")
+  guard_project=P guard_kafka_ui_before=$2; guard_undo_interface' _ "$work" "$1" 2>&1; }
+: >"$FAKE_LOG"; undo plain '' >/dev/null || true
+check 'interface undo removes integration-interface' grep -q 'compose -p P .* rm -sf integration-interface' "$FAKE_LOG"
+check 'interface undo recreates Kafka UI without the interface overlay' bash -c \
+  'grep "up -d --no-deps --force-recreate kafka-ui" "$1" | grep -qv mn56-interface' _ "$FAKE_LOG"
+: >"$FAKE_LOG"; undo absent '' >/dev/null || true
+check 'interface undo removes a Kafka UI it started' grep -q 'rm -sf kafka-ui' "$FAKE_LOG"
+out=$(undo plain 'SERVER_SERVLET_CONTEXT_PATH=/integration/kafka-ui\n') || true
+check 'interface undo reports a Kafka UI still on the interface path' grep -q 'before: plain, after undo: /integration/kafka-ui' <<<"$out"
 
 # --- Agent scratch detection -----------------------------------------------------------
 scratch=$work/agent-tmp

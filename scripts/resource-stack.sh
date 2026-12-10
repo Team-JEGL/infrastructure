@@ -99,7 +99,8 @@ start() {
 
 start_infra() {
   local service
-  # shellcheck source=scripts/mn56-test-guard.sh
+  # The measure Lint job runs shellcheck without -x; backend-smoke follows it with -x.
+  # shellcheck source=scripts/mn56-test-guard.sh disable=SC1091
   source scripts/mn56-test-guard.sh
   guard_begin oneshot "$project"
   guard_mark_started

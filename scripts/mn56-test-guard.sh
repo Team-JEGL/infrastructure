@@ -8,7 +8,7 @@
 # ${MN56_TEST_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/jegl/mn56-test.env}.
 # The file is parsed, never sourced; only MN56_TEST_* keys are accepted.
 
-guard_config_keys=(MN56_TEST_LOCK MN56_TEST_LOCK_WAIT MN56_TEST_TTL MN56_TEST_ONESHOT_TTL
+guard_config_keys=(MN56_TEST_LOCK_WAIT MN56_TEST_TTL MN56_TEST_ONESHOT_TTL
   MN56_TEST_MIN_AVAILABLE_MIB MN56_TEST_MAX_SWAP_PCT MN56_TEST_MAX_TEMP_C MN56_TEST_SWAP_MIB
   MN56_TEST_PREFLIGHT MN56_TEST_CEZAR_RUNS MN56_TEST_AGENT_TMP MN56_TEST_AGENT_TMP_AGE)
 
@@ -44,9 +44,14 @@ guard_state_dir() {
   printf '%s\n' "$dir"
 }
 
-# MN56_TEST_LOCK overrides the lock only for offline checks.
+# MN56_TEST_LOCK is honoured only in offline-check mode (MN56_TEST_OFFLINE=1);
+# real runs always share the one fixed lock.
 guard_lock_path() {
-  printf '%s\n' "${MN56_TEST_LOCK:-$(guard_state_dir)/lock}"
+  if [[ -n ${MN56_TEST_LOCK:-} && ${MN56_TEST_OFFLINE:-} == 1 ]]; then
+    printf '%s\n' "$MN56_TEST_LOCK"
+  else
+    printf '%s\n' "$(guard_state_dir)/lock"
+  fi
 }
 
 guard_boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
@@ -220,6 +225,8 @@ guard_begin() {
   compose+=(-f "$out")
   guard_project=$project
   guard_preexisting=$(timeout 15 docker ps -q --filter "label=com.docker.compose.project=$project" | wc -l)
+  # interface recreates Kafka UI under a context path; remember how it ran.
+  guard_kafka_ui_before=$(guard_kafka_ui_path "$project")
   printf 'Test guard: %s mode=%s owner=%s pid=%s ttl=%ss\n' "$project" "$mode" "$(guard_owner_run)" "$pid" "$ttl"
 }
 
@@ -312,6 +319,41 @@ guard_mark_started() {
   fi
 }
 
+# Kafka UI of PROJECT: "absent" (not running), "plain" or its context path.
+guard_kafka_ui_path() {
+  local id path
+  id=$(timeout 10 docker ps -q --filter "label=com.docker.compose.project=$1" \
+    --filter label=com.docker.compose.service=kafka-ui) || { echo unknown; return; }
+  [[ -n $id ]] || { echo absent; return; }
+  path=$(timeout 10 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" |
+    sed -n 's/^SERVER_SERVLET_CONTEXT_PATH=//p')
+  echo "${path:-plain}"
+}
+
+# Undo a failed interface on a stack that already ran: remove integration-interface
+# and put Kafka UI back the way it ran before (recreated without the interface
+# overlay, or removed if this action started it).
+guard_undo_interface() {
+  local -a base=()
+  local arg previous=${guard_kafka_ui_before:-unknown} now
+  # The model without "-f compose.mn56-interface.yaml".
+  for arg in "${compose[@]}"; do
+    if [[ $arg == compose.mn56-interface.yaml ]]; then unset 'base[-1]'; continue; fi
+    base+=("$arg")
+  done
+  timeout 60 "${compose[@]}" rm -sf integration-interface >&2 || true
+  case $previous in
+    absent)
+      timeout 60 "${compose[@]}" rm -sf kafka-ui >&2 || true ;;
+    plain)
+      timeout 90 "${base[@]}" up -d --no-deps --force-recreate kafka-ui >&2 || true ;;
+    *) ;;  # Kafka UI already ran under the interface path: same model, nothing to undo.
+  esac
+  now=$(guard_kafka_ui_path "$guard_project")
+  printf 'Kafka UI before: %s, after undo: %s\n' "$previous" "$now" >&2
+  [[ $now == "$previous" || ($previous == unknown) ]]
+}
+
 # EXIT handler for a long-lived start: tear the half-started project down
 # (volumes kept) on failure, or repair an inherited partial core on success.
 guard_on_exit() {
@@ -319,9 +361,10 @@ guard_on_exit() {
   trap - EXIT
   if [[ -n ${guard_project:-} && ${stack_started:-false} == true ]]; then
     if (( rc != 0 )) && [[ ${guard_action:-start} == interface && ${guard_preexisting:-0} -gt 0 ]]; then
-      # The stack was already running: undo only the optional interface.
-      printf 'Interface failed (%s); removing integration-interface from %s.\n' "$rc" "$guard_project" >&2
-      timeout 60 "${compose[@]}" rm -sf integration-interface >&2 || true
+      # The stack was already running: undo only what interface changed.
+      printf 'Interface failed (%s); restoring Kafka UI and removing integration-interface in %s.\n' \
+        "$rc" "$guard_project" >&2
+      guard_undo_interface || echo 'Kafka UI could not be restored; see above.' >&2
     elif (( rc != 0 )); then
       printf '%s failed (%s); removing containers of %s, keeping volumes.\n' "${guard_action:-start}" "$rc" "$guard_project" >&2
       timeout 120 "${compose[@]}" down --remove-orphans >&2 || true

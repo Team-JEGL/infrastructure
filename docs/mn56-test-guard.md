@@ -4,7 +4,7 @@ MN56에서는 운영 서비스와 에이전트가 테스트 스택과 메모리�
 
 ## 동시 실행 정책: 1세트
 
-- 기동 단계는 사용자별 고정 lock `~/.local/state/mn56-test/lock`(`flock`, 디렉터리 0700, 파일 0600) 하나로 직렬화합니다. 로그인 세션, cezar 에이전트, systemd user unit이 모두 같은 경로를 씁니다. 보유자 정보는 `lock.owner`에 기록됩니다(project, mode, cezar run, pid, 시작 시각). `MN56_TEST_LOCK`은 오프라인 검사용으로만 경로를 바꿉니다.
+- 기동 단계는 사용자별 고정 lock `~/.local/state/mn56-test/lock`(`flock`, 디렉터리 0700, 파일 0600) 하나로 직렬화합니다. 로그인 세션, cezar 에이전트, systemd user unit이 모두 같은 경로를 씁니다. 보유자 정보는 `lock.owner`에 기록됩니다(project, mode, cezar run, pid, 시작 시각). `MN56_TEST_LOCK`은 오프라인 검사 모드(`MN56_TEST_OFFLINE=1`)에서만 적용되고, 실제 실행과 설정 파일에서는 무시됩니다.
 - lock이 이미 잡혀 있으면 즉시 종료 코드 3으로 실패하고 보유자를 출력합니다. 기다리려면 `MN56_TEST_LOCK_WAIT=<초>`를 지정합니다.
 - lock을 얻은 뒤에도, 다른 테스트 project의 컨테이너가 실행 중이면 기동을 거부하고(종료 코드 3) project, 소유 run, 작업 디렉터리를 출력합니다. 테스트 project는 `jegl.test=true` label이 있거나 이름이 `mn56-test-<uuid>`, `backend-smoke-<uuid>`, `ops01a-<uuid>`인 것입니다.
 - **fail-closed:** `docker ps`가 실패하거나 시간 초과되면 실행 중인 세트를 확인할 수 없으므로 기동을 거부합니다.
@@ -15,13 +15,14 @@ MN56에서는 운영 서비스와 에이전트가 테스트 스택과 메모리�
 | 모드 | 진입점 | 종료 시 동작 |
 | --- | --- | --- |
 | 장기(long) | `bash scripts/mn56-stack.sh start STATE` | 성공하면 실행 상태를 유지하고, 중단된 E2E가 남긴 Kafka 중지와 `reward_db` 차단을 원복합니다. 기동이 실패하거나 INT/TERM/HUP으로 중단되면 컨테이너와 네트워크를 `down`하고 볼륨은 보존합니다. 기본 TTL은 12시간입니다. |
-| 장기(interface) | `bash scripts/mn56-stack.sh interface STATE REV` | 실패하거나 중단됐을 때, 기존 스택이 없었으면 부분 기동분을 `down`합니다. 이미 실행 중인 스택이 있었으면 `integration-interface`만 제거합니다. |
+| 장기(interface) | `bash scripts/mn56-stack.sh interface STATE REV` | 실패하거나 중단됐을 때, 기존 스택이 없었으면 부분 기동분을 `down`합니다. 이미 실행 중인 스택이 있었으면 `integration-interface`를 제거하고 Kafka UI를 이전 상태로 되돌린 뒤 결과를 확인합니다. Kafka UI가 경로 없이 돌고 있었으면 interface overlay 없이 재생성하고, 이번 작업이 새로 띄운 것이면 제거합니다. |
 | 일회성(oneshot) | `bash scripts/mn56-test-run.sh [--keep\|--reset] STATE -- COMMAND…` | 아래를 참고하세요. 기본 TTL은 2시간입니다. |
 | 일회성(CI) | `backend-smoke.sh`, `resource-measure.sh` | 기존 EXIT trap이 `down --volumes`합니다. HUP 처리를 추가했습니다. |
 
 일회성 래퍼의 동작은 다음과 같습니다.
 
 - 전역 lock을 잡고, state에 기록된 Docker 소켓으로 `DOCKER_HOST`를 고정한 뒤(`DOCKER_CONTEXT`는 해제) `mn56-stack.sh start`를 실행하고 COMMAND를 실행합니다. 자식과 부모의 정리 단계가 같은 엔진을 사용합니다.
+- COMMAND는 전역 lock fd 없이 실행됩니다. 가능하면 고유한 systemd user scope(`systemd-run --user --scope`) 안에서 실행하고, 그렇지 않더라도 1초마다 하위 트리 전체를 pid와 커널 시작 시각 쌍으로 기록합니다. 정리할 때는 scope cgroup과 기록된 모든 프로세스에 TERM을 보내고, 30초 뒤 KILL합니다. 이렇게 하면 `timeout`처럼 새 프로세스 그룹을 만들거나 다른 부모로 옮겨진 프로세스까지 종료되고, 재사용된 pid에는 신호를 보내지 않습니다. 하위 트리가 모두 끝난 것을 확인한 다음에만 원복과 `down`을 진행하며, 남은 프로세스가 있으면 스택을 내리지 않고 실패로 끝냅니다.
 - 컨테이너를 바꾸는 시점에 기동 표시(`STATE/jegl-started`)가 남습니다. 이 표시가 있을 때만, 정상 종료·실패·Ctrl-C·TERM·HUP 어느 경우든 Kafka와 `reward_db`를 원복하고 `down`합니다. 원복 오류(PostgreSQL 조회 실패 포함)는 출력하고 종료 코드에 반영합니다.
 - lock, state lock, Docker 소켓 검증, 실행 중 세트 확인 등으로 거부된 기동에서는 표시가 없으므로 아무것도 원복하거나 내리지 않습니다.
 - 볼륨은 보존합니다. `--reset`을 주면 볼륨도 삭제합니다.
@@ -61,17 +62,17 @@ bash scripts/mn56-test-janitor.sh --record                # 보고를 상태 파
 ```
 
 - **lock이 필요합니다.** 전역 lock을 얻지 못하면 `--apply`나 `--repair-core`를 줘도 보고만 하고 아무것도 바꾸지 않습니다. lock을 얻으면 정리가 끝날 때까지 쥐고 있어 그동안 새 기동이 시작되지 않습니다.
-- 대상은 **모든 컨테이너에 `jegl.test=true`가 붙어 있고 owner label이 일치하는** project뿐입니다. label이 없는 project는 `unmanaged`, 일부만 붙은 project는 `skip`으로 표시하며, 어느 쪽도 절대 건드리지 않습니다.
+- 대상은 **모든 컨테이너에 `jegl.test=true`가 붙어 있고 owner label(run, pid, pidstart, boot, created, ttl, state)이 모두 일치하는** project뿐입니다. label이 없는 project는 `unmanaged`, 일부만 붙은 project는 `skip`으로 표시하며, 어느 쪽도 절대 건드리지 않습니다.
 - 판정 기준은 다음과 같습니다.
 
   | 판정 | 조건 |
   | --- | --- |
-  | `stale`(방치) | owner pid가 없음(같은 boot에서 시작 시각까지 대조), cezar run 기록의 마지막 상태가 finished·failed·stopped·closed, TTL 초과 중 하나 |
-  | `hold`(보류) | `pidstart`가 비어 있거나 boot id가 다르거나, run 기록이 비어 있어 owner를 판단할 수 없음. 삭제하지 않음 |
+  | `stale`(방치) | owner pid가 없음(같은 boot에서 시작 시각까지 대조), cezar run 기록의 마지막 상태가 finished·failed·stopped·closed, 또는 owner를 확인할 수 있는 상태에서 TTL 초과 |
+  | `hold`(보류) | `pidstart`가 비어 있거나 boot id가 달라 owner를 판단할 수 없음(TTL을 넘겨도 보류), 또는 cezar run 기록이 비어 있거나 없음. 삭제하지 않음 |
   | `live` | 그 밖의 경우 |
 
-- **삭제 직전 재검증:** 삭제 직전에 project를 다시 평가해서 여전히 전체 label이 붙어 있고 `stale`인 경우에만 `docker compose -p <project> down`을 실행합니다. 이때 그 project의 state lock(`STATE/.lock`, #16의 lifecycle과 E2E가 쓰는 lock)도 잡습니다. state lock이 사용 중이면 건너뜁니다.
-- **`--repair-core`:** state lock이 비어 있는 살아 있는 세트에서만 Kafka를 다시 시작하고 `reward_db`를 다시 엽니다. 진행 중인 #16 E2E가 의도적으로 Kafka를 멈추거나 `reward_db`를 막은 상태는 건드리지 않습니다.
+- **삭제 순서:** project lock 획득 → 재평가 → 삭제입니다. project lock은 그 project의 state lock(`STATE/.lock`, #16의 lifecycle과 E2E가 쓰는 lock)이고, state 디렉터리나 `.lock`이 없으면 `~/.local/state/mn56-test/projects/<project>.lock`입니다. lock을 얻지 못하면 건너뛰고 보고합니다. lock을 쥔 상태에서 다시 평가해, 여전히 모든 컨테이너의 label이 일치하고 `stale`일 때만 `docker compose -p <project> down`을 실행합니다.
+- **`--repair-core`:** 같은 순서(project lock → 재평가에서 `live` 확인)를 거친 세트에서만 Kafka를 다시 시작하고 `reward_db`를 다시 엽니다. 진행 중인 #16 E2E가 의도적으로 Kafka를 멈추거나 `reward_db`를 막은 상태는 건드리지 않습니다.
 - **에이전트 임시 디렉터리:** `/tmp`와 `MN56_TEST_AGENT_TMP`(기본 `~/.cache/agent-tmp`)에서 내 소유이고 `MN56_TEST_AGENT_TMP_AGE`(기본 24시간) 동안 변경이 없으며 어떤 프로세스의 cwd·열린 파일·매핑·컨테이너 마운트로도 쓰이지 않는 항목을 보고합니다. `--apply`일 때만, 삭제 직전에 다시 판정한 뒤 지웁니다.
 
 ## 메모리·스왑 모니터링

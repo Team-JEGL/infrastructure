@@ -38,9 +38,10 @@ guard_load_config
 now=${MN56_TEST_NOW:-$(date +%s)}
 
 # evaluate PROJECT -> "verdict<TAB>running/total<TAB>owner<TAB>state<TAB>reasons".
-# verdict: stale, live, hold (owner cannot be judged) or skip (not fully labelled).
+# verdict: stale (provably abandoned), live, hold (cannot be judged; never removed)
+# or skip (not fully and consistently labelled; never touched).
 evaluate() {
-  local project=$1 ids inspect running total run pid pidstart boot created ttl state owner
+  local project=$1 ids inspect running total run pid pidstart boot created ttl state owner runstate expired=false
   local -a reasons=() notes=()
   ids=$(timeout 10 docker ps -aq --filter "label=com.docker.compose.project=$project") || return 1
   [[ -n $ids ]] || { printf 'gone\t0/0\t-\t-\tno containers left\n'; return 0; }
@@ -49,52 +50,91 @@ evaluate() {
   total=$(jq length <<<"$inspect")
   running=$(jq '[.[] | select(.State.Running)] | length' <<<"$inspect")
   if ! jq -e 'all(.[]; .Config.Labels["jegl.test"] == "true") and
-      ([.[] | .Config.Labels | [."jegl.owner.run", ."jegl.owner.pid", ."jegl.created"]] | unique | length == 1)' \
-      <<<"$inspect" >/dev/null; then
-    printf 'skip\t%s/%s\t-\t-\tsome containers lack jegl.test or disagree on the owner; never touched\n' "$running" "$total"
+      ([.[] | .Config.Labels | [."jegl.owner.run", ."jegl.owner.pid", ."jegl.owner.pidstart", ."jegl.boot",
+        ."jegl.created", ."jegl.ttl", ."jegl.state"]] | unique | length == 1)' <<<"$inspect" >/dev/null; then
+    printf 'skip\t%s/%s\t-\t-\tsome containers lack jegl.test or disagree on owner labels; never touched\n' "$running" "$total"
     return 0
   fi
-  label() { jq -r --arg key "$1" '.[0].Config.Labels[$key] // empty' <<<"$inspect"; }
-  run=$(label jegl.owner.run) pid=$(label jegl.owner.pid) pidstart=$(label jegl.owner.pidstart)
-  boot=$(label jegl.boot) created=$(label jegl.created) ttl=$(label jegl.ttl) state=$(label jegl.state)
+  run=$(jq -r '.[0].Config.Labels["jegl.owner.run"] // empty' <<<"$inspect")
+  pid=$(jq -r '.[0].Config.Labels["jegl.owner.pid"] // empty' <<<"$inspect")
+  pidstart=$(jq -r '.[0].Config.Labels["jegl.owner.pidstart"] // empty' <<<"$inspect")
+  boot=$(jq -r '.[0].Config.Labels["jegl.boot"] // empty' <<<"$inspect")
+  created=$(jq -r '.[0].Config.Labels["jegl.created"] // empty' <<<"$inspect")
+  ttl=$(jq -r '.[0].Config.Labels["jegl.ttl"] // empty' <<<"$inspect")
+  state=$(jq -r '.[0].Config.Labels["jegl.state"] // empty' <<<"$inspect")
   owner=$(guard_owner_state "$pid" "$pidstart" "$boot")
-  case $owner in
-    dead) reasons+=("owner pid $pid gone") ;;
-    unknown) notes+=("owner pid ${pid:-?} unverifiable (no start time or other boot)") ;;
-  esac
-  case $(guard_run_state "$run") in
-    ended) reasons+=("run $run ended") ;;
-    unknown) [[ $run == manual ]] || notes+=("run $run state unknown") ;;
-  esac
+  runstate=$(guard_run_state "$run")
+  [[ $owner == dead ]] && reasons+=("owner pid $pid gone")
+  [[ $owner == unknown ]] && notes+=("owner pid ${pid:-?} unverifiable (no start time or other boot)")
+  [[ $runstate == ended ]] && reasons+=("run $run ended")
+  [[ $runstate == unknown && $run != manual ]] && notes+=("run $run has no usable record")
   if [[ $ttl =~ ^[0-9]+$ ]] && created=$(date -d "$created" +%s 2>/dev/null) && (( now > created + ttl )); then
-    reasons+=("TTL ${ttl}s passed")
+    expired=true
   fi
-  local verdict=live
-  if (( ${#reasons[@]} > 0 )); then verdict=stale; elif [[ $owner == unknown ]]; then verdict=hold; fi
-  local text
+  # A passed TTL removes only when the owner is known; an unverifiable owner holds.
+  if [[ $expired == true ]]; then
+    if [[ $owner == unknown ]]; then notes+=("TTL ${ttl}s passed but owner unverifiable"); else reasons+=("TTL ${ttl}s passed"); fi
+  fi
+  local verdict=live text
+  if (( ${#reasons[@]} > 0 )); then
+    verdict=stale
+  elif [[ $owner == unknown || ($runstate == unknown && $run != manual) ]]; then
+    verdict=hold
+  fi
   text=$(IFS=';'; echo "${reasons[*]}${reasons[*]:+${notes[*]:+;}}${notes[*]}")
   printf '%s\t%s/%s\t%s\t%s\t%s\n' "$verdict" "$running" "$total" "${run:--}" "${state:--}" "${text:-owner alive, within TTL}"
 }
 
-# Runs FUNCTION while holding STATE/.lock (the lifecycle and E2E lock of #16).
-with_state_lock() {
-  local state=$1 fd rc=0
-  shift
-  [[ -d $state && -f $state/.lock ]] || { "$@"; return; }
-  exec {fd}<>"$state/.lock"
+# Lock guarding one project's containers: its state's .lock (the lifecycle and
+# E2E lock of mn56-stack.sh), or a janitor lock per project when there is none.
+project_lock_path() {
+  local project=$1 state=$2 dir
+  if [[ $state == /* && -f $state/.lock ]]; then
+    printf '%s\n' "$state/.lock"
+  else
+    dir=$(guard_state_dir)/projects
+    (umask 077; mkdir -p -- "$dir"; : >>"$dir/$project.lock")
+    printf '%s\n' "$dir/$project.lock"
+  fi
+}
+
+# with_project_lock PROJECT STATE EXPECTED ACTION: take the project lock, re-evaluate,
+# and run ACTION PROJECT only if the verdict still equals EXPECTED. Skips (reports)
+# when the lock is busy or the verdict changed.
+with_project_lock() {
+  local project=$1 state=$2 expected=$3 action=$4 lockfile fd rc=0 verdict counts owner reasons
+  lockfile=$(project_lock_path "$project" "$state")
+  exec {fd}<>"$lockfile"
   if ! flock -n "$fd"; then
     exec {fd}>&-
-    printf 'state %s is busy (lifecycle or E2E running); skipped\n' "$state"
+    printf 'Skipping %s: %s is held (lifecycle, E2E or another janitor)\n' "$project" "$lockfile"
     return 0
   fi
-  "$@" || rc=$?
+  IFS=$'\t' read -r verdict counts owner _ reasons < <(evaluate "$project" || echo error)
+  if [[ $verdict != "$expected" ]]; then
+    printf 'Skipping %s: now %s (%s)\n' "$project" "$verdict" "${reasons:-evaluation failed}"
+  else
+    "$action" "$project" "$reasons" || rc=$?
+  fi
   exec {fd}>&-
   return "$rc"
 }
 
+# Actions run only through with_project_lock (invoked indirectly).
+# shellcheck disable=SC2317,SC2329 # invoked indirectly via with_project_lock
+act_down() {
+  local args=(down --remove-orphans)
+  [[ $volumes == true ]] && args+=(--volumes)
+  printf 'Removing %s (%s): %s\n' "$1" "${args[*]}" "$2"
+  (cd / && timeout 180 docker compose -p "$1" "${args[@]}") && removed=$((removed + 1))
+}
+# shellcheck disable=SC2317,SC2329 # invoked indirectly via with_project_lock
+act_repair() { guard_repair_project "$1" || echo "$1: repair incomplete"; }
+
 report() {
   local lock lock_fd project line verdict counts owner state reasons
   local -a stale=() live=()
+  removed=0
   lock=$(guard_lock_path)
   (umask 077; : >>"$lock")
   exec {lock_fd}>>"$lock"
@@ -121,7 +161,7 @@ report() {
     IFS=$'\t' read -r verdict counts owner state reasons < <(evaluate "$project")
     printf '%-48s %-9s %-7s %-10s %s\n' "$project" "$verdict" "$counts" "${owner:0:10}" "$reasons"
     case $verdict in
-      stale) stale+=("$project") ;;
+      stale) stale+=("$project"$'\t'"$state") ;;
       live) live+=("$project"$'\t'"$state") ;;
     esac
   done
@@ -133,27 +173,16 @@ report() {
   for line in "${live[@]}"; do
     project=${line%%$'\t'*} state=${line#*$'\t'}
     if [[ $repair == true ]]; then
-      with_state_lock "$state" guard_repair_project "$project" || echo "$project: repair incomplete"
+      with_project_lock "$project" "$state" live act_repair
     else
       guard_repair_project "$project" --dry-run || echo "$project: core state could not be read"
     fi
   done
 
-  local removed=0
-  for project in "${stale[@]}"; do
+  for line in "${stale[@]}"; do
     [[ $apply == true ]] || continue
-    # Re-check right before removal: still fully labelled, still abandoned.
-    IFS=$'\t' read -r verdict counts owner state reasons < <(evaluate "$project")
-    if [[ $verdict != stale ]]; then
-      printf 'Skipping %s: now %s (%s)\n' "$project" "$verdict" "$reasons"
-      continue
-    fi
-    local args=(down --remove-orphans)
-    [[ $volumes == true ]] && args+=(--volumes)
-    printf 'Removing %s (%s): %s\n' "$project" "${args[*]}" "$reasons"
-    # shellcheck disable=SC2329 # invoked through with_state_lock
-    remove() { (cd / && timeout 180 docker compose -p "$project" "${args[@]}"); }
-    if with_state_lock "$state" remove; then removed=$((removed + 1)); fi
+    project=${line%%$'\t'*} state=${line#*$'\t'}
+    with_project_lock "$project" "$state" stale act_down
   done
 
   local tmp_count=0 tmp_kib=0 tmp_removed=0 kib path
@@ -185,14 +214,18 @@ if [[ $record == false ]]; then
   exit
 fi
 dir=$(guard_state_dir)
-record_line=$dir/janitor-summary.tmp
+record_line=$(mktemp "$dir/janitor-summary.XXXXXX")
+last=$(mktemp "$dir/janitor-last.XXXXXX")
+trap 'rm -f -- "$record_line" "$last"' EXIT
 rc=0
-report 2>&1 | tee "$dir/janitor-last.log.tmp" || rc=$?
-mv -- "$dir/janitor-last.log.tmp" "$dir/janitor-last.log"
+report 2>&1 | tee "$last" || rc=$?
+mv -- "$last" "$dir/janitor-last.log"
 if [[ -s $record_line ]]; then
+  # Concurrent --record runs append one at a time.
+  exec {history_fd}>>"$dir/janitor-history.lock"
+  flock -w 30 "$history_fd"
   cat -- "$record_line" >>"$dir/janitor-history.log"
   tail -n 2000 -- "$dir/janitor-history.log" >"$dir/janitor-history.tmp"
   mv -- "$dir/janitor-history.tmp" "$dir/janitor-history.log"
 fi
-rm -f -- "$record_line"
 exit "$rc"
