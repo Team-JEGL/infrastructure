@@ -127,16 +127,16 @@ PG_BIN_DIR=/usr/lib/postgresql/18/bin timeout 100 bash scripts/backend-smoke-e2e
 ```bash
 timeout 220 sg docker -c 'bash scripts/mn56-auth-e2e.sh /absolute/path/to/mn56-state'
 timeout -k 30 650 sg docker -c 'bash scripts/mn56-auth-e2e.sh /absolute/path/to/mn56-state --core'
-timeout -k 30 650 sg docker -c 'bash scripts/mn56-auth-e2e.sh /absolute/path/to/mn56-state --core --backchannel'  # 선택
+timeout -k 30 650 sg docker -c 'bash scripts/mn56-auth-e2e.sh /absolute/path/to/mn56-state --backchannel'
 ```
 
 - fixture가 `svc-auth-service`용 새 RS256 키를 0600 로컬 파일에 생성하고 공개 JWK만 내부 JWKS에 게시합니다. Auth의 trust store는 같은 스택의 TLS 인증서를 신뢰합니다.
-- `--core`는 같은 실행에서 활성화한 사용자의 액세스 토큰으로 참여·완료, 보상·레벨, SSE, HTTP·Kafka 멱등성, Kafka 복구, DLT 재처리를 확인합니다. Kafka를 재기동하고 Reward DB 연결을 잠시 차단합니다. 중단 시 종료 처리에서 이 실행이 변경한 서비스를 복구합니다.
-- Auth OP 로그아웃과 세션 폐기는 기본 실행에 포함됩니다. `--backchannel`을 추가하면 실패하는 격리 HTTPS 대상으로 보내는 Auth outbox 적재를 별도로 확인합니다. 고정 Web BFF에는 Back-Channel Logout 수신 경로가 없으므로 제품 전달은 미구현입니다.
+- `--core`는 같은 실행에서 활성화한 사용자의 액세스 토큰으로 참여·완료, 보상·레벨, SSE, HTTP·Kafka 멱등성, Kafka 복구, DLT 재처리를 확인합니다. 테스트 스택의 관리 토큰으로 챌린지를 생성·게시하고, 누적 진행과 실제 배지 지급도 검증합니다. Kafka를 재기동하고 Reward DB 연결을 잠시 차단합니다. 중단 시 종료 처리에서 이 실행이 변경한 서비스를 복구합니다.
+- Auth OP 로그아웃과 세션 폐기는 기본 실행에 포함됩니다. `--backchannel`은 별도 BFF 로그인을 수행하고 Auth outbox의 HTTPS 요청을 스택 내부 relay로 실제 BFF에 전달합니다. 같은 쿠키의 보호 요청이 거부되고 같은 logout token을 재전송해도 폐기 상태가 유지되는지 검증합니다. 두 옵션을 조합할 수 있습니다.
 - 종료 코드는 0 성공, 1 검증 실패, 2 잘못된 인자, 4 Kafka 레코드 조회 실패입니다. 기존 고정 스모크의 직접 가입 401은 3입니다.
 - DLT 조회는 파티션 오프셋 차이와 실제 레코드 수를 비교합니다. 트랜잭션 제어 레코드나 오프셋 공백으로 일치하지 않으면 조회 실패로 처리합니다.
 
-### 새 state 실측 기록
+### 이전 리비전 실측 기록
 
 MN56에서 장기 스택과 다른 루프백 포트(`MN56_PORT_OFFSET=1000`)로 새 state를 초기화했다. 버전 관리된 fixture와 Compose 설정을 사용했고, 아래 SHA의 검증된 JAR를 재사용했다. 새 Auth DB의 Flyway V1–V8 성공을 확인했다.
 문서의 기본 명령과 선택 옵션을 포함한 `--core --backchannel` 명령을 실행했으며 모두 종료 코드 0이었다. 최초 `--core` 실행은 작업 세션 중단으로 멈춰 같은 신규 state에서 다시 실행했다.
@@ -164,3 +164,46 @@ MN56에서 장기 스택과 다른 루프백 포트(`MN56_PORT_OFFSET=1000`)로 
 | 로그아웃·세션 폐기·Back-Channel Logout | 미구현 | Auth 세션 폐기, refresh 거절, 선택 실행의 outbox 적재 확인. 고정 Web BFF에는 수신 API가 없다. 수신 구현은 Web BFF PR #3에서 별도 진행 중이다. |
 | Kafka 장애 복구 | 통과 | 중단 중 완료 outbox 보존, 재기동 후 이벤트 발행·보상·알림, DLT 원본 재처리 후 XP 21·포인트 9 |
 | 중복 이벤트·요청 | 통과 | 같은 완료 ID, 동일 Kafka 레코드 재게시 후 inbox와 알림 각 1건, DLT 0건 |
+
+### 2026-12-10 main 재검증
+
+Infrastructure 기준은 `6ace58185e586487946824230fb535aa556ae376`이다. 서비스별 main HEAD를 빌드 전에 확인하고, JDK 25와 Gradle `--no-daemon --max-workers=2`로 하나씩 빌드했다. 아래 6개 앱을 새 state 한 세트에서 `MN56_PORT_OFFSET=1000`으로 기동했다. Platform Common은 독립 라이브러리로 `assemble`을 실행했다.
+
+| 서비스 | main SHA |
+| --- | --- |
+| Auth | `f982a45d6a52b2aff93776e45865ff3f1297a944` |
+| User | `280f4a49aa0c2dc2d24223e61e5ca2b814ea2317` |
+| Challenge | `4b76fabf1a873d34ff6434ef262ee316936f1c93` |
+| Reward | `745d1216154d2947078e2f5d5a854dc170684e55` |
+| Notification | `afab561eb7c8bf81e2177c0888b2ca465e5f80f8` |
+| Web BFF | `f8670c5b4ae970421b542a2d09a4545a28d8b3fa` |
+| Platform Common | `00acb0329a3ebe0de375d39c2b87ab29e7a492d2` |
+
+| # | 필수 시나리오 | 판정 | 실측 근거 | 관련 서비스 SHA |
+| --- | --- | --- | --- | --- |
+| 1 | 가입·인증 메일 | 통과 | HTTP 202, Auth 미활성 계정, 등록 Kafka 레코드 1건, Notification `SENT`와 전달 레코드 1건, Mailpit 메일 확인 | Auth `f982a45`, Notification `afab561` |
+| 2 | 이메일 인증·활성화 | 통과 | HTTP 204, Auth 활성화 시각, 활성화 Kafka 레코드 1건 | Auth `f982a45` |
+| 3 | Kafka 프로필 생성 | 통과 | 활성화 이벤트의 계정 ID로 User DB 프로필 1개, 레벨 1·XP 0 | Auth `f982a45`, User `280f4a4` |
+| 4 | 로그인·토큰 갱신 | 통과 | 브라우저 로그인과 PKCE 코드 교환, refresh HTTP 200·토큰 회전, 동일 세션 DB 활성 행 1개 | Auth `f982a45` |
+| 5 | 챌린지 라이프사이클 | 통과 | 초안 201·게시 200·실사용자 참여 201·진행 204. 같은 키 재전송 후 진행 2·완료 1, 완료 Kafka 레코드 `01a25d52-9cbc-7745-aca3-153cbe2d3b9d` 1건, 원장 포인트 3 지급 1행 | Challenge `4b76fab`, Reward `745d121` |
+| 6 | 완료 보상 지급 | 통과 | 참여·완료 HTTP 201, 완료 이벤트 소비 후 Reward XP 7·포인트 3, 완료 알림 1건 | Challenge `4b76fab`, Reward `745d121`, Notification `afab561` |
+| 7 | XP·레벨 동기화 | 통과 | Reward·User 레벨 2, User DB XP 7, 레벨 상승 알림 1건. DLT 재처리 후 XP 21 | Reward `745d121`, User `280f4a4`, Notification `afab561` |
+| 8 | 배지 획득·알림 | 통과 | 게시 챌린지 실제 완료, UUIDv7 배지 지급 행 1개, `badge.award.granted.v1` 레코드 `01a25d52-ceb2-7c13-ba33-d12edcf00788` 1건, 동일 이벤트의 `BADGE_AWARDED` 알림과 SSE 일치 | Challenge `4b76fab`, Reward `745d121`, Notification `afab561` |
+| 9 | SSE 실시간 알림 | 통과 | 실시간 `notification.created`와 알림 DB ID `01a25d52-cfc1-756f-9d7a-e4fd6822fdbe` 일치. `Last-Event-ID` 재접속에서 같은 알림 재수신 | Notification `afab561` |
+| 10 | 로그아웃·세션 폐기 | 통과 | BFF 쿠키로 보호 GET 200. Auth OP 로그아웃 302, Auth 세션 폐기 및 outbox 전달 후 행 제거. 같은 쿠키로 PATCH·GET 401. 같은 logout token 재전송 200, Redis SID·JTI 값과 만료 시각 불변 | Auth `f982a45`, Web BFF `f8670c5`, User `280f4a4` |
+| 11 | Kafka 장애 복구 | 통과 | 중단 중 완료 outbox 미발행 및 잔액 유지. 재기동 후 발행·알림, XP 14·포인트 6. 접속 장애로 DLT에 보존된 원본 재처리 후 XP 21·포인트 9 | Challenge `4b76fab`, Reward `745d121`, Notification `afab561`, User `280f4a4` |
+| 12 | 중복 이벤트·요청 | 통과 | 같은 완료 요청의 completion ID 일치. 동일 Kafka 레코드 재게시 후 Reward inbox·알림 각각 1건, 해당 이벤트 DLT 0건 | Challenge `4b76fab`, Reward `745d121`, Notification `afab561` |
+
+기본, `--core`, `--backchannel` 모두 종료 코드 0이었다. 리뷰 수정 후 같은 프로젝트에서 relay만 재시작하고 옵션 경로를 실측했다. `reset`으로 종료하고 이 프로젝트의 컨테이너·볼륨·네트워크가 각각 0개임을 확인했다.
+
+| 측정 시점 | 가용 메모리 (`free -h`) | Swap 사용 / 전체 | CPU Tctl |
+| --- | --- | --- | --- |
+| 시작 전 | 11 GiB | 656 MiB / 4.0 GiB | 30.6 °C |
+| 빌드 후 | 10 GiB | 656 MiB / 4.0 GiB | 85.6 °C |
+| 스택 기동 후 | 8.9 GiB | 656 MiB / 4.0 GiB | 69.1 °C |
+| 기본 E2E 후 | 9.0 GiB | 656 MiB / 4.0 GiB | 75.0 °C |
+| `--core` 후 | 9.0 GiB | 656 MiB / 4.0 GiB | 60.1 °C |
+| `--backchannel` 후 | 8.8 GiB | 656 MiB / 4.0 GiB | 70.4 °C |
+| 정리 후 | 11 GiB | 656 MiB / 4.0 GiB | 46.1 °C |
+
+가용 메모리 3 GiB 및 swap 50% 중단 기준에 도달하지 않았다. Challenge·Reward를 포함한 모든 빌드에서 `ClassFormatError: Truncated class file`이 발생하지 않아 Gradle 캐시를 유지했다. 이전 오류의 원인은 재현 자료가 없어 확인하지 못했다.
