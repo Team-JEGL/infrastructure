@@ -10,6 +10,7 @@ case $mode in
   mn56) tls_days=30; auth_san=dns:auth-service,ip:127.0.0.1 ;;
   *) echo "Unknown fixture mode: $mode" >&2; exit 2 ;;
 esac
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd "$work"
 mkdir data auth-service user-service challenge-service reward-service notification-service web-bff
 
@@ -118,7 +119,18 @@ if [[ $mode == mn56 ]]; then
   jq -ce '{keys: [del(.d) | select(.kid == "web-bff" and .n and .e)]} | select(.keys | length == 1)' \
     web-bff/signing.jwk >oauth-client/jwks.json
   jq -ce '{keys: [del(.d)]}' auth-service/notification-client.jwk >oauth-client/notification.json
+  mkdir backchannel-relay
+  keytool -genkeypair -alias relay -keyalg RSA -keysize 2048 -validity "$tls_days" \
+    -dname CN=backchannel-relay -ext SAN=dns:backchannel-relay -storetype PKCS12 \
+    -keystore backchannel-relay/tls.p12 -storepass:env FIXTURE_STORE_PASSWORD
+  keytool -exportcert -alias relay -keystore backchannel-relay/tls.p12 \
+    -storepass:env FIXTURE_STORE_PASSWORD -rfc -file backchannel-relay/tls.cer
   cp web-bff/trust.jks auth-service/trust.jks
+  keytool -importcert -noprompt -alias relay -file backchannel-relay/tls.cer \
+    -keystore auth-service/trust.jks -storepass:env FIXTURE_STORE_PASSWORD
+  printf '%s\n' "$FIXTURE_STORE_PASSWORD" >backchannel-relay/tls.password
+  timeout 20 javac --release 21 -d backchannel-relay "$script_dir/mn56-backchannel-e2e.java"
+  printf '1\n' >backchannel-relay/version
   chmod 0755 oauth-client
   chmod 0644 oauth-client/{jwks,notification}.json
   client_jwks=http://oauth-client-jwks/jwks.json
@@ -162,8 +174,7 @@ if [[ $mode == mn56 ]]; then
   cat >>auth-service/application.properties <<'PROPERTIES'
 auth.oauth.clients[0].service-scopes=auth.account:register
 auth.oauth.clients[0].post-logout-redirect-uri=https://browser.example.test/
-# Explicitly failing HTTPS RP test target. The pinned Web BFF has no receiver.
-auth.oauth.clients[0].back-channel-logout-uri=https://auth-service:8443/mn56-unavailable-logout-receiver
+auth.oauth.clients[0].back-channel-logout-uri=https://backchannel-relay:8443/api/v1/auth/backchannel-logout
 auth.oauth.back-channel-logout.initial-backoff=5s
 auth.oauth.clients[1].id=svc-auth-service
 auth.oauth.clients[1].jwks-uri=http://oauth-client-jwks/notification.json
@@ -221,6 +232,8 @@ notification.jwt.issuer=$issuer
 notification.jwt.jwks=$issuer/oauth2/jwks
 PROPERTIES
 
+bff_scopes=openid,auth.session:manage
+if [[ $mode == mn56 ]]; then bff_scopes+=,user.profile:read; fi
 cat >web-bff/application.properties <<PROPERTIES
 spring.data.redis.host=redis
 spring.data.redis.password=$(cat data/redis.password)
@@ -230,7 +243,7 @@ bff.post-logout-redirect-uri=https://browser.example.test/
 bff.signing-jwk=/fixtures/signing.jwk
 bff.session-lifetime=30m
 bff.idle-timeout=10m
-bff.scopes=openid,auth.session:manage
+bff.scopes=$bff_scopes
 bff.access-token-audience=auth-service
 bff.user-service-base-url=http://user-service:8080
 PROPERTIES
