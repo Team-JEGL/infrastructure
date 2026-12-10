@@ -183,6 +183,9 @@ cat >"$work/fake-stack.sh" <<'STACK'
 echo mn56-test-11111111-2222-3333-4444-555555555555 >"$2/jegl-started"
 STACK
 cat >"$work/tree.sh" <<'TREE'
+# Like the #18 runners (mn56-auth-e2e.sh): take the state lock without waiting.
+exec 9<>"$2/.lock"
+if flock -n 9; then echo locked >"$2/tree.lock-ok"; fi
 timeout 600 sleep 600 &
 echo $! >>"$1"
 sleep 0.3
@@ -192,10 +195,10 @@ wait
 TREE
 hup_case() {
   local mode=$1 rc=0 wrapper
-  : >"$FAKE_LOG"; : >"$work/tree.pids"
+  : >"$FAKE_LOG"; : >"$work/tree.pids"; : >>"$state/.lock"; rm -f "$state/tree.lock-ok"
   env -u MN56_TEST_LOCK_FD PATH="$work/bin:$PATH" MN56_TEST_SCOPE="$mode" MN56_TEST_STACK_SCRIPT="$work/fake-stack.sh" \
     FAKE_TREE_PIDS="$work/tree.pids" FAKE_NO_PG=1 \
-    bash scripts/mn56-test-run.sh "$state" -- bash "$work/tree.sh" "$work/tree.pids" >"$work/hup.log" 2>&1 &
+    bash scripts/mn56-test-run.sh "$state" -- bash "$work/tree.sh" "$work/tree.pids" "$state" >"$work/hup.log" 2>&1 &
   wrapper=$!
   for _ in $(seq 100); do [[ $(wc -l <"$work/tree.pids") -ge 3 ]] && break; sleep 0.1; done
   local timeout_pid
@@ -203,6 +206,7 @@ hup_case() {
   check "[$mode] nested timeout has its own process group" test "$(ps -o pgid= -p "$timeout_pid" | tr -d ' ')" = "$timeout_pid"
   check "[$mode] COMMAND does not hold the test lock" bash -c \
     '! find /proc/$1/fd -lname "$2" 2>/dev/null | grep -q .' _ "$(tail -n 1 "$work/tree.pids")" "$MN56_TEST_LOCK"
+  check "[$mode] COMMAND can take the state lock (flock -n), as the #18 runners do" test -e "$state/tree.lock-ok"
   kill -HUP "$wrapper"
   wait "$wrapper" || rc=$?
   check "[$mode] wrapper exits 129 on HUP (got $rc)" test "$rc" = 129

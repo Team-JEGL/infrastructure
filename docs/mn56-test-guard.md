@@ -34,6 +34,12 @@ MN56에서는 운영 서비스와 에이전트가 테스트 스택과 메모리�
 bash scripts/mn56-test-run.sh "$state" -- bash scripts/mn56-auth-e2e.sh "$state" --core
 ```
 
+PR #18 실행기(`mn56-auth-e2e.sh --core|--backchannel`, `mn56-challenge-e2e.sh`, `mn56-backchannel-e2e.sh`)도 같은 방식으로 감쌀 수 있습니다.
+
+- 래퍼는 스택 기동이 끝나면 `$state/.lock`을 놓습니다. 그래서 실행기의 `flock -n`이 성공합니다.
+- 실행기는 컨테이너를 `exec`·`stop`·`start`만 하고 재생성하지 않습니다. 그래서 owner label과 메모리 제한이 유지됩니다.
+- `backend-smoke-e2e.sh`의 중첩 `timeout`이 새 프로세스 그룹을 만들어도 scope와 /proc 추적으로 함께 종료합니다.
+
 SIGKILL을 받거나 에이전트 프로세스 트리가 강제로 종료되면 trap이 실행되지 않습니다. 이런 세트는 아래의 방치 감지로 찾습니다.
 
 ## 소유 정보 label
