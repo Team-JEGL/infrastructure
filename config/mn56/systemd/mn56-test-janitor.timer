@@ -1,0 +1,11 @@
+# Every 20 minutes. Enable only through the procedure in docs/mn56-test-guard.md.
+[Unit]
+Description=Every 20 minutes: report abandoned MN56 integration test environments
+
+[Timer]
+OnCalendar=*:0/20
+RandomizedDelaySec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

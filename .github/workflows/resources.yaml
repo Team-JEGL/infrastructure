@@ -54,7 +54,9 @@ jobs:
           distribution: temurin
           java-version: '25'
       - name: Lint
-        run: shellcheck -x scripts/backend-smoke.sh scripts/resource-{build,fixtures,stack}.sh
+        run: shellcheck -x scripts/backend-smoke.sh scripts/resource-{build,fixtures,stack}.sh scripts/mn56-test-*.sh
+      - name: Check the test environment guard offline
+        run: bash scripts/mn56-test-guard-check.sh
       - name: Build pinned integration revisions
         run: bash scripts/resource-build.sh "$RUNNER_TEMP/backend-jars" scripts/backend-smoke-revisions.tsv
       - name: Run disposable backend smoke

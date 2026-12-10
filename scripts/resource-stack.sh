@@ -16,6 +16,7 @@ stack_init() {
   trap stack_cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  trap 'exit 129' HUP
 }
 
 stack_cleanup() {
@@ -98,7 +99,11 @@ start() {
 
 start_infra() {
   local service
-  stack_started=true
+  # The measure Lint job runs shellcheck without -x; backend-smoke follows it with -x.
+  # shellcheck source=scripts/mn56-test-guard.sh disable=SC1091
+  source scripts/mn56-test-guard.sh
+  guard_begin oneshot "$project"
+  guard_mark_started
   for service in "${infra[@]}"; do start "$service"; done
   provision_topics
 }
