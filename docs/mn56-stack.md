@@ -20,7 +20,7 @@ bash scripts/mn56-stack.sh stop "$state"                      # 데이터 보존
 # 일회용 테스트가 끝났으면 stop 대신 reset을 실행하여 볼륨까지 정리합니다.
 ```
 
-구형 state에 서비스 토큰 키, 공개 JWKS 또는 Auth TLS trust store가 없으면 `start`는 컨테이너를 기동하기 전에 종료합니다. 기존 state와 볼륨은 보존하고 위 절차의 `init`에 사용하지 않은 경로를 지정하세요. 같은 포트를 쓸 때는 기존 state를 `stop`하여 포트를 비웁니다. 장기 스택을 유지하며 추가 기동하려면 새 state를 만드는 `init` 명령 앞에 `MN56_PORT_OFFSET=1000`을 붙이세요. 이 값은 state에 저장되며 후속 기동에도 적용됩니다.
+구형 state에 서비스 토큰 키, 공개 JWKS, Auth TLS trust store 또는 Back-Channel Logout용 HTTPS relay fixture가 없으면 `start`는 컨테이너를 기동하기 전에 종료합니다. 기존 state와 볼륨은 보존하고 위 절차의 `init`에 사용하지 않은 경로를 지정하세요. 같은 포트를 쓸 때는 기존 state를 `stop`하여 포트를 비웁니다. 장기 스택을 유지하며 추가 기동하려면 새 state를 만드는 `init` 명령 앞에 `MN56_PORT_OFFSET=1000`을 붙이세요. 이 값은 state에 저장되며 후속 기동에도 적용됩니다.
 
 ## 테스트 OAuth 클라이언트
 

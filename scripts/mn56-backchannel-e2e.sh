@@ -9,7 +9,12 @@ mn56_relay_exec() {
 
 mn56_backchannel_cleanup() {
   [[ -n $e2e_relay_sid ]] || return 0
-  mn56_relay_exec rm -rf -- "/capture/$e2e_relay_sid"
+  mn56_relay_exec sh -ec '
+    if [ -d "$1" ]; then
+      mv -T -- "$1" "$1.retired"
+    fi
+    rm -rf -- "$1.retired"
+  ' sh "/capture/$e2e_relay_sid"
 }
 
 mn56_redirect_config() {

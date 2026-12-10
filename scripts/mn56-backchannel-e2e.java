@@ -10,8 +10,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.KeyStore;
 import java.time.Duration;
 import java.util.Base64;
@@ -89,12 +91,15 @@ class Mn56BackchannelRelay {
         Path armed = CAPTURE.resolve(sid.group(1));
         Path captured = armed.resolve("delivery.form");
         if (!Files.isDirectory(armed) || Files.exists(captured)) return;
-        Path temporary = Files.createTempFile(armed, "delivery-", ".tmp");
+        Path temporary = null;
         try {
-            Files.write(temporary, body);
+            temporary = Files.createTempFile(armed, "delivery-", ".tmp");
+            Files.write(temporary, body, StandardOpenOption.WRITE);
             Files.move(temporary, captured, StandardCopyOption.ATOMIC_MOVE);
+        } catch (NoSuchFileException ignored) {
+            // Cleanup withdrew the SID directory while the BFF request was in flight.
         } finally {
-            Files.deleteIfExists(temporary);
+            if (temporary != null) Files.deleteIfExists(temporary);
         }
     }
 }

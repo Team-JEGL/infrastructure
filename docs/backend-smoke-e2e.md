@@ -194,7 +194,7 @@ Infrastructure 기준은 `6ace58185e586487946824230fb535aa556ae376`이다. 서�
 | 11 | Kafka 장애 복구 | 통과 | 중단 중 완료 outbox 미발행 및 잔액 유지. 재기동 후 발행·알림, XP 14·포인트 6. 접속 장애로 DLT에 보존된 원본 재처리 후 XP 21·포인트 9 | Challenge `4b76fab`, Reward `745d121`, Notification `afab561`, User `280f4a4` |
 | 12 | 중복 이벤트·요청 | 통과 | 같은 완료 요청의 completion ID 일치. 동일 Kafka 레코드 재게시 후 Reward inbox·알림 각각 1건, 해당 이벤트 DLT 0건 | Challenge `4b76fab`, Reward `745d121`, Notification `afab561` |
 
-기본, `--core`, `--backchannel` 모두 종료 코드 0이었다. 리뷰 수정 후 같은 프로젝트에서 relay만 재시작하고 옵션 경로를 실측했다. `reset`으로 종료하고 이 프로젝트의 컨테이너·볼륨·네트워크가 각각 0개임을 확인했다.
+기본, `--core`, `--backchannel` 모두 종료 코드 0이었다. 전송 캡처 정리의 최종 경합 수정은 스택 정리 후 합성 바이트를 사용한 로컬 검사로 확인했다. 리뷰 수정 후 같은 프로젝트에서 relay만 재시작하고 옵션 경로를 실측했다. `reset`으로 종료하고 이 프로젝트의 컨테이너·볼륨·네트워크가 각각 0개임을 확인했다.
 
 | 측정 시점 | 가용 메모리 (`free -h`) | Swap 사용 / 전체 | CPU Tctl |
 | --- | --- | --- | --- |
