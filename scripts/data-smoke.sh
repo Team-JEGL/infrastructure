@@ -9,7 +9,7 @@ scratch=$(mktemp -d)
 source=(docker compose --env-file .env.example -p "$project" -f compose.data.yaml)
 target=(docker compose --env-file .env.example -p "$project-restore" -f compose.data.yaml -f compose.data.production.yaml)
 legacy=(auth user reward challenge badge notification)
-migration=(social content recommendation activity schedule deliberation moderation asset commerce)
+migration=(social content recommendation activity schedule deliberation moderation asset community commerce)
 services=("${legacy[@]}")
 export DATA_SECRET_DIR="$scratch/secrets"
 

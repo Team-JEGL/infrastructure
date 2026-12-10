@@ -143,40 +143,55 @@
     },
     {
       "name": "social.relationship.events",
-      "status": "candidate",
+      "status": "draft",
       "phases": [
         "E1"
       ],
       "eventTypes": [
-        "social.follow.created.v1",
-        "social.follow.deleted.v1",
-        "social.follow.requested.v1",
-        "social.block.created.v1"
-      ]
-    },
-    {
-      "name": "social.group.events",
-      "status": "candidate",
-      "phases": [
-        "E1"
-      ],
-      "eventTypes": [
-        "social.group.created.v1",
-        "social.group.member-joined.v1",
-        "social.group.member-left.v1",
-        "social.group.role-changed.v1"
+        "social.relationship.follow-created.v1",
+        "social.relationship.follow-deleted.v1",
+        "social.relationship.follow-requested.v1",
+        "social.relationship.block-created.v1",
+        "social.relationship.block-deleted.v1"
       ]
     },
     {
       "name": "content.catalog.events",
-      "status": "candidate",
+      "status": "draft",
       "phases": [
         "E1"
       ],
       "eventTypes": [
-        "content.item.registered.v1",
-        "content.item.approved.v1",
-        "content.item.updated.v1"
+        "content.catalog.item-registered.v1",
+        "content.catalog.item-approved.v1",
+        "content.catalog.item-updated.v1",
+        "content.catalog.item-rejected.v1"
+      ]
+    },
+    {
+      "name": "community.space.events",
+      "status": "draft",
+      "eventTypes": [
+        "community.space.created.v1",
+        "community.space.status-changed.v1",
+        "community.space.opening-settled.v1"
+      ]
+    },
+    {
+      "name": "community.membership.events",
+      "status": "draft",
+      "eventTypes": [
+        "community.membership.member-joined.v1",
+        "community.membership.member-left.v1",
+        "community.membership.role-changed.v1",
+        "community.membership.invitation-created.v1"
+      ]
+    },
+    {
+      "name": "community.policy.events",
+      "status": "draft",
+      "eventTypes": [
+        "community.policy.updated.v1"
       ]
     },
     {
