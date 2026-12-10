@@ -10,7 +10,7 @@
 
 guard_config_keys=(MN56_TEST_LOCK MN56_TEST_LOCK_WAIT MN56_TEST_TTL MN56_TEST_ONESHOT_TTL
   MN56_TEST_MIN_AVAILABLE_MIB MN56_TEST_MAX_SWAP_PCT MN56_TEST_MAX_TEMP_C MN56_TEST_SWAP_MIB
-  MN56_TEST_PREFLIGHT MN56_TEST_CEZAR_RUNS)
+  MN56_TEST_PREFLIGHT MN56_TEST_CEZAR_RUNS MN56_TEST_AGENT_TMP MN56_TEST_AGENT_TMP_AGE)
 
 guard_load_config() {
   local file=${MN56_TEST_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/jegl/mn56-test.env}
@@ -33,13 +33,23 @@ guard_load_config() {
   : "${MN56_TEST_MIN_AVAILABLE_MIB:=4096}" "${MN56_TEST_MAX_SWAP_PCT:=50}" "${MN56_TEST_MAX_TEMP_C:=90}"
   : "${MN56_TEST_SWAP_MIB:=0}"
   : "${MN56_TEST_CEZAR_RUNS:=$HOME/AI/projects/*/.ai/cezar/runs:$HOME/AI/ai-team/.ai/cezar/runs}"
+  : "${MN56_TEST_AGENT_TMP:=$HOME/.cache/agent-tmp}" "${MN56_TEST_AGENT_TMP_AGE:=24h}"
 }
 
-guard_lock_path() {
-  local dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
-  [[ -d $dir && -w $dir ]] || dir=${TMPDIR:-/tmp}
-  printf '%s\n' "${MN56_TEST_LOCK:-$dir/mn56-test.lock}"
+# Fixed per-user state directory: the same for every login session, cezar
+# agent and systemd user unit. Not under /run/user (gone after logout) or TMPDIR.
+guard_state_dir() {
+  local dir=$HOME/.local/state/mn56-test
+  (umask 077; mkdir -p -- "$dir")
+  printf '%s\n' "$dir"
 }
+
+# MN56_TEST_LOCK overrides the lock only for offline checks.
+guard_lock_path() {
+  printf '%s\n' "${MN56_TEST_LOCK:-$(guard_state_dir)/lock}"
+}
+
+guard_boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
 
 # 12h, 90m, 30s or plain seconds.
 guard_seconds() {
@@ -64,6 +74,19 @@ guard_pid_alive() {
   local pid=$1 start=${2:-}
   [[ $pid =~ ^[0-9]+$ && -d /proc/$pid ]] || return 1
   [[ -z $start || $(guard_pid_start "$pid") == "$start" ]]
+}
+
+# Owner process of a labelled project: alive, dead or unknown. Without a start
+# time, or after a reboot (other boot id), a pid cannot be judged: unknown.
+guard_owner_state() {
+  local pid=$1 start=$2 boot=$3
+  if [[ ! $pid =~ ^[0-9]+$ || -z $start || -z $boot || $boot != "$(guard_boot_id)" ]]; then
+    echo unknown
+  elif guard_pid_alive "$pid" "$start"; then
+    echo alive
+  else
+    echo dead
+  fi
 }
 
 guard_owner_run() {
@@ -102,6 +125,7 @@ guard_lock_acquire() {
     guard_lock_fd=$fd
     return 0
   fi
+  (umask 077; : >>"$lock")
   exec {guard_lock_fd}>>"$lock"
   if ! flock -w "${MN56_TEST_LOCK_WAIT:-0}" "$guard_lock_fd"; then
     printf 'Another MN56 test environment holds %s.\n' "$lock" >&2
@@ -124,8 +148,14 @@ guard_is_test_project() {
 }
 
 # Refuses to start while any other test environment has running containers.
+# Fails closed: if Docker cannot be listed, nothing starts.
 guard_refuse_other_sets() {
-  local project=$1 other test run dir found=false
+  local project=$1 other test run dir found=false listing
+  if ! listing=$(timeout 15 docker ps --format \
+    '{{.Label "com.docker.compose.project"}}{{"\t"}}{{.Label "jegl.test"}}{{"\t"}}{{.Label "jegl.owner.run"}}{{"\t"}}{{.Label "com.docker.compose.project.working_dir"}}'); then
+    echo 'Refusing to start: running containers could not be listed (Docker error or timeout).' >&2
+    return 3
+  fi
   while IFS=$'\t' read -r other test run dir; do
     [[ -n $other && $other != "$project" ]] || continue
     guard_is_test_project "$other" "$test" || continue
@@ -134,8 +164,7 @@ guard_refuse_other_sets() {
       found=true
     fi
     printf '  %s owner=%s dir=%s\n' "$other" "${run:-unlabeled}" "$dir" >&2
-  done < <(timeout 15 docker ps --format \
-    '{{.Label "com.docker.compose.project"}}{{"\t"}}{{.Label "jegl.test"}}{{"\t"}}{{.Label "jegl.owner.run"}}{{"\t"}}{{.Label "com.docker.compose.project.working_dir"}}' | sort -u)
+  done < <(sort -u <<<"$listing")
   if [[ $found == true ]]; then
     echo 'Stop it first, or list stale ones with: bash scripts/mn56-test-janitor.sh' >&2
     return 3
@@ -155,7 +184,7 @@ guard_preflight() {
 # and memswap_limit = mem_limit + MN56_TEST_SWAP_MIB for every service.
 guard_override_json() {
   jq --arg run "$1" --arg pid "$2" --arg pidstart "$3" --arg created "$4" --arg ttl "$5" \
-    --arg mode "$6" --arg state "$7" --argjson swap "$(( ${MN56_TEST_SWAP_MIB:-0} * 1048576 ))" '
+    --arg mode "$6" --arg state "$7" --arg boot "${8:-}" --argjson swap "$(( ${MN56_TEST_SWAP_MIB:-0} * 1048576 ))" '
     (.services | to_entries | map(select(.value.mem_limit == null) | .key)) as $missing |
     if ($missing | length) > 0 then
       error("mem_limit missing for: " + ($missing | join(", ")))
@@ -163,7 +192,7 @@ guard_override_json() {
       {services: (.services | with_entries(.value = {
         labels: {"jegl.test": "true", "jegl.owner.run": $run, "jegl.owner.pid": $pid,
           "jegl.owner.pidstart": $pidstart, "jegl.created": $created, "jegl.ttl": $ttl,
-          "jegl.mode": $mode, "jegl.state": $state},
+          "jegl.mode": $mode, "jegl.state": $state, "jegl.boot": $boot},
         memswap_limit: ((.value.mem_limit | tonumber) + $swap)
       }))}
     end'
@@ -175,6 +204,7 @@ guard_begin() {
   local mode=${JEGL_MODE:-$1} project=$2 out pid created ttl
   [[ ${guard_project:-} == "$project" ]] && return 0
   guard_load_config
+  umask 077
   guard_lock_acquire "$project" "$mode" || return
   guard_refuse_other_sets "$project" || return
   guard_preflight || { echo 'Host preflight failed; see the measurements above.' >&2; return 3; }
@@ -185,10 +215,11 @@ guard_begin() {
   out=${RESOURCE_FIXTURES:?}/jegl-guard.yaml
   timeout 20 "${compose[@]}" config --format json |
     guard_override_json "$(guard_owner_run)" "$pid" "${JEGL_OWNER_PIDSTART:-$(guard_pid_start "$pid")}" \
-      "$created" "$ttl" "$mode" "$RESOURCE_FIXTURES" >"$out.tmp"
+      "$created" "$ttl" "$mode" "$RESOURCE_FIXTURES" "$(guard_boot_id)" >"$out.tmp"
   mv -- "$out.tmp" "$out"
   compose+=(-f "$out")
   guard_project=$project
+  guard_preexisting=$(timeout 15 docker ps -q --filter "label=com.docker.compose.project=$project" | wc -l)
   printf 'Test guard: %s mode=%s owner=%s pid=%s ttl=%ss\n' "$project" "$mode" "$(guard_owner_run)" "$pid" "$ttl"
 }
 
@@ -221,25 +252,63 @@ guard_run_state() {
 
 # Restarts a stopped Kafka while the rest of the project runs and reopens a
 # closed reward_db. Interrupted E2E runs (--core) can leave both behind.
-# guard_repair_project PROJECT [--dry-run]; prints what it found.
+# guard_repair_project PROJECT [--dry-run]: reports findings; returns 1 when a
+# check or a repair fails, so callers never mistake an error for "healthy".
 guard_repair_project() {
-  local project=$1 dry=${2:-} kafka postgres allow
+  local project=$1 dry=${2:-} kafka postgres allow rc=0
   postgres=$(timeout 10 docker ps -q --filter "label=com.docker.compose.project=$project" \
-    --filter label=com.docker.compose.service=postgres)
+    --filter label=com.docker.compose.service=postgres) || {
+    printf '%s: cannot list PostgreSQL containers\n' "$project" >&2; return 1; }
   [[ -n $postgres ]] || return 0
   kafka=$(timeout 10 docker ps -aq --filter "label=com.docker.compose.project=$project" \
-    --filter label=com.docker.compose.service=kafka --filter status=exited)
+    --filter label=com.docker.compose.service=kafka --filter status=exited) || {
+    printf '%s: cannot list Kafka containers\n' "$project" >&2; return 1; }
   if [[ -n $kafka ]]; then
     printf '%s: Kafka is stopped while PostgreSQL runs\n' "$project"
-    [[ $dry == --dry-run ]] || timeout 60 docker start "$kafka" >/dev/null
+    if [[ $dry != --dry-run ]] && ! timeout 60 docker start "$kafka" >/dev/null; then
+      printf '%s: restarting Kafka failed\n' "$project" >&2
+      rc=1
+    fi
   fi
-  allow=$(timeout 15 docker exec -u postgres "$postgres" psql -XAt -d postgres \
-    -c "SELECT datallowconn FROM pg_database WHERE datname = 'reward_db'" 2>/dev/null || true)
+  if ! allow=$(guard_reward_allow "$postgres"); then
+    printf '%s: could not read reward_db state: %s\n' "$project" "$allow" >&2
+    return 1
+  fi
   if [[ $allow == f ]]; then
     printf '%s: reward_db refuses connections\n' "$project"
-    [[ $dry == --dry-run ]] ||
-      timeout 15 docker exec -u postgres "$postgres" psql -XAtq -d postgres \
-        -c 'ALTER DATABASE reward_db ALLOW_CONNECTIONS true'
+    if [[ $dry != --dry-run ]]; then
+      timeout 15 docker exec -u postgres "$postgres" psql -XAtq -v ON_ERROR_STOP=1 -d postgres \
+        -c 'ALTER DATABASE reward_db ALLOW_CONNECTIONS true' || true
+      allow=$(guard_reward_allow "$postgres") || true
+      if [[ $allow != t ]]; then
+        printf '%s: reopening reward_db failed (state: %s)\n' "$project" "$allow" >&2
+        rc=1
+      else
+        printf '%s: reward_db reopened\n' "$project"
+      fi
+    fi
+  fi
+  return "$rc"
+}
+
+# Prints t or f (reward_db absent counts as t); on error prints the message and fails.
+guard_reward_allow() {
+  local out
+  if ! out=$(timeout 15 docker exec -u postgres "$1" psql -XAt -v ON_ERROR_STOP=1 -d postgres \
+    -c "SELECT coalesce((SELECT datallowconn FROM pg_database WHERE datname = 'reward_db'), true)" 2>&1); then
+    printf '%s\n' "${out//$'\n'/ }"
+    return 1
+  fi
+  [[ $out == t || $out == f ]] || { printf 'unexpected answer %s\n' "$out"; return 1; }
+  printf '%s\n' "$out"
+}
+
+# Marks that containers are about to change; the one-shot wrapper only cleans
+# up after this point, so a refused start never tears down anything.
+guard_mark_started() {
+  stack_started=true
+  if [[ -n ${guard_project:-} ]]; then
+    (umask 077; printf '%s\n' "$guard_project" >"${RESOURCE_FIXTURES:?}/jegl-started")
   fi
 }
 
@@ -249,8 +318,12 @@ guard_on_exit() {
   local rc=$?
   trap - EXIT
   if [[ -n ${guard_project:-} && ${stack_started:-false} == true ]]; then
-    if (( rc != 0 )); then
-      printf 'Start failed (%s); removing containers of %s, keeping volumes.\n' "$rc" "$guard_project" >&2
+    if (( rc != 0 )) && [[ ${guard_action:-start} == interface && ${guard_preexisting:-0} -gt 0 ]]; then
+      # The stack was already running: undo only the optional interface.
+      printf 'Interface failed (%s); removing integration-interface from %s.\n' "$rc" "$guard_project" >&2
+      timeout 60 "${compose[@]}" rm -sf integration-interface >&2 || true
+    elif (( rc != 0 )); then
+      printf '%s failed (%s); removing containers of %s, keeping volumes.\n' "${guard_action:-start}" "$rc" "$guard_project" >&2
       timeout 120 "${compose[@]}" down --remove-orphans >&2 || true
     else
       guard_repair_project "$guard_project" || rc=1
@@ -264,4 +337,40 @@ guard_traps() {
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
+}
+
+# Agent scratch directories older than MN56_TEST_AGENT_TMP_AGE in /tmp and in
+# MN56_TEST_AGENT_TMP: owned by the current user, no file inside modified
+# since, and not a cwd, root, open file, mapping or container mount of any
+# process. Prints "KiB<TAB>path" per candidate. Never deletes.
+guard_agent_tmp_candidates() {
+  local age now root entry newest name used
+  age=$(guard_seconds "$MN56_TEST_AGENT_TMP_AGE") || return 1
+  now=$(date +%s)
+  used=$({
+    for entry in /proc/[0-9]*; do
+      readlink "$entry/cwd" "$entry/root"
+      find "$entry/fd" -mindepth 1 -maxdepth 1 -printf '%l\n'
+      awk '$6 ~ /^\// {print $6}' "$entry/maps"
+    done 2>/dev/null
+    timeout 15 docker ps -q 2>/dev/null | xargs -r timeout 15 docker inspect \
+      -f '{{range .Mounts}}{{println .Source}}{{end}}' 2>/dev/null
+  } | sort -u)
+  for root in /tmp "$MN56_TEST_AGENT_TMP"; do
+    [[ -d $root ]] || continue
+    for entry in "$root"/* "$root"/.[!.]*; do
+      [[ -e $entry && ! -L $entry && ! -S $entry && -O $entry ]] || continue
+      name=${entry##*/}
+      case $name in
+        agent|claude-*|tmux-*|.X*|.ICE-unix|.font-unix|systemd-*|snap-private-tmp|node-compile-cache) continue ;;
+      esac
+      newest=$(find "$entry" -xdev -printf '%T@\n' 2>/dev/null | sort -n | tail -n 1)
+      newest=${newest%.*}
+      if [[ -z $newest ]] || (( now - newest <= age )); then continue; fi
+      if awk -v e="$entry" '$0 == e || index($0, e "/") == 1 {found = 1; exit} END {exit !found}' <<<"$used"; then
+        continue
+      fi
+      printf '%s\t%s\n' "$(du -xsk -- "$entry" 2>/dev/null | cut -f1)" "$entry"
+    done
+  done
 }

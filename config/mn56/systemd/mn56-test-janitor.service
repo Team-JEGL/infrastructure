@@ -1,0 +1,17 @@
+# systemd user unit: dry-run detection and measurement only (no --apply).
+# Installed and enabled by the procedure in docs/mn56-test-guard.md, never by
+# this repository. Results: the journal (journalctl --user -u mn56-test-janitor)
+# and ~/.local/state/mn56-test/janitor-last.log, janitor-history.log, usage-last.log.
+[Unit]
+Description=Report abandoned MN56 integration test environments and host pressure
+ConditionPathExists=%h/AI/projects/infrastructure/scripts/mn56-test-janitor.sh
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/AI/projects/infrastructure
+UMask=0077
+ExecStart=/usr/bin/bash scripts/mn56-test-janitor.sh --record
+ExecStartPost=/usr/bin/bash -c 'bash scripts/mn56-test-usage.sh | tee "$HOME/.local/state/mn56-test/usage-last.log"'
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=5min

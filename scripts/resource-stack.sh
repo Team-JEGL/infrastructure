@@ -102,7 +102,7 @@ start_infra() {
   # shellcheck source=scripts/mn56-test-guard.sh
   source scripts/mn56-test-guard.sh
   guard_begin oneshot "$project"
-  stack_started=true
+  guard_mark_started
   for service in "${infra[@]}"; do start "$service"; done
   provision_topics
 }

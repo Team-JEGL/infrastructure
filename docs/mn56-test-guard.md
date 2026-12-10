@@ -4,18 +4,28 @@ MN56에서는 운영 서비스와 에이전트가 테스트 스택과 메모리�
 
 ## 동시 실행 정책: 1세트
 
-- 기동 단계는 호스트 전역 lock `${XDG_RUNTIME_DIR:-/run/user/<uid>}/mn56-test.lock`(`flock`) 하나로 직렬화합니다. 보유자 정보는 같은 경로의 `.owner` 파일에 기록됩니다(project, mode, cezar run, pid, 시작 시각).
+- 기동 단계는 사용자별 고정 lock `~/.local/state/mn56-test/lock`(`flock`, 디렉터리 0700, 파일 0600) 하나로 직렬화합니다. 로그인 세션, cezar 에이전트, systemd user unit이 모두 같은 경로를 씁니다. 보유자 정보는 `lock.owner`에 기록됩니다(project, mode, cezar run, pid, 시작 시각). `MN56_TEST_LOCK`은 오프라인 검사용으로만 경로를 바꿉니다.
 - lock이 이미 잡혀 있으면 즉시 종료 코드 3으로 실패하고 보유자를 출력합니다. 기다리려면 `MN56_TEST_LOCK_WAIT=<초>`를 지정합니다.
-- lock을 얻은 뒤에도, 다른 테스트 project의 컨테이너가 실행 중이면 기동을 거부하고 project, 소유 run, 작업 디렉터리를 출력합니다. 테스트 project는 `jegl.test=true` label이 있거나 이름이 `mn56-test-<uuid>`, `backend-smoke-<uuid>`, `ops01a-<uuid>`인 것입니다. 이 확인은 label이 없는 기존 장기 스택에도 적용됩니다.
-- PR #16의 `MN56_PORT_OFFSET`으로 포트가 겹치지 않게 하더라도, 이 정책 때문에 동시에 실행할 수 있는 세트는 하나입니다. 새로 기동하기 전에 기존 세트를 `stop`하세요.
+- lock을 얻은 뒤에도, 다른 테스트 project의 컨테이너가 실행 중이면 기동을 거부하고(종료 코드 3) project, 소유 run, 작업 디렉터리를 출력합니다. 테스트 project는 `jegl.test=true` label이 있거나 이름이 `mn56-test-<uuid>`, `backend-smoke-<uuid>`, `ops01a-<uuid>`인 것입니다.
+- **fail-closed:** `docker ps`가 실패하거나 시간 초과되면 실행 중인 세트를 확인할 수 없으므로 기동을 거부합니다.
+- PR #16의 `MN56_PORT_OFFSET`으로 포트가 겹치지 않게 하더라도, 이 정책 때문에 동시에 실행할 수 있는 세트는 하나입니다.
 
 ## 모드와 자동 정리
 
 | 모드 | 진입점 | 종료 시 동작 |
 | --- | --- | --- |
 | 장기(long) | `bash scripts/mn56-stack.sh start STATE` | 성공하면 실행 상태를 유지하고, 중단된 E2E가 남긴 Kafka 중지와 `reward_db` 차단을 원복합니다. 기동이 실패하거나 INT/TERM/HUP으로 중단되면 컨테이너와 네트워크를 `down`하고 볼륨은 보존합니다. 기본 TTL은 12시간입니다. |
-| 일회성(oneshot) | `bash scripts/mn56-test-run.sh [--keep\|--reset] STATE -- COMMAND…` | lock을 잡은 채 기동하고 COMMAND를 실행합니다. 정상 종료, 실패, Ctrl-C, TERM, HUP 모두에서 Kafka와 `reward_db`를 원복한 다음 `down`합니다. 볼륨은 보존하며, `--reset`을 주면 볼륨도 삭제하고 `--keep`을 주면 유지합니다. 기본 TTL은 2시간입니다. |
+| 장기(interface) | `bash scripts/mn56-stack.sh interface STATE REV` | 실패하거나 중단됐을 때, 기존 스택이 없었으면 부분 기동분을 `down`합니다. 이미 실행 중인 스택이 있었으면 `integration-interface`만 제거합니다. |
+| 일회성(oneshot) | `bash scripts/mn56-test-run.sh [--keep\|--reset] STATE -- COMMAND…` | 아래를 참고하세요. 기본 TTL은 2시간입니다. |
 | 일회성(CI) | `backend-smoke.sh`, `resource-measure.sh` | 기존 EXIT trap이 `down --volumes`합니다. HUP 처리를 추가했습니다. |
+
+일회성 래퍼의 동작은 다음과 같습니다.
+
+- 전역 lock을 잡고, state에 기록된 Docker 소켓으로 `DOCKER_HOST`를 고정한 뒤(`DOCKER_CONTEXT`는 해제) `mn56-stack.sh start`를 실행하고 COMMAND를 실행합니다. 자식과 부모의 정리 단계가 같은 엔진을 사용합니다.
+- 컨테이너를 바꾸는 시점에 기동 표시(`STATE/jegl-started`)가 남습니다. 이 표시가 있을 때만, 정상 종료·실패·Ctrl-C·TERM·HUP 어느 경우든 Kafka와 `reward_db`를 원복하고 `down`합니다. 원복 오류(PostgreSQL 조회 실패 포함)는 출력하고 종료 코드에 반영합니다.
+- lock, state lock, Docker 소켓 검증, 실행 중 세트 확인 등으로 거부된 기동에서는 표시가 없으므로 아무것도 원복하거나 내리지 않습니다.
+- 볼륨은 보존합니다. `--reset`을 주면 볼륨도 삭제합니다.
+- `--keep`을 주면 장기 모드(장기 TTL, 에이전트 owner)로 label을 붙이고 스택을 남깁니다. 그래서 래퍼가 종료돼도 janitor가 방치로 보지 않습니다.
 
 예: PR #16의 핵심 E2E를 일회성으로 실행하면 중단되더라도 Kafka와 `reward_db`가 원복되고 세트가 정리됩니다.
 
@@ -27,30 +37,42 @@ SIGKILL을 받거나 에이전트 프로세스 트리가 강제로 종료되면 
 
 ## 소유 정보 label
 
-기동 시 `compose config`를 바탕으로 override(`$state/jegl-guard.yaml`, CI에서는 fixture 디렉터리)를 생성하여 모든 서비스에 다음 label을 붙입니다. 운영 Compose 파일에는 적용하지 않으므로 운영 컨테이너에는 이 label이 없습니다.
+기동 시 `compose config`를 바탕으로 override(`$state/jegl-guard.yaml` 0600, CI에서는 fixture 디렉터리)를 생성하여 모든 서비스에 다음 label을 붙입니다. 운영 Compose 파일에는 적용하지 않으므로 운영 컨테이너에는 이 label이 없습니다.
 
 | label | 값 |
 | --- | --- |
 | `jegl.test` | `true` |
 | `jegl.owner.run` | `JEGL_OWNER_RUN`, `CEZ_RUN_ID`, `CEZ_TASK_ID` 중 먼저 있는 값. 모두 없으면 `manual` |
-| `jegl.owner.pid` / `jegl.owner.pidstart` | 일회성 모드에서는 스크립트 pid입니다. 장기 모드에서는 가장 가까운 에이전트 프로세스(claude, codex 등)이고, 없으면 세션 리더입니다. pid 재사용을 구분하도록 커널 시작 시각을 함께 기록합니다. `JEGL_OWNER_PID`로 지정할 수 있습니다. |
+| `jegl.owner.pid` / `jegl.owner.pidstart` / `jegl.boot` | 일회성 모드에서는 래퍼 또는 스크립트의 pid입니다. 장기 모드에서는 가장 가까운 에이전트 프로세스(claude, codex 등)이고, 없으면 세션 리더입니다. 커널 시작 시각과 boot id를 함께 기록해 pid 재사용과 재부팅을 구분합니다. |
 | `jegl.created` / `jegl.ttl` | UTC 생성 시각과 TTL(초) |
 | `jegl.mode` / `jegl.state` | `long` 또는 `oneshot`, 그리고 state 디렉터리 |
 
-같은 override가 서비스마다 `memswap_limit = mem_limit + MN56_TEST_SWAP_MIB`(기본 0)를 설정하므로, 테스트 컨테이너는 호스트 swap을 쓰지 않습니다. 메모리가 부족하면 컨테이너 안에서 OOM이 발생할 뿐 호스트 전체로 번지지 않습니다. `mem_limit`이 없는 서비스가 있으면 기동을 거부합니다. 현재 13개(인터페이스 포함 14개) 서비스에는 모두 `mem_limit`이 있습니다.
+같은 override가 서비스마다 `memswap_limit = mem_limit + MN56_TEST_SWAP_MIB`(기본 0)를 설정하므로, 테스트 컨테이너는 호스트 swap을 쓰지 않습니다. 메모리가 부족하면 컨테이너 안에서 OOM이 발생할 뿐 호스트 전체로 번지지 않습니다. 단, Kafka는 힙 1GiB 외에 512MiB만 남고, PostgreSQL은 2GiB 상한 안에서 여유가 줄어듭니다. OOM이 생기면 `MN56_TEST_SWAP_MIB`를 늘리세요. `mem_limit`이 없는 서비스가 있으면 기동을 거부합니다.
 
 ## 방치 환경 감지·정리
 
 ```bash
 bash scripts/mn56-test-janitor.sh                         # dry-run 보고(기본)
-bash scripts/mn56-test-janitor.sh --apply                 # 방치 세트 down(볼륨 보존)
+bash scripts/mn56-test-janitor.sh --apply                 # 방치 세트 down(볼륨 보존) + 오래된 임시 디렉터리 삭제
 bash scripts/mn56-test-janitor.sh --apply --volumes       # 볼륨까지 삭제
 bash scripts/mn56-test-janitor.sh --apply --repair-core   # 살아 있는 세트의 Kafka/reward_db 원복
+bash scripts/mn56-test-janitor.sh --apply --no-tmp        # 임시 디렉터리는 건드리지 않음
+bash scripts/mn56-test-janitor.sh --record                # 보고를 상태 파일에도 기록
 ```
 
-- 모든 컨테이너에 `jegl.test=true`가 붙은 project만 대상입니다. label이 하나도 없는 project는 `unmanaged`로 표시만 하고, 일부 컨테이너에만 label이 있는 project는 `skip`으로 표시하며, 어느 쪽도 절대 건드리지 않습니다.
-- 다음 중 하나에 해당하면 방치로 판정합니다: owner pid가 없음(시작 시각 불일치 포함), cezar run 기록(`~/AI/projects/*/.ai/cezar/runs/<run>.ndjson`, 경로는 `MN56_TEST_CEZAR_RUNS`)상 마지막 상태가 finished, failed, stopped 또는 closed, TTL 초과.
-- 전역 lock을 보유한 실행 중 테스트의 project는 `protected`로 보호합니다. 보유자를 알 수 없으면 모든 project를 보호합니다. `--apply`는 lock을 잡은 상태에서 정리하므로 정리 중에는 새 기동이 시작되지 않습니다.
+- **lock이 필요합니다.** 전역 lock을 얻지 못하면 `--apply`나 `--repair-core`를 줘도 보고만 하고 아무것도 바꾸지 않습니다. lock을 얻으면 정리가 끝날 때까지 쥐고 있어 그동안 새 기동이 시작되지 않습니다.
+- 대상은 **모든 컨테이너에 `jegl.test=true`가 붙어 있고 owner label이 일치하는** project뿐입니다. label이 없는 project는 `unmanaged`, 일부만 붙은 project는 `skip`으로 표시하며, 어느 쪽도 절대 건드리지 않습니다.
+- 판정 기준은 다음과 같습니다.
+
+  | 판정 | 조건 |
+  | --- | --- |
+  | `stale`(방치) | owner pid가 없음(같은 boot에서 시작 시각까지 대조), cezar run 기록의 마지막 상태가 finished·failed·stopped·closed, TTL 초과 중 하나 |
+  | `hold`(보류) | `pidstart`가 비어 있거나 boot id가 다르거나, run 기록이 비어 있어 owner를 판단할 수 없음. 삭제하지 않음 |
+  | `live` | 그 밖의 경우 |
+
+- **삭제 직전 재검증:** 삭제 직전에 project를 다시 평가해서 여전히 전체 label이 붙어 있고 `stale`인 경우에만 `docker compose -p <project> down`을 실행합니다. 이때 그 project의 state lock(`STATE/.lock`, #16의 lifecycle과 E2E가 쓰는 lock)도 잡습니다. state lock이 사용 중이면 건너뜁니다.
+- **`--repair-core`:** state lock이 비어 있는 살아 있는 세트에서만 Kafka를 다시 시작하고 `reward_db`를 다시 엽니다. 진행 중인 #16 E2E가 의도적으로 Kafka를 멈추거나 `reward_db`를 막은 상태는 건드리지 않습니다.
+- **에이전트 임시 디렉터리:** `/tmp`와 `MN56_TEST_AGENT_TMP`(기본 `~/.cache/agent-tmp`)에서 내 소유이고 `MN56_TEST_AGENT_TMP_AGE`(기본 24시간) 동안 변경이 없으며 어떤 프로세스의 cwd·열린 파일·매핑·컨테이너 마운트로도 쓰이지 않는 항목을 보고합니다. `--apply`일 때만, 삭제 직전에 다시 판정한 뒤 지웁니다.
 
 ## 메모리·스왑 모니터링
 
@@ -59,7 +81,50 @@ bash scripts/mn56-test-usage.sh           # 1회 측정
 bash scripts/mn56-test-usage.sh --check   # 기준 초과 시 종료 코드 1
 ```
 
-테스트 세트별 RAM과 swap 합계(cgroup `memory.current`, `memory.swap.current`)를 출력하고, 호스트의 가용 메모리, swap, tmpfs `/tmp` 사용량, 최고 온도, load를 함께 출력합니다. 상주 프로세스는 만들지 않습니다. 기동 사전 점검은 같은 `--check`를 사용하며, GitHub Actions에서는 건너뜁니다(`MN56_TEST_PREFLIGHT=1`이면 강제로 실행하고 `0`이면 끕니다).
+테스트 세트별 RAM과 swap 합계(cgroup `memory.current`, `memory.swap.current`)를 출력합니다. 호스트의 가용 메모리, swap, tmpfs `/tmp`, 에이전트 임시 경로 용량, 최고 온도, load도 함께 출력합니다. 상주 프로세스는 만들지 않습니다. 기동 사전 점검은 같은 `--check`를 사용하며, GitHub Actions에서는 건너뜁니다(`MN56_TEST_PREFLIGHT=1`이면 강제로 실행하고 `0`이면 끕니다). 온도 센서가 없으면 `--quiet`에서도 "온도 검사 생략" 한 줄을 stderr로 출력합니다.
+
+## 주기 실행: systemd user timer (dry-run)
+
+[`config/mn56/systemd`](../config/mn56/systemd)의 `mn56-test-janitor.service`/`.timer`는 20분마다 janitor dry-run(`--record`)과 usage 측정을 실행합니다. `--apply`는 사용하지 않습니다. 저장소는 이 timer를 설치하거나 활성화하지 않으며, 활성화는 PR 병합 뒤 별도 작업에서 합니다.
+
+```bash
+# 1. user manager가 Docker 소켓에 접근할 수 있는지 확인(docker 그룹은 로그인 시 반영됨)
+systemd-run --user --wait --pipe docker ps >/dev/null && echo ok
+# 2. 설치·활성화
+mkdir -p ~/.config/systemd/user
+cp config/mn56/systemd/mn56-test-janitor.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now mn56-test-janitor.timer
+# 3. 확인
+systemctl --user list-timers mn56-test-janitor.timer
+journalctl --user -u mn56-test-janitor -n 50
+```
+
+탐지 결과는 다음 위치에 남습니다. 알림 방식은 나중에 정합니다.
+
+| 위치 | 내용 |
+| --- | --- |
+| journal | 매 실행 출력 |
+| `~/.local/state/mn56-test/janitor-last.log` | 마지막 보고 |
+| `janitor-history.log` | 실행마다 한 줄 요약, 최근 2000줄 |
+| `usage-last.log` | 마지막 측정 |
+
+해제는 `systemctl --user disable --now mn56-test-janitor.timer`입니다.
+
+## 에이전트 임시 경로를 디스크로 옮기기 (권장)
+
+`/tmp`는 RAM 기반 tmpfs라서 쌓인 임시 파일이 swap으로 밀려납니다. cezar 실행 환경에서 다음과 같이 설정하세요. 이 저장소는 설정을 바꾸지 않습니다.
+
+```bash
+mkdir -p -m 700 ~/.cache/agent-tmp
+# cezar를 systemd user 서비스로 실행하는 경우(서비스 이름은 환경에 맞게)
+systemctl --user edit <cezar-service>     # [Service] 아래에 Environment=TMPDIR=%h/.cache/agent-tmp
+systemctl --user restart <cezar-service>
+# 셸에서 직접 실행하는 경우: cezar를 띄우는 셸에서
+export TMPDIR="$HOME/.cache/agent-tmp"
+```
+
+적용 뒤 새 에이전트 세션에서 `mktemp -d`의 경로가 `~/.cache/agent-tmp/…`인지 확인하세요. `mn56-test-usage.sh`가 이 경로의 용량을 보여 주고, janitor가 오래된 항목을 찾아 줍니다.
 
 ## 설정
 
@@ -73,11 +138,8 @@ bash scripts/mn56-test-usage.sh --check   # 기준 초과 시 종료 코드 1
 | `MN56_TEST_MAX_SWAP_PCT` | `50` | 기동을 거부하는 swap 사용률 |
 | `MN56_TEST_MAX_TEMP_C` | `90` | 기동을 거부하는 최고 온도. MN56의 k10temp는 유휴 시 약 70~80°C이고 기동 중에는 약 87°C입니다. |
 | `MN56_TEST_SWAP_MIB` | `0` | 컨테이너별로 허용할 swap |
-| `MN56_TEST_LOCK`, `MN56_TEST_CEZAR_RUNS`, `MN56_TEST_PREFLIGHT` | | lock 경로, run 기록 경로(`:` 구분), 사전 점검 강제·해제 |
-
-## 주기 실행(예시만, 비활성)
-
-[`config/mn56/systemd`](../config/mn56/systemd)에 janitor dry-run과 usage를 매시간 실행하는 user timer 예시가 있습니다. 저장소는 이 timer를 설치하거나 활성화하지 않습니다. 주기 실행과 `--apply` 자동화는 사용자 승인이 필요합니다.
+| `MN56_TEST_AGENT_TMP` / `MN56_TEST_AGENT_TMP_AGE` | `~/.cache/agent-tmp` / `24h` | 에이전트 임시 경로와 방치 기준 |
+| `MN56_TEST_CEZAR_RUNS`, `MN56_TEST_PREFLIGHT` | | run 기록 경로(`:` 구분), 사전 점검 강제·해제 |
 
 ## Docker 접근
 
