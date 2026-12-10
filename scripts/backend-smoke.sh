@@ -2,14 +2,20 @@
 set -euo pipefail
 
 usage() {
-  echo 'Usage: bash scripts/backend-smoke.sh [--check-config] BOOT_JAR_DIRECTORY'
+  echo 'Usage: bash scripts/backend-smoke.sh [--check-config] [--e2e] BOOT_JAR_DIRECTORY'
 }
 
 check_config=false
-case ${1:-} in
-  -h|--help) usage; exit 0 ;;
-  --check-config) check_config=true; shift ;;
-esac
+e2e=false
+while [[ ${1:-} == -* ]]; do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    --e2e) e2e=true ;;
+    --check-config) check_config=true ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  shift
+done
 if (( $# != 1 )); then usage >&2; exit 2; fi
 jars=$(realpath "$1")
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -38,13 +44,19 @@ if [[ $check_config == false ]]; then
 fi
 
 timeout 60 bash scripts/resource-fixtures.sh "$jars" "$RESOURCE_FIXTURES" smoke
+if [[ $e2e == true ]]; then
+  # shellcheck source=scripts/backend-smoke-e2e.sh
+  source scripts/backend-smoke-e2e.sh
+  e2e_init
+fi
 printf 'Compose project: %s\n' "$project"
 timeout 15 "${compose[@]}" config --format json |
   jq -e --arg project "$project" '
     .name == $project and
     (.services | length == 12) and
-    all(.services[]; (.ports // [] | length) == 0) and
-    all(.networks[]; .internal and (.external // false | not)) and
+    all(.services[]; (.ports // [] | length) == 0 and (.container_name == null)) and
+    all(.networks[]; .internal and (.external // false | not) and
+      (.name | startswith($project + "-") or startswith($project + "_"))) and
     all(.volumes[]; (.external // false | not) and (.name | startswith($project + "_")))
   ' >/dev/null
 echo 'Compose isolation checks passed.'
@@ -76,6 +88,11 @@ location=$(awk 'tolower($1) == "location:" { sub(/\r$/, "", $2); print $2 }' "$h
 [[ $status == 302 && $location == "$authorization_url"?* && $location == *'client_id=web-bff'* &&
   $location == *'code_challenge_method=S256'* && $location == *'state='* ]]
 echo 'BFF anonymous session and Auth OIDC/PKCE login redirect passed.'
+
+if [[ $e2e == true ]]; then
+  e2e_run
+  exit
+fi
 
 # Publication has no HTTP endpoint at the pinned Challenge revision. Seed one
 # published catalog entry in the disposable database, then use only HTTP APIs.
