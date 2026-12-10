@@ -9,7 +9,7 @@ mn56_relay_exec() {
 
 mn56_backchannel_cleanup() {
   [[ -n $e2e_relay_sid ]] || return 0
-  mn56_relay_exec rm -f -- "/capture/$e2e_relay_sid.armed" "/capture/$e2e_relay_sid.form"
+  mn56_relay_exec rm -rf -- "/capture/$e2e_relay_sid"
 }
 
 mn56_redirect_config() {
@@ -18,7 +18,13 @@ const [file, expected, replacement] = process.argv.slice(2);
 const headers = require("node:fs").readFileSync(file, "utf8");
 const location = headers.match(/^location:[ \t]*([^\r\n]+)/im);
 if (!location) process.exit(1);
-const url = new URL(location[1]);
+let url;
+try {
+  url = new URL(location[1]);
+} catch {
+  process.stderr.write("Invalid redirect URL\n");
+  process.exit(1);
+}
 if (url.origin + url.pathname !== expected || url.username || url.password || url.hash) process.exit(1);
 if (replacement && (!url.searchParams.get("code") || !url.searchParams.get("state"))) process.exit(1);
 process.stdout.write("url = " + JSON.stringify(replacement ? replacement + url.pathname + url.search : url.href) + "\n");
@@ -29,7 +35,7 @@ mn56_read_delivery() {
   [[ $(e2e_sql auth_db -c "SELECT session_revoked AND NOT EXISTS
     (SELECT 1 FROM backchannel_logout_outbox WHERE session_id='$e2e_relay_sid')
     FROM oauth2_authorization WHERE session_id='$e2e_relay_sid'") == t ]] || return 1
-  mn56_relay_exec sh -ec 'test -s "$1" && cat -- "$1"' sh "/capture/$e2e_relay_sid.form"
+  mn56_relay_exec sh -ec 'test -s "$1" && cat -- "$1"' sh "/capture/$e2e_relay_sid/delivery.form"
 }
 
 mn56_revocation_snapshot() {
@@ -87,7 +93,7 @@ mn56_backchannel_e2e() {
   e2e_sql auth_db -c "SELECT oidc_id_token_value FROM oauth2_authorization
     WHERE session_id='$e2e_relay_sid'" | tr -d '\n' >"$work/rp-id-token"
   [[ -s $work/rp-id-token ]]
-  mn56_relay_exec sh -ec 'umask 077; touch -- "$1"' sh "/capture/$e2e_relay_sid.armed"
+  mn56_relay_exec sh -ec 'umask 077; mkdir -- "$1"' sh "/capture/$e2e_relay_sid"
   status=$(auth_call -b "$work/rp-op-cookies" -o /dev/null -w '%{http_code}' -G "$issuer/connect/logout" \
     --data-urlencode "id_token_hint@$work/rp-id-token" --data-urlencode "post_logout_redirect_uri=$origin/")
   [[ $status == 302 ]]
@@ -96,7 +102,13 @@ mn56_backchannel_e2e() {
 const [file, sid, issuer] = process.argv.slice(2);
 const form = new URLSearchParams(require("node:fs").readFileSync(file, "utf8"));
 const token = form.get("logout_token");
-const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url"));
+let claims;
+try {
+  claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url"));
+} catch {
+  process.stderr.write("Invalid logout token format\n");
+  process.exit(1);
+}
 if (claims.sid !== sid || claims.iss !== issuer ||
     ![claims.aud].flat().includes("web-bff") || !Number.isSafeInteger(claims.iat) ||
     !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(claims.jti)) process.exit(1);

@@ -321,6 +321,27 @@ e2e_notification_reconnect() {
   printf 'PASS SSE reconnect: notification=%s replayed after cursor=%s\n' "$notification_id" "$cursor"
 }
 
+e2e_legacy_badge_and_sse() {
+  local event award badge
+  event=$(e2e_uuid)
+  award=$(e2e_uuid)
+  badge=$(e2e_uuid)
+  local payload notification_id
+  payload=$(jq -cn --arg id "$event" --arg award "$award" --arg badge "$badge" --arg user "$test_user" \
+    --arg now "$(date -u +%FT%TZ)" '{
+      specversion:"1.0", id:$id, type:"badge.award.granted.v1", source:"/badge-service",
+      subject:("award/" + $award), time:$now, datacontenttype:"application/json",
+      dataschema:"urn:team-jegl:contracts:badge-service:event:badge.award.granted.v1",
+      partitionkey:$award, data:{awardId:$award,badgeId:$badge,userId:$user,tier:1,
+        badgeVisibility:"PUBLIC",awardSequence:1,source:{type:"ADMIN_GRANT",id:$award},grantedAt:$now}
+    }')
+  e2e_notification_sse BADGE_AWARDED badgeId "\"$badge\"" e2e_publish badge.award.events "$award" "$payload"
+  printf 'PARTIAL badge: synthetic Kafka event=%s produced notification=%s\n' "$event" "$notification_id"
+  local cursor
+  cursor=$(e2e_api notification-service GET notifications 200 | jq -er '.items[1].notificationId')
+  e2e_notification_reconnect "$cursor" "$notification_id"
+}
+
 e2e_outbox_status() {
   [[ $(e2e_sql challenge_db -c "SELECT count(*) FROM completion_outbox
     WHERE participation_id = '$participation' AND published_at IS $1") == 1 ]]
@@ -435,7 +456,7 @@ e2e_core() {
   complete_second=$(e2e_uuid)
   join_third=$(e2e_uuid)
   complete_third=$(e2e_uuid)
-  local participation complete_path completion before after service notification_id replay_notification_id
+  local participation complete_path completion before after service
   local reward_dlt=challenge.participation.events.reward-service.dlt notification_dlt=ops01a.notification.dlt
   # The pinned User growth consumer dead-letters to <topic>.user-service.dlt, which the
   # shared stack does not declare and the broker will not auto-create.
@@ -444,12 +465,7 @@ e2e_core() {
   e2e_seed "$seed_mode"
 
   echo 'CASE challenge rewards and level notification'
-  if [[ $seed_mode == seed-profile ]]; then
-    e2e_notification_sse CHALLENGE_COMPLETED challengeId "\"$first\"" \
-      e2e_complete "$first" "$join_first" "$complete_first"
-  else
-    e2e_complete "$first" "$join_first" "$complete_first"
-  fi
+  e2e_complete "$first" "$join_first" "$complete_first"
   e2e_wait 'initial XP and point balance' e2e_balance 7 3
   e2e_wait 'challenge notification' e2e_notification CHALLENGE_COMPLETED challengeId "\"$first\""
   echo 'PASS challenge: joined, completed, XP=7, points=3, one unread completion notification'
@@ -492,8 +508,8 @@ e2e_core() {
     return
   fi
 
-  replay_notification_id=$(e2e_notification CHALLENGE_COMPLETED challengeId "\"$third\"")
-  e2e_notification_reconnect "$notification_id" "$replay_notification_id"
+  echo 'CASE legacy badge consumer and SSE'
+  e2e_legacy_badge_and_sse
 
   echo 'CASE restart and persistence'
   before=$(e2e_snapshot)

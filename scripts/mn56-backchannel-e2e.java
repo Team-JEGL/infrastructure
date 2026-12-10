@@ -45,7 +45,7 @@ class Mn56BackchannelRelay {
                 int status;
                 try {
                     status = forward(exchange, bff);
-                } catch (IOException failure) {
+                } catch (IOException | IllegalArgumentException failure) {
                     status = 502;
                 } catch (InterruptedException failure) {
                     Thread.currentThread().interrupt();
@@ -86,10 +86,10 @@ class Mn56BackchannelRelay {
         var sid = SID.matcher(claims);
         if (!sid.find()) return;
 
-        Path armed = CAPTURE.resolve(sid.group(1) + ".armed");
-        Path captured = CAPTURE.resolve(sid.group(1) + ".form");
-        if (!Files.exists(armed) || Files.exists(captured)) return;
-        Path temporary = Files.createTempFile(CAPTURE, "delivery-", ".tmp");
+        Path armed = CAPTURE.resolve(sid.group(1));
+        Path captured = armed.resolve("delivery.form");
+        if (!Files.isDirectory(armed) || Files.exists(captured)) return;
+        Path temporary = Files.createTempFile(armed, "delivery-", ".tmp");
         try {
             Files.write(temporary, body);
             Files.move(temporary, captured, StandardCopyOption.ATOMIC_MOVE);
