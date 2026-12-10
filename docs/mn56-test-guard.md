@@ -15,14 +15,18 @@ MN56에서는 운영 서비스와 에이전트가 테스트 스택과 메모리�
 | 모드 | 진입점 | 종료 시 동작 |
 | --- | --- | --- |
 | 장기(long) | `bash scripts/mn56-stack.sh start STATE` | 성공하면 실행 상태를 유지하고, 중단된 E2E가 남긴 Kafka 중지와 `reward_db` 차단을 원복합니다. 기동이 실패하거나 INT/TERM/HUP으로 중단되면 컨테이너와 네트워크를 `down`하고 볼륨은 보존합니다. 기본 TTL은 12시간입니다. |
-| 장기(interface) | `bash scripts/mn56-stack.sh interface STATE REV` | 실패하거나 중단됐을 때, 기존 스택이 없었으면 부분 기동분을 `down`합니다. 이미 실행 중인 스택이 있었으면 `integration-interface`를 제거하고 Kafka UI를 이전 상태로 되돌린 뒤 결과를 확인합니다. Kafka UI가 경로 없이 돌고 있었으면 interface overlay 없이 재생성하고, 이번 작업이 새로 띄운 것이면 제거합니다. |
+| 장기(interface) | `bash scripts/mn56-stack.sh interface STATE REV` | 실패하거나 중단됐을 때, 기존 스택이 없었으면 부분 기동분을 `down`합니다. 이미 실행 중인 스택이 있었으면 `integration-interface`를 제거하고 Kafka UI를 이전 상태로 되돌린 뒤 결과를 확인합니다. Kafka UI가 경로 없이 돌고 있었으면 interface overlay 없이 재생성하고, 이번 작업이 새로 띄운 것이면 제거합니다. interface가 이미 돌고 있었으면(재시도) 아무것도 제거하지 않습니다. Kafka UI 상태를 읽지 못하면(inspect 실패) `plain`으로 가정하지 않고, 아무것도 건드리지 않은 채 복원 실패로 보고합니다. |
 | 일회성(oneshot) | `bash scripts/mn56-test-run.sh [--keep\|--reset] STATE -- COMMAND…` | 아래를 참고하세요. 기본 TTL은 2시간입니다. |
 | 일회성(CI) | `backend-smoke.sh`, `resource-measure.sh` | 기존 EXIT trap이 `down --volumes`합니다. HUP 처리를 추가했습니다. |
 
 일회성 래퍼의 동작은 다음과 같습니다.
 
 - 전역 lock을 잡고, state에 기록된 Docker 소켓으로 `DOCKER_HOST`를 고정한 뒤(`DOCKER_CONTEXT`는 해제) `mn56-stack.sh start`를 실행하고 COMMAND를 실행합니다. 자식과 부모의 정리 단계가 같은 엔진을 사용합니다.
-- COMMAND는 전역 lock fd 없이 실행됩니다. 가능하면 고유한 systemd user scope(`systemd-run --user --scope`) 안에서 실행하고, 그렇지 않더라도 1초마다 하위 트리 전체를 pid와 커널 시작 시각 쌍으로 기록합니다. 정리할 때는 scope cgroup과 기록된 모든 프로세스에 TERM을 보내고, 30초 뒤 KILL합니다. 이렇게 하면 `timeout`처럼 새 프로세스 그룹을 만들거나 다른 부모로 옮겨진 프로세스까지 종료되고, 재사용된 pid에는 신호를 보내지 않습니다. 하위 트리가 모두 끝난 것을 확인한 다음에만 원복과 `down`을 진행하며, 남은 프로세스가 있으면 스택을 내리지 않고 실패로 끝냅니다.
+- COMMAND는 전역 lock fd 없이, 고유한 systemd user scope(`systemd-run --user --scope`) 안에서 실행합니다. 환경변수 `JEGL_RUN_TOKEN`에는 실행마다 새 토큰을 넣습니다.
+- 종료 대상은 scope cgroup의 `cgroup.procs`에 있는 프로세스와 환경에 이 토큰이 있는 프로세스입니다. 부모나 프로세스 그룹은 보지 않습니다. 그래서 중첩 `timeout`처럼 새 그룹을 만든 프로세스나 `setsid`로 분리된 뒤 부모가 끝난 자식도 찾습니다. 재사용된 pid나 무관한 프로세스(토큰이 없거나 다른 실행의 토큰)에는 신호를 보내지 않습니다.
+- 정리할 때는 이 프로세스들에 TERM을 보내고 30초 뒤 KILL합니다. 모두 끝난 것을 확인한 다음에만 원복과 `down`을 진행합니다.
+- 남은 프로세스가 있거나, scope가 아직 활성인데 프로세스 목록을 읽을 수 없으면 스택을 내리지 않고 실패로 끝냅니다(fail-closed).
+- user systemd가 없으면 기동 전에 거부합니다. `MN56_TEST_SCOPE=0`을 주면 토큰만으로 추적합니다. 이때 환경을 비우는 프로세스(`env -i` 등)는 놓칠 수 있습니다.
 - 컨테이너를 바꾸는 시점에 기동 표시(`STATE/jegl-started`)가 남습니다. 이 표시가 있을 때만, 정상 종료·실패·Ctrl-C·TERM·HUP 어느 경우든 Kafka와 `reward_db`를 원복하고 `down`합니다. 원복 오류(PostgreSQL 조회 실패 포함)는 출력하고 종료 코드에 반영합니다.
 - lock, state lock, Docker 소켓 검증, 실행 중 세트 확인 등으로 거부된 기동에서는 표시가 없으므로 아무것도 원복하거나 내리지 않습니다.
 - 볼륨은 보존합니다. `--reset`을 주면 볼륨도 삭제합니다.
@@ -38,7 +42,7 @@ PR #18 실행기(`mn56-auth-e2e.sh --core|--backchannel`, `mn56-challenge-e2e.sh
 
 - 래퍼는 스택 기동이 끝나면 `$state/.lock`을 놓습니다. 그래서 실행기의 `flock -n`이 성공합니다.
 - 실행기는 컨테이너를 `exec`·`stop`·`start`만 하고 재생성하지 않습니다. 그래서 owner label과 메모리 제한이 유지됩니다.
-- `backend-smoke-e2e.sh`의 중첩 `timeout`이 새 프로세스 그룹을 만들어도 scope와 /proc 추적으로 함께 종료합니다.
+- `backend-smoke-e2e.sh`의 중첩 `timeout`이 새 프로세스 그룹을 만들어도 scope와 실행 토큰으로 함께 종료합니다.
 
 SIGKILL을 받거나 에이전트 프로세스 트리가 강제로 종료되면 trap이 실행되지 않습니다. 이런 세트는 아래의 방치 감지로 찾습니다.
 
@@ -77,7 +81,7 @@ bash scripts/mn56-test-janitor.sh --record                # 보고를 상태 파
   | `hold`(보류) | `pidstart`가 비어 있거나 boot id가 달라 owner를 판단할 수 없음(TTL을 넘겨도 보류), 또는 cezar run 기록이 비어 있거나 없음. 삭제하지 않음 |
   | `live` | 그 밖의 경우 |
 
-- **삭제 순서:** project lock 획득 → 재평가 → 삭제입니다. project lock은 그 project의 state lock(`STATE/.lock`, #16의 lifecycle과 E2E가 쓰는 lock)이고, state 디렉터리나 `.lock`이 없으면 `~/.local/state/mn56-test/projects/<project>.lock`입니다. lock을 얻지 못하면 건너뛰고 보고합니다. lock을 쥔 상태에서 다시 평가해, 여전히 모든 컨테이너의 label이 일치하고 `stale`일 때만 `docker compose -p <project> down`을 실행합니다.
+- **삭제 순서:** project lock 획득 → 재평가 → 삭제입니다. project lock은 그 project의 state lock(`STATE/.lock`, #16의 lifecycle과 E2E가 쓰는 lock)이고, state 디렉터리나 `.lock`이 없으면 `~/.local/state/mn56-test/projects/<project>.lock`입니다. lock을 얻지 못하면 건너뛰고 보고합니다. lock을 쥔 상태에서 다시 평가해, 여전히 모든 컨테이너의 label이 일치하고 `stale`이며 처음 판정한 대상(state 경로, owner run)과 실제로 잡은 lock의 대상이 같을 때만 `docker compose -p <project> down`을 실행합니다. 그사이 state가 바뀌었으면(A→B) 삭제하지 않고 hold로 보고합니다.
 - **`--repair-core`:** 같은 순서(project lock → 재평가에서 `live` 확인)를 거친 세트에서만 Kafka를 다시 시작하고 `reward_db`를 다시 엽니다. 진행 중인 #16 E2E가 의도적으로 Kafka를 멈추거나 `reward_db`를 막은 상태는 건드리지 않습니다.
 - **에이전트 임시 디렉터리:** `/tmp`와 `MN56_TEST_AGENT_TMP`(기본 `~/.cache/agent-tmp`)에서 내 소유이고 `MN56_TEST_AGENT_TMP_AGE`(기본 24시간) 동안 변경이 없으며 어떤 프로세스의 cwd·열린 파일·매핑·컨테이너 마운트로도 쓰이지 않는 항목을 보고합니다. `--apply`일 때만, 삭제 직전에 다시 판정한 뒤 지웁니다.
 

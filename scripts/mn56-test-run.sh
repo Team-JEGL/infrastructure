@@ -57,61 +57,47 @@ fi
 
 marker=$state/jegl-started
 rm -f -- "$marker"
-child='' unit=''
-declare -A tracked=()
+child='' unit='' cgroup=''
+# Every COMMAND process inherits this token in its environment. Only processes
+# carrying it (or living in the COMMAND scope cgroup) are ever signalled, so a
+# reused pid or an unrelated process is never touched, whatever its parent or
+# process group, and a detached (setsid) child is still found.
+token=$(cat /proc/sys/kernel/random/uuid)
 
-# Records every process below COMMAND as "pid -> kernel start time", so a pid
-# reused later is never signalled and a process that moved to another process
-# group or was re-parented is still known.
-snapshot_tree() {
-  local -a roots=() pid
-  [[ -n $child ]] && roots+=("$child")
-  for pid in "${!tracked[@]}"; do roots+=("$pid"); done
-  (( ${#roots[@]} > 0 )) || return 0
-  while read -r pid; do
-    [[ -n ${tracked[$pid]:-} ]] && continue
-    tracked[$pid]=$(guard_pid_start "$pid") || unset "tracked[$pid]"
-  done < <(ps -eo pid=,ppid= | awk -v roots="${roots[*]}" '
-    BEGIN { n = split(roots, r, " "); for (i = 1; i <= n; i++) want[r[i]] = 1 }
-    { parent[$1] = $2; order[++m] = $1 }
-    END {
-      do { added = 0
-        for (i = 1; i <= m; i++) { p = order[i]; if (!(p in want) && (parent[p] in want)) { want[p] = 1; added = 1 } }
-      } while (added)
-      for (p in want) print p
-    }')
+# COMMAND processes: members of the scope cgroup plus every process whose
+# environment carries the token (the wrapper itself excluded).
+command_pids() {
+  {
+    if [[ -n $cgroup && -r $cgroup/cgroup.procs ]]; then cat -- "$cgroup/cgroup.procs"; fi
+    grep -lzx -- "JEGL_RUN_TOKEN=$token" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3
+  } | grep -vx -- "$$" | sort -un || true
 }
 
-alive_tracked() {
-  local pid
-  for pid in "${!tracked[@]}"; do
-    if guard_pid_alive "$pid" "${tracked[$pid]}"; then echo "$pid"; else unset "tracked[$pid]"; fi
-  done
+tree_gone() {
+  [[ -z $(command_pids) ]] || return 1
+  # A scope that still exists but cannot be read counts as alive.
+  [[ -z $unit ]] || ! systemctl --user is-active --quiet "$unit.scope" 2>/dev/null || [[ -n $cgroup ]]
 }
 
 signal_tree() {
   local sig=$1 pid
   if [[ -n $unit ]]; then systemctl --user kill --signal="$sig" "$unit.scope" 2>/dev/null || true; fi
-  snapshot_tree
-  for pid in $(alive_tracked); do kill "-$sig" "$pid" 2>/dev/null || true; done
+  for pid in $(command_pids); do kill "-$sig" "$pid" 2>/dev/null || true; done
 }
 
-tree_gone() {
-  snapshot_tree
-  [[ -z $(alive_tracked) ]] || return 1
-  [[ -z $unit ]] || ! systemctl --user is-active --quiet "$unit.scope" 2>/dev/null
-}
-
-# TERM the whole COMMAND tree (scope cgroup and every tracked process), wait up
-# to 30 s, then KILL and wait 10 s more. Fails if anything is still alive.
+# TERM every COMMAND process, wait up to 30 s, then KILL and wait 10 s more.
+# Fails (and the stack is kept) if anything is still alive.
 stop_tree() {
-  local _
+  local _ term_s=30 kill_s=10
+  if [[ ${MN56_TEST_OFFLINE:-} == 1 ]]; then  # shorter waits for the offline checks only
+    term_s=${MN56_TEST_STOP_TERM_S:-30} kill_s=${MN56_TEST_STOP_KILL_S:-10}
+  fi
   tree_gone && return 0
   signal_tree TERM
-  for _ in $(seq 30); do tree_gone && return 0; sleep 1; done
+  for _ in $(seq "$term_s"); do tree_gone && return 0; sleep 1; done
   signal_tree KILL
-  for _ in $(seq 10); do tree_gone && return 0; sleep 1; done
-  echo "Processes of COMMAND are still alive: $(alive_tracked | tr '\n' ' ')" >&2
+  for _ in $(seq "$kill_s"); do tree_gone && return 0; sleep 1; done
+  echo "Processes of COMMAND are still alive: $(command_pids | tr '\n' ' ')" >&2
   return 1
 }
 
@@ -142,21 +128,32 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+launcher=()
+if [[ ${MN56_TEST_SCOPE:-1} != 0 ]]; then
+  timeout 10 systemd-run --user --scope --quiet --collect -- true 2>/dev/null || {
+    echo 'systemd user scopes are unavailable; set MN56_TEST_SCOPE=0 to track COMMAND by environment only.' >&2
+    exit 2
+  }
+  unit=mn56-test-run-$$-$(guard_pid_start $$)
+  launcher=(systemd-run --user --scope --quiet --collect --unit "$unit" --)
+fi
+
 # MN56_TEST_STACK_SCRIPT exists only for the offline checks.
 bash "${MN56_TEST_STACK_SCRIPT:-scripts/mn56-stack.sh}" start "$state"
 
 # COMMAND runs without the global lock descriptor, in a transient systemd user
-# scope when available (its cgroup holds every descendant, whatever process
-# group or parent they end up with), and is polled so signals act at once.
-launcher=()
-if [[ ${MN56_TEST_SCOPE:-1} != 0 ]] && timeout 10 systemd-run --user --scope --quiet --collect -- true 2>/dev/null; then
-  unit=mn56-test-run-$$-$(guard_pid_start $$)
-  launcher=(systemd-run --user --scope --quiet --collect --unit "$unit" --)
-fi
-MN56_TEST_LOCK_FD='' "${launcher[@]}" "$@" {guard_lock_fd}>&- &
+# scope: its cgroup holds every descendant, whatever process group or parent
+# they end up with. Without a user systemd the token alone tracks COMMAND, which
+# misses processes that clear their environment, so that needs MN56_TEST_SCOPE=0.
+JEGL_RUN_TOKEN=$token MN56_TEST_LOCK_FD='' "${launcher[@]}" "$@" {guard_lock_fd}>&- &
 child=$!
-while kill -0 "$child" 2>/dev/null; do
-  snapshot_tree
-  sleep 1
-done
+if [[ -n $unit ]]; then
+  for _ in $(seq 50); do
+    cgroup=$(systemctl --user show -p ControlGroup --value "$unit.scope" 2>/dev/null) && [[ -n $cgroup ]] && break
+    kill -0 "$child" 2>/dev/null || break
+    sleep 0.1
+  done
+  if [[ -n $cgroup ]]; then cgroup=/sys/fs/cgroup$cgroup; fi
+fi
+# wait returns at once when a trapped signal arrives.
 wait "$child"

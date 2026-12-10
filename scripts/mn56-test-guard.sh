@@ -227,6 +227,7 @@ guard_begin() {
   guard_preexisting=$(timeout 15 docker ps -q --filter "label=com.docker.compose.project=$project" | wc -l)
   # interface recreates Kafka UI under a context path; remember how it ran.
   guard_kafka_ui_before=$(guard_kafka_ui_path "$project")
+  guard_interface_before=$(guard_interface_count "$project")
   printf 'Test guard: %s mode=%s owner=%s pid=%s ttl=%ss\n' "$project" "$mode" "$(guard_owner_run)" "$pid" "$ttl"
 }
 
@@ -321,43 +322,60 @@ guard_mark_started() {
 
 # Kafka UI of PROJECT: "absent" (not running), "plain" or its context path.
 guard_kafka_ui_path() {
-  local id path
+  local id env
   id=$(timeout 10 docker ps -q --filter "label=com.docker.compose.project=$1" \
     --filter label=com.docker.compose.service=kafka-ui) || { echo unknown; return; }
   [[ -n $id ]] || { echo absent; return; }
-  path=$(timeout 10 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id" |
-    sed -n 's/^SERVER_SERVLET_CONTEXT_PATH=//p')
-  echo "${path:-plain}"
+  # A failed inspect is "unknown", never "plain": restoring from a guess is worse than not.
+  env=$(timeout 10 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$id") || { echo unknown; return; }
+  [[ -n $env ]] || { echo unknown; return; }
+  env=$(sed -n 's/^SERVER_SERVLET_CONTEXT_PATH=//p' <<<"$env")
+  echo "${env:-plain}"
 }
 
-# Undo a failed interface on a stack that already ran: remove integration-interface
-# and put Kafka UI back the way it ran before (recreated without the interface
-# overlay, or removed if this action started it).
+# Running integration-interface containers of PROJECT, or "unknown".
+guard_interface_count() {
+  local ids
+  ids=$(timeout 10 docker ps -q --filter "label=com.docker.compose.project=$1" \
+    --filter label=com.docker.compose.service=integration-interface) || { echo unknown; return; }
+  grep -c . <<<"$ids" || true
+}
+
+# Undo a failed interface on a stack that already ran. Fail-closed: when the
+# earlier Kafka UI state could not be read, or the interface already ran before
+# this attempt (a retry), nothing is removed or recreated; the result is checked.
 guard_undo_interface() {
   local -a base=()
-  local arg previous=${guard_kafka_ui_before:-unknown} now guard_file=${RESOURCE_FIXTURES:?}/jegl-guard.yaml
-  # The model without "-f compose.mn56-interface.yaml". The guard override lists
-  # integration-interface too (labels only), which compose rejects without the
-  # overlay, so the base model uses a copy without that service.
-  for arg in "${compose[@]}"; do
-    if [[ $arg == compose.mn56-interface.yaml ]]; then unset 'base[-1]'; continue; fi
-    if [[ $arg == "$guard_file" ]]; then
-      jq 'del(.services["integration-interface"])' "$guard_file" >"$guard_file.base" || return
-      arg=$guard_file.base
-    fi
-    base+=("$arg")
-  done
-  timeout 60 "${compose[@]}" rm -sf integration-interface >&2 || true
-  case $previous in
-    absent)
-      timeout 60 "${compose[@]}" rm -sf kafka-ui >&2 || true ;;
-    plain)
-      timeout 90 "${base[@]}" up -d --no-deps --force-recreate kafka-ui >&2 || true ;;
-    *) ;;  # Kafka UI already ran under the interface path: same model, nothing to undo.
-  esac
+  local arg previous=${guard_kafka_ui_before:-unknown} had=${guard_interface_before:-unknown} now
+  local guard_file=${RESOURCE_FIXTURES:?}/jegl-guard.yaml
+  if [[ $previous == unknown || $had == unknown ]]; then
+    echo 'The Kafka UI or interface state before this attempt is unknown; leaving the stack as it is.' >&2
+    return 1
+  fi
+  if (( had > 0 )); then
+    echo 'The integration interface already ran before this attempt; keeping it and Kafka UI.' >&2
+  else
+    # The model without "-f compose.mn56-interface.yaml". The guard override lists
+    # integration-interface too (labels only), which compose rejects without the
+    # overlay, so the base model uses a copy without that service.
+    for arg in "${compose[@]}"; do
+      if [[ $arg == compose.mn56-interface.yaml ]]; then unset 'base[-1]'; continue; fi
+      if [[ $arg == "$guard_file" ]]; then
+        jq 'del(.services["integration-interface"])' "$guard_file" >"$guard_file.base" || return
+        arg=$guard_file.base
+      fi
+      base+=("$arg")
+    done
+    timeout 60 "${compose[@]}" rm -sf integration-interface >&2 || true
+    case $previous in
+      absent) timeout 60 "${compose[@]}" rm -sf kafka-ui >&2 || true ;;
+      plain) timeout 90 "${base[@]}" up -d --no-deps --force-recreate kafka-ui >&2 || true ;;
+      *) ;;  # Kafka UI already ran under the interface path: same model, nothing to undo.
+    esac
+  fi
   now=$(guard_kafka_ui_path "$guard_project")
   printf 'Kafka UI before: %s, after undo: %s\n' "$previous" "$now" >&2
-  [[ $now == "$previous" || ($previous == unknown) ]]
+  [[ $now != unknown && $now == "$previous" ]]
 }
 
 # EXIT handler for a long-lived start: tear the half-started project down

@@ -98,11 +98,13 @@ project_lock_path() {
   fi
 }
 
-# with_project_lock PROJECT STATE EXPECTED ACTION: take the project lock, re-evaluate,
-# and run ACTION PROJECT only if the verdict still equals EXPECTED. Skips (reports)
-# when the lock is busy or the verdict changed.
+# with_project_lock PROJECT STATE OWNER EXPECTED ACTION: take the lock of the target
+# first judged (PROJECT with STATE), re-evaluate, and run ACTION PROJECT only when
+# the verdict, owner run and state are unchanged and the lock still belongs to
+# that state. Anything else holds: reported, nothing changed.
 with_project_lock() {
-  local project=$1 state=$2 expected=$3 action=$4 lockfile fd rc=0 verdict counts owner reasons
+  local project=$1 state=$2 owner=$3 expected=$4 action=$5 lockfile fd rc=0
+  local verdict counts now_owner now_state reasons
   lockfile=$(project_lock_path "$project" "$state")
   exec {fd}<>"$lockfile"
   if ! flock -n "$fd"; then
@@ -110,9 +112,15 @@ with_project_lock() {
     printf 'Skipping %s: %s is held (lifecycle, E2E or another janitor)\n' "$project" "$lockfile"
     return 0
   fi
-  IFS=$'\t' read -r verdict counts owner _ reasons < <(evaluate "$project" || echo error)
+  IFS=$'\t' read -r verdict counts now_owner now_state reasons < <(evaluate "$project" || echo error)
   if [[ $verdict != "$expected" ]]; then
-    printf 'Skipping %s: now %s (%s)\n' "$project" "$verdict" "${reasons:-evaluation failed}"
+    printf 'Holding %s: now %s (%s)\n' "$project" "$verdict" "${reasons:-evaluation failed}"
+  elif [[ $now_state != "$state" || $now_owner != "$owner" ]]; then
+    printf 'Holding %s: target changed while locking (state %s -> %s, run %s -> %s)\n' \
+      "$project" "$state" "$now_state" "$owner" "$now_owner"
+  elif [[ $(project_lock_path "$project" "$now_state") != "$lockfile" ]]; then
+    printf 'Holding %s: its lock is now %s, not the %s taken\n' \
+      "$project" "$(project_lock_path "$project" "$now_state")" "$lockfile"
   else
     "$action" "$project" "$reasons" || rc=$?
   fi
@@ -161,8 +169,8 @@ report() {
     IFS=$'\t' read -r verdict counts owner state reasons < <(evaluate "$project")
     printf '%-48s %-9s %-7s %-10s %s\n' "$project" "$verdict" "$counts" "${owner:0:10}" "$reasons"
     case $verdict in
-      stale) stale+=("$project"$'\t'"$state") ;;
-      live) live+=("$project"$'\t'"$state") ;;
+      stale) stale+=("$project"$'\t'"$state"$'\t'"$owner") ;;
+      live) live+=("$project"$'\t'"$state"$'\t'"$owner") ;;
     esac
   done
   for project in "${!unlabelled[@]}"; do
@@ -171,9 +179,9 @@ report() {
   done
 
   for line in "${live[@]}"; do
-    project=${line%%$'\t'*} state=${line#*$'\t'}
+    IFS=$'\t' read -r project state owner <<<"$line"
     if [[ $repair == true ]]; then
-      with_project_lock "$project" "$state" live act_repair
+      with_project_lock "$project" "$state" "$owner" live act_repair
     else
       guard_repair_project "$project" --dry-run || echo "$project: core state could not be read"
     fi
@@ -181,8 +189,8 @@ report() {
 
   for line in "${stale[@]}"; do
     [[ $apply == true ]] || continue
-    project=${line%%$'\t'*} state=${line#*$'\t'}
-    with_project_lock "$project" "$state" stale act_down
+    IFS=$'\t' read -r project state owner <<<"$line"
+    with_project_lock "$project" "$state" "$owner" stale act_down
   done
 
   local tmp_count=0 tmp_kib=0 tmp_removed=0 kib path

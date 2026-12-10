@@ -113,12 +113,16 @@ case "$1 $*" in
     fi
     true ;;
   ps\ *service=postgres*) [[ -z ${FAKE_NO_PG:-} ]] && echo pg1; true ;;
+  ps\ *service=integration-interface*) [[ -n ${FAKE_IFACE:-} ]] && echo if1; true ;;
   ps\ *service=kafka-ui*) [[ -n ${FAKE_KUI:-} ]] && echo kui1; true ;;
   ps\ *service=kafka*) [[ -n ${FAKE_KAFKA_STOPPED:-} ]] && echo k1; true ;;
   ps\ *--format*) printf '%b' "${FAKE_PS:-}" ;;
   ps\ *project=*) [[ -n ${FAKE_INSPECT:-} ]] && echo c1; true ;;
-  inspect\ *-f*) printf '%b' "${FAKE_KUI_ENV:-}" ;;
-  inspect\ *) printf '%s' "${FAKE_INSPECT:-[]}" ;;
+  inspect\ *-f*) [[ -n ${FAKE_KUI_INSPECT_FAIL:-} ]] && exit 1; printf '%b' "${FAKE_KUI_ENV:-}" ;;
+  inspect\ *)
+    # FAKE_INSPECT2, when set, answers every inspect after the first (a target that changes).
+    n=$(( $(cat "$FAKE_LOG.inspects" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG.inspects"
+    if (( n > 1 )) && [[ -n ${FAKE_INSPECT2:-} ]]; then printf '%s' "$FAKE_INSPECT2"; else printf '%s' "${FAKE_INSPECT:-[]}"; fi ;;
   exec\ *ALTER*) [[ -n ${FAKE_ALTER_OK:-} ]] && echo t >"$FAKE_STATE"; true ;;
   exec\ *SELECT*) if [[ -n ${FAKE_PSQL_ERROR:-} ]]; then echo 'psql: connection refused' >&2; exit 2; fi
                   cat "$FAKE_STATE" 2>/dev/null || echo "${FAKE_ALLOW:-t}" ;;
@@ -220,8 +224,66 @@ hup_case 0
 if timeout 10 systemd-run --user --scope --quiet --collect -- true 2>/dev/null; then
   hup_case 1
 else
-  echo 'SKIP systemd user scope unavailable here; /proc tracking covered above'
+  echo 'SKIP systemd user scope unavailable here; token tracking covered above'
 fi
+
+# --- Wrapper: detached children, unrelated processes, unreadable scope -----------------
+# COMMAND starts a setsid child and exits at once, so no ppid scan between polls
+# could see the child; the run token in its environment (or the scope) still does.
+cat >"$work/detach.sh" <<'DETACH'
+sleep 1.5  # past the first scans; the detached child appears and the parent exits between two
+if [[ ${1:-} == ignore-term ]]; then setsid bash -c 'trap "" TERM; while :; do sleep 0.2; done' & else setsid sleep 600 & fi
+echo $! >"$2"
+DETACH
+detach_case() { # MODE [ignore-term]
+  local mode=$1 kind=${2:-plain} rc=0 victim other
+  : >"$FAKE_LOG"; : >"$work/detach.pids"
+  # Unrelated processes (stand-ins for a reused pid): one without any token, one
+  # carrying another run's token. Neither may receive a signal.
+  sleep 600 & victim=$!
+  env JEGL_RUN_TOKEN=other-run sleep 600 & other=$!
+  env -u MN56_TEST_LOCK_FD PATH="$work/bin:$PATH" MN56_TEST_SCOPE="$mode" MN56_TEST_STACK_SCRIPT="$work/fake-stack.sh" \
+    MN56_TEST_STOP_TERM_S=2 MN56_TEST_STOP_KILL_S=5 FAKE_TREE_PIDS="$work/detach.pids" FAKE_NO_PG=1 \
+    bash scripts/mn56-test-run.sh "$state" -- bash "$work/detach.sh" "$kind" "$work/detach.pids" >"$work/detach.log" 2>&1 || rc=$?
+  check "[$mode/$kind] detached child stopped, wrapper rc 0 (got $rc)" bash -c \
+    '[[ $2 == 0 ]] && p=$(cat "$1") && [[ -n $p && ! -d /proc/$p ]]' _ "$work/detach.pids" "$rc"
+  check "[$mode/$kind] down only after the detached child was gone" bash -c \
+    'grep -q "compose -p mn56-test-11111111-2222-3333-4444-555555555555 down" "$1" && ! grep -q TREE-ALIVE "$1"' _ "$FAKE_LOG"
+  check "[$mode/$kind] unrelated processes (no token, other token) untouched" bash -c \
+    '[[ -d /proc/$1 && -d /proc/$2 ]]' _ "$victim" "$other"
+  kill "$victim" "$other" 2>/dev/null; wait "$victim" "$other" 2>/dev/null || true
+}
+detach_case 0
+detach_case 0 ignore-term
+if timeout 10 systemd-run --user --scope --quiet --collect -- true 2>/dev/null; then
+  detach_case 1
+else
+  echo 'SKIP systemd user scope unavailable here; detached child in a scope'
+fi
+
+# A scope that is still active but whose processes cannot be listed counts as alive:
+# no down, failure. Fake systemd-run runs COMMAND directly; fake systemctl reports
+# the scope active without a ControlGroup.
+mkdir -p "$work/bin-scope"
+printf '%s\n' '#!/usr/bin/env bash' 'while [[ $# -gt 0 && $1 != -- ]]; do shift; done; shift; exec "$@"' >"$work/bin-scope/systemd-run"
+printf '%s\n' '#!/usr/bin/env bash' 'case $2 in show) echo ;; is-active) exit 0 ;; *) true ;; esac' >"$work/bin-scope/systemctl"
+chmod +x "$work/bin-scope/systemd-run" "$work/bin-scope/systemctl"
+: >"$FAKE_LOG"; rc=0
+env -u MN56_TEST_LOCK_FD PATH="$work/bin-scope:$work/bin:$PATH" MN56_TEST_SCOPE=1 MN56_TEST_STACK_SCRIPT="$work/fake-stack.sh" \
+  MN56_TEST_STOP_TERM_S=1 MN56_TEST_STOP_KILL_S=1 FAKE_NO_PG=1 \
+  bash scripts/mn56-test-run.sh "$state" -- true >"$work/scope.log" 2>&1 || rc=$?
+check "unreadable active scope: wrapper fails (got $rc)" test "$rc" != 0
+check 'unreadable active scope: no down' bash -c '! grep -q "compose .* down" "$1"' _ "$FAKE_LOG"
+check 'unreadable active scope: stack kept and reported' grep -q 'Not removing the stack' "$work/scope.log"
+rm -f "$state/jegl-started"
+# Without user systemd the wrapper refuses unless MN56_TEST_SCOPE=0 accepts token-only tracking.
+printf '%s\n' '#!/usr/bin/env bash' 'exit 1' >"$work/bin-scope/systemd-run"
+: >"$FAKE_LOG"; rc=0
+env -u MN56_TEST_LOCK_FD PATH="$work/bin-scope:$work/bin:$PATH" MN56_TEST_STACK_SCRIPT="$work/fake-stack.sh" \
+  bash scripts/mn56-test-run.sh "$state" -- true >"$work/scope.log" 2>&1 || rc=$?
+check 'no user systemd: refused before the stack starts' bash -c \
+  '[[ $2 == 2 ]] && grep -q "MN56_TEST_SCOPE=0" "$3" && [[ ! -e $4/jegl-started ]] && ! grep -q compose "$1"' \
+  _ "$FAKE_LOG" "$rc" "$work/scope.log" "$state"
 
 # --- Janitor without the lock only reports ----------------------------------------------
 out=$(env -u MN56_TEST_LOCK_FD bash -c 'exec 7>>"$MN56_TEST_LOCK"; flock 7
@@ -258,15 +320,34 @@ check 'TTL passed after a reboot: hold' grep -qE "^$jp +hold" <<<"$out"
 out=$(jan env FAKE_INSPECT="$(labels $$ "$(guard_pid_start $$)" "$boot" "$recent" 7200 - 22222222-2222-3333-4444-555555555555)" 2>&1)
 check 'owner alive but empty run record: hold' grep -qE "^$jp +hold" <<<"$out"
 check 'hold cases never removed' bash -c '! grep -q "compose .* down" "$1"' _ "$FAKE_LOG"
+# The state label changes between the report and the locked re-evaluation (A -> B):
+# the lock taken is A's, so nothing is removed, even while B's lock is busy or free.
+jstateB=$work/jstateB; mkdir -m 700 "$jstateB"; : >"$jstateB/.lock"
+for busy in yes no; do
+  : >"$FAKE_LOG"; rm -f "$FAKE_LOG.inspects"
+  out=$(if [[ $busy == yes ]]; then exec 8<>"$jstateB/.lock"; flock 8; fi
+    jan env FAKE_INSPECT="$(labels 999999999 1 "$boot" "$recent" 7200 "$jstate" manual)" \
+      FAKE_INSPECT2="$(labels 999999999 1 "$boot" "$recent" 7200 "$jstateB" manual)" 2>&1)
+  check "state A -> B while locking (B lock busy: $busy): hold" grep -q "Holding $jp: target changed while locking (state $jstate -> $jstateB" <<<"$out"
+  check "state A -> B while locking (B lock busy: $busy): no down" bash -c '! grep -q "compose .* down" "$1"' _ "$FAKE_LOG"
+done
+: >"$FAKE_LOG"; rm -f "$FAKE_LOG.inspects"
+out=$(jan env FAKE_INSPECT="$(labels 999999999 1 "$boot" "$recent" 7200 - manual)" \
+  FAKE_INSPECT2="$(labels 999999999 1 "$boot" "$recent" 7200 - 33333333-2222-3333-4444-555555555555)" 2>&1)
+check 'owner run changes while locking: hold, no down' bash -c \
+  'grep -q "target changed while locking" <<<"$2" && ! grep -q "compose .* down" "$1"' _ "$FAKE_LOG" "$out"
+rm -f "$FAKE_LOG.inspects"
 mixed='[{"State":{"Running":true},"Config":{"Labels":{"jegl.test":"true","jegl.owner.pid":"1","jegl.state":"/a"}}},{"State":{"Running":true},"Config":{"Labels":{"jegl.test":"true","jegl.owner.pid":"1","jegl.state":"/b"}}}]'
 out=$(jan env FAKE_INSPECT="$mixed" 2>&1)
 check 'containers disagreeing on owner labels: skip' grep -qE "^$jp +skip" <<<"$out"
 
 # --- interface failure on a running stack restores Kafka UI ---------------------------
 printf '%s' '{"services":{"kafka-ui":{"labels":{"jegl.test":"true"}},"integration-interface":{"labels":{"jegl.test":"true"}}}}' >"$work/jegl-guard.yaml"
-undo() { fake env FAKE_KUI=1 FAKE_KUI_ENV="$2" RESOURCE_FIXTURES="$work" bash -c 'source scripts/mn56-test-guard.sh
+undo() { # BEFORE KUI_ENV [INTERFACE_BEFORE] [env...]
+  local before=$1 kui=$2 had=${3:-0}; shift 2; shift $(( $# > 0 ? 1 : 0 ))
+  fake env FAKE_KUI=1 FAKE_KUI_ENV="$kui" RESOURCE_FIXTURES="$work" "$@" bash -c 'source scripts/mn56-test-guard.sh
   compose=(docker compose -p P -f compose.yaml -f compose.mn56-interface.yaml -f "$1/jegl-guard.yaml")
-  guard_project=P guard_kafka_ui_before=$2; guard_undo_interface' _ "$work" "$1" 2>&1; }
+  guard_project=P guard_kafka_ui_before=$2 guard_interface_before=$3; guard_undo_interface' _ "$work" "$before" "$had" 2>&1; }
 : >"$FAKE_LOG"; undo plain '' >/dev/null || true
 check 'interface undo removes integration-interface' grep -q 'compose -p P .* rm -sf integration-interface' "$FAKE_LOG"
 check 'interface undo recreates Kafka UI without the interface overlay' bash -c \
@@ -278,6 +359,27 @@ check 'interface undo drops integration-interface from the guard override (compo
 check 'interface undo removes a Kafka UI it started' grep -q 'rm -sf kafka-ui' "$FAKE_LOG"
 out=$(undo plain 'SERVER_SERVLET_CONTEXT_PATH=/integration/kafka-ui\n') || true
 check 'interface undo reports a Kafka UI still on the interface path' grep -q 'before: plain, after undo: /integration/kafka-ui' <<<"$out"
+# A failed inspect is unknown, never plain.
+check 'Kafka UI inspect failure reads as unknown' test "$(fake env FAKE_KUI=1 FAKE_KUI_INSPECT_FAIL=1 bash -c \
+  'source scripts/mn56-test-guard.sh; guard_kafka_ui_path P')" = unknown
+check 'Kafka UI with no readable environment reads as unknown' test "$(fake env FAKE_KUI=1 FAKE_KUI_ENV='' bash -c \
+  'source scripts/mn56-test-guard.sh; guard_kafka_ui_path P')" = unknown
+check 'Kafka UI without the context path reads as plain' test "$(fake env FAKE_KUI=1 FAKE_KUI_ENV='A=1\n' bash -c \
+  'source scripts/mn56-test-guard.sh; guard_kafka_ui_path P')" = plain
+: >"$FAKE_LOG"; rc=0; out=$(undo unknown 'A=1\n' 0) || rc=$?
+check 'undo with an unknown earlier Kafka UI fails and touches nothing' bash -c \
+  '[[ $2 != 0 ]] && ! grep -qE "rm -sf|up -d" "$1"' _ "$FAKE_LOG" "$rc"
+: >"$FAKE_LOG"; rc=0; out=$(undo plain 'A=1\n' 0 FAKE_KUI_INSPECT_FAIL=1) || rc=$?
+check 'undo whose result cannot be inspected fails (not plain -> plain)' bash -c \
+  '[[ $2 != 0 ]] && grep -q "after undo: unknown" <<<"$3"' _ "$FAKE_LOG" "$rc" "$out"
+: >"$FAKE_LOG"; rc=0; out=$(undo /integration/kafka-ui 'SERVER_SERVLET_CONTEXT_PATH=/integration/kafka-ui\n' 1) || rc=$?
+check 'failed interface retry keeps the earlier integration-interface and Kafka UI' bash -c \
+  '[[ $2 == 0 ]] && ! grep -qE "rm -sf|up -d" "$1"' _ "$FAKE_LOG" "$rc"
+: >"$FAKE_LOG"; rc=0; out=$(undo plain 'A=1\n' unknown) || rc=$?
+check 'undo with an unknown earlier interface state fails and touches nothing' bash -c \
+  '[[ $2 != 0 ]] && ! grep -qE "rm -sf|up -d" "$1"' _ "$FAKE_LOG" "$rc"
+check 'guard_begin records whether the interface already ran' fake env FAKE_IFACE=1 bash -c \
+  'source scripts/mn56-test-guard.sh; [[ $(guard_interface_count P) == 1 ]]'
 
 # --- Agent scratch detection -----------------------------------------------------------
 scratch=$work/agent-tmp
