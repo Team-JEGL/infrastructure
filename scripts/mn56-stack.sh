@@ -95,12 +95,12 @@ if [[ $action == interface ]]; then
   fi
 fi
 
-service_count=13
+service_count=14
 port_count=9
 kafka_ui_base_path=
 if [[ -d $state/interface ]]; then
   compose+=(-f compose.mn56-interface.yaml)
-  service_count=14
+  service_count=15
   port_count=10
   kafka_ui_base_path=/integration/kafka-ui
 fi
@@ -175,6 +175,8 @@ measure() {
     running+=("${id:?Start the integration interface first}")
     timeout 30 docker inspect --size -f '{{.Name}} writable-layer-bytes={{.SizeRw}}' "$id"
   fi
+  id=$(timeout 10 "${compose[@]}" ps -q backchannel-relay)
+  running+=("${id:?Start the MN56 back-channel relay first}")
   timeout 30 docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}' "${running[@]}"
   printf 'Fixture directory KiB: '; du -sk -- "$state"
 }
@@ -322,6 +324,13 @@ signup_e2e() (
 
 check_config
 if [[ $action == start ]]; then
+  if [[ ! -r $state/backchannel-relay/version ||
+        $(<"$state/backchannel-relay/version") != 1 ||
+        ! -s $state/backchannel-relay/Mn56BackchannelRelay.class ||
+        ! -s $state/backchannel-relay/tls.p12 || ! -s $state/backchannel-relay/tls.password ]]; then
+    echo 'Use init with a fresh state to generate the MN56 back-channel relay fixture.' >&2
+    exit 2
+  fi
   if [[ ! -r $state/oauth-client/jwks.json || ! -r $state/oauth-client/notification.json ||
         ! -r $state/auth-service/notification-client.jwk || ! -r $state/auth-service/trust.jks ]] ||
     ! jq -e 'any(.keys[]; .kid == "web-bff" and .n and .e and (has("d") | not))' \
@@ -363,6 +372,7 @@ case $action in
     start_infra
     start oauth-client-jwks
     for service in "${apps[@]}"; do start "$service"; done
+    timeout 45 "${compose[@]}" up -d --no-deps backchannel-relay
     probe_ports
     if [[ -n $kafka_ui_base_path ]]; then start_interface; fi
     measure | tee "$state/stack-after.txt"
