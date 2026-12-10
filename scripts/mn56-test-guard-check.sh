@@ -118,6 +118,8 @@ case "$1 $*" in
   ps\ *service=kafka*) [[ -n ${FAKE_KAFKA_STOPPED:-} ]] && echo k1; true ;;
   ps\ *--format*) printf '%b' "${FAKE_PS:-}" ;;
   ps\ *project=*) [[ -n ${FAKE_INSPECT:-} ]] && echo c1; true ;;
+  version\ *) echo 29.0.0 ;;
+  compose\ *\ config\ *) [[ -n ${REAL_DOCKER:-} ]] && exec "$REAL_DOCKER" "$@"; true ;;
   inspect\ *-f*) [[ -n ${FAKE_KUI_INSPECT_FAIL:-} ]] && exit 1; printf '%b' "${FAKE_KUI_ENV:-}" ;;
   inspect\ *)
     # FAKE_INSPECT2, when set, answers every inspect after the first (a target that changes).
@@ -276,6 +278,20 @@ check "unreadable active scope: wrapper fails (got $rc)" test "$rc" != 0
 check 'unreadable active scope: no down' bash -c '! grep -q "compose .* down" "$1"' _ "$FAKE_LOG"
 check 'unreadable active scope: stack kept and reported' grep -q 'Not removing the stack' "$work/scope.log"
 rm -f "$state/jegl-started"
+# The scope reports a ControlGroup path, but its cgroup.procs is missing or unreadable:
+# a failed listing, so no down either. "/../../.." leads from /sys/fs/cgroup to $work.
+mkdir -p "$work/cg"; : >"$work/cg/cgroup.procs"; chmod 000 "$work/cg/cgroup.procs"
+for cg in /mn56-test-missing.scope "/../../..$work/cg"; do
+  printf '%s\n' '#!/usr/bin/env bash' "case \$2 in show) echo '$cg' ;; is-active) exit 0 ;; *) true ;; esac" >"$work/bin-scope/systemctl"
+  : >"$FAKE_LOG"; rc=0
+  env -u MN56_TEST_LOCK_FD PATH="$work/bin-scope:$work/bin:$PATH" MN56_TEST_SCOPE=1 MN56_TEST_STACK_SCRIPT="$work/fake-stack.sh" \
+    MN56_TEST_STOP_TERM_S=1 MN56_TEST_STOP_KILL_S=1 FAKE_NO_PG=1 \
+    bash scripts/mn56-test-run.sh "$state" -- true >"$work/scope.log" 2>&1 || rc=$?
+  check "scope path $cg without a readable cgroup.procs: fails, no down (rc $rc)" bash -c \
+    '[[ $2 != 0 ]] && ! grep -q "compose .* down" "$1" && grep -q "Not removing the stack" "$3"' _ "$FAKE_LOG" "$rc" "$work/scope.log"
+  rm -f "$state/jegl-started"
+done
+chmod 600 "$work/cg/cgroup.procs"
 # Without user systemd the wrapper refuses unless MN56_TEST_SCOPE=0 accepts token-only tracking.
 printf '%s\n' '#!/usr/bin/env bash' 'exit 1' >"$work/bin-scope/systemd-run"
 : >"$FAKE_LOG"; rc=0
@@ -380,6 +396,27 @@ check 'undo with an unknown earlier interface state fails and touches nothing' b
   '[[ $2 != 0 ]] && ! grep -qE "rm -sf|up -d" "$1"' _ "$FAKE_LOG" "$rc"
 check 'guard_begin records whether the interface already ran' fake env FAKE_IFACE=1 bash -c \
   'source scripts/mn56-test-guard.sh; [[ $(guard_interface_count P) == 1 ]]'
+
+# Real entry point: "mn56-stack.sh interface" on a running stack whose Kafka UI
+# cannot be inspected. Nothing about Kafka UI may change (no pull, no up), and
+# the action fails. Needs the docker CLI for "compose config" (no daemon).
+if REAL_DOCKER=$(PATH=${PATH//$work\/bin:/} command -v docker) && "$REAL_DOCKER" compose version >/dev/null 2>&1; then
+  ist=$work/istate; mkdir -m 700 "$ist" "$ist/interface"; : >"$ist/.lock"
+  echo 44444444-2222-3333-4444-555555555555 >"$ist/project-id"
+  echo abcdefghijklmnopqrstuv >"$ist/kafka-id"
+  echo unix:///var/run/docker.sock >"$ist/docker-endpoint"
+  git rev-parse HEAD >"$ist/interface/revision"
+  : >"$FAKE_LOG"; rc=0
+  env -u MN56_TEST_LOCK_FD PATH="$work/bin:$PATH" REAL_DOCKER="$REAL_DOCKER" DOCKER_HOST=unix:///var/run/docker.sock \
+    MN56_TEST_PREFLIGHT=0 FAKE_KUI=1 FAKE_KUI_INSPECT_FAIL=1 \
+    timeout 60 bash scripts/mn56-stack.sh interface "$ist" HEAD >"$work/iface.log" 2>&1 || rc=$?
+  check "interface with an uninspectable Kafka UI fails (rc $rc)" bash -c \
+    '[[ $1 != 0 && $1 != 124 ]] && grep -q "could not be read; not changing Kafka UI" "$2"' _ "$rc" "$work/iface.log"
+  check 'interface with an uninspectable Kafka UI changes nothing (no pull, up, rm, down)' bash -c \
+    '! grep -qE "^compose .* (pull|up|rm|down|stop|start)( |$)" "$1"' _ "$FAKE_LOG"
+else
+  echo 'SKIP docker compose CLI unavailable; interface entry point not exercised'
+fi
 
 # --- Agent scratch detection -----------------------------------------------------------
 scratch=$work/agent-tmp

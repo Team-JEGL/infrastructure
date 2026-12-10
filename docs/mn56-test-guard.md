@@ -15,7 +15,7 @@ MN56에서는 운영 서비스와 에이전트가 테스트 스택과 메모리�
 | 모드 | 진입점 | 종료 시 동작 |
 | --- | --- | --- |
 | 장기(long) | `bash scripts/mn56-stack.sh start STATE` | 성공하면 실행 상태를 유지하고, 중단된 E2E가 남긴 Kafka 중지와 `reward_db` 차단을 원복합니다. 기동이 실패하거나 INT/TERM/HUP으로 중단되면 컨테이너와 네트워크를 `down`하고 볼륨은 보존합니다. 기본 TTL은 12시간입니다. |
-| 장기(interface) | `bash scripts/mn56-stack.sh interface STATE REV` | 실패하거나 중단됐을 때, 기존 스택이 없었으면 부분 기동분을 `down`합니다. 이미 실행 중인 스택이 있었으면 `integration-interface`를 제거하고 Kafka UI를 이전 상태로 되돌린 뒤 결과를 확인합니다. Kafka UI가 경로 없이 돌고 있었으면 interface overlay 없이 재생성하고, 이번 작업이 새로 띄운 것이면 제거합니다. interface가 이미 돌고 있었으면(재시도) 아무것도 제거하지 않습니다. Kafka UI 상태를 읽지 못하면(inspect 실패) `plain`으로 가정하지 않고, 아무것도 건드리지 않은 채 복원 실패로 보고합니다. |
+| 장기(interface) | `bash scripts/mn56-stack.sh interface STATE REV` | 실패하거나 중단됐을 때, 기존 스택이 없었으면 부분 기동분을 `down`합니다. 이미 실행 중인 스택이 있었으면 `integration-interface`를 제거하고 Kafka UI를 이전 상태로 되돌린 뒤 결과를 확인합니다. Kafka UI가 경로 없이 돌고 있었으면 interface overlay 없이 재생성하고, 이번 작업이 새로 띄운 것이면 제거합니다. interface가 이미 돌고 있었으면(재시도) 아무것도 제거하지 않습니다. Kafka UI 상태를 읽지 못하면(inspect 실패) `plain`으로 가정하지 않습니다. 진입 시점이면 pull이나 up 없이 interface를 실패로 끝내고, 복원 시점이면 아무것도 건드리지 않은 채 복원 실패로 보고합니다. |
 | 일회성(oneshot) | `bash scripts/mn56-test-run.sh [--keep\|--reset] STATE -- COMMAND…` | 아래를 참고하세요. 기본 TTL은 2시간입니다. |
 | 일회성(CI) | `backend-smoke.sh`, `resource-measure.sh` | 기존 EXIT trap이 `down --volumes`합니다. HUP 처리를 추가했습니다. |
 
@@ -25,7 +25,7 @@ MN56에서는 운영 서비스와 에이전트가 테스트 스택과 메모리�
 - COMMAND는 전역 lock fd 없이, 고유한 systemd user scope(`systemd-run --user --scope`) 안에서 실행합니다. 환경변수 `JEGL_RUN_TOKEN`에는 실행마다 새 토큰을 넣습니다.
 - 종료 대상은 scope cgroup의 `cgroup.procs`에 있는 프로세스와 환경에 이 토큰이 있는 프로세스입니다. 부모나 프로세스 그룹은 보지 않습니다. 그래서 중첩 `timeout`처럼 새 그룹을 만든 프로세스나 `setsid`로 분리된 뒤 부모가 끝난 자식도 찾습니다. 재사용된 pid나 무관한 프로세스(토큰이 없거나 다른 실행의 토큰)에는 신호를 보내지 않습니다.
 - 정리할 때는 이 프로세스들에 TERM을 보내고 30초 뒤 KILL합니다. 모두 끝난 것을 확인한 다음에만 원복과 `down`을 진행합니다.
-- 남은 프로세스가 있거나, scope가 아직 활성인데 프로세스 목록을 읽을 수 없으면 스택을 내리지 않고 실패로 끝냅니다(fail-closed).
+- 남은 프로세스가 있거나, scope가 아직 활성인데 프로세스 목록을 읽을 수 없으면(ControlGroup 경로가 없거나 `cgroup.procs`가 없거나 읽을 수 없음) 스택을 내리지 않고 실패로 끝냅니다(fail-closed).
 - user systemd가 없으면 기동 전에 거부합니다. `MN56_TEST_SCOPE=0`을 주면 토큰만으로 추적합니다. 이때 환경을 비우는 프로세스(`env -i` 등)는 놓칠 수 있습니다.
 - 컨테이너를 바꾸는 시점에 기동 표시(`STATE/jegl-started`)가 남습니다. 이 표시가 있을 때만, 정상 종료·실패·Ctrl-C·TERM·HUP 어느 경우든 Kafka와 `reward_db`를 원복하고 `down`합니다. 원복 오류(PostgreSQL 조회 실패 포함)는 출력하고 종료 코드에 반영합니다.
 - lock, state lock, Docker 소켓 검증, 실행 중 세트 확인 등으로 거부된 기동에서는 표시가 없으므로 아무것도 원복하거나 내리지 않습니다.

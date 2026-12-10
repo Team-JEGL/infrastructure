@@ -367,6 +367,7 @@ case $action in
 esac
 case $action in
   interface)
+    guard_interface_precheck || exit
     timeout 120 "${compose[@]}" pull integration-interface
     guard_mark_started
     start kafka-ui

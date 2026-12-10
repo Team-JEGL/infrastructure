@@ -341,6 +341,15 @@ guard_interface_count() {
   grep -c . <<<"$ids" || true
 }
 
+# interface may recreate Kafka UI only when its current state is known; with an
+# unknown state (inspect failed) nothing is changed and the action fails.
+guard_interface_precheck() {
+  if [[ ${guard_kafka_ui_before:-unknown} == unknown || ${guard_interface_before:-unknown} == unknown ]]; then
+    printf 'Kafka UI or interface state of %s could not be read; not changing Kafka UI.\n' "${guard_project:-?}" >&2
+    return 3
+  fi
+}
+
 # Undo a failed interface on a stack that already ran. Fail-closed: when the
 # earlier Kafka UI state could not be read, or the interface already ran before
 # this attempt (a retry), nothing is removed or recreated; the result is checked.

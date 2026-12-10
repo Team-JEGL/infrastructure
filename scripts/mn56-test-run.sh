@@ -74,9 +74,15 @@ command_pids() {
 }
 
 tree_gone() {
+  local procs
   [[ -z $(command_pids) ]] || return 1
-  # A scope that still exists but cannot be read counts as alive.
-  [[ -z $unit ]] || ! systemctl --user is-active --quiet "$unit.scope" 2>/dev/null || [[ -n $cgroup ]]
+  [[ -n $unit ]] || return 0
+  systemctl --user is-active --quiet "$unit.scope" 2>/dev/null || return 0
+  # An active scope counts as gone only when its process list was read and is
+  # empty; a missing path or an unreadable cgroup.procs is a failed listing.
+  [[ -n $cgroup && -r $cgroup/cgroup.procs ]] || return 1
+  procs=$(cat -- "$cgroup/cgroup.procs" 2>/dev/null) || return 1
+  [[ -z $procs ]]
 }
 
 signal_tree() {
