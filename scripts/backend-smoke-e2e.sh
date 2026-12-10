@@ -44,7 +44,7 @@ e2e_wait() {
 e2e_api() {
   local service=$1 method=$2 path=$3 expected=$4 status
   shift 4
-  status=$(curl "${curl_args[@]}" -H "@$RESOURCE_FIXTURES/bearer.header" \
+  status=$(curl "${curl_args[@]}" -H "@${e2e_bearer_header:-$RESOURCE_FIXTURES/bearer.header}" \
     -X "$method" -o "$RESOURCE_FIXTURES/body.json" -w '%{http_code}' \
     "http://${addresses[$service]}:8080/api/v1/$path" "$@") || return
   if [[ $status != "$expected" ]]; then
@@ -71,13 +71,18 @@ FROM (VALUES (:'first'::uuid), (:'second'::uuid), (:'third'::uuid)) AS fixture(i
 SQL
 }
 
-e2e_complete() {
-  local challenge=$1 join_key=$2 complete_key=$3
-  participation=$(e2e_api challenge-service POST "challenges/$challenge/participations" 201 \
+e2e_join() {
+  local challenge=$1 join_key=$2
+  e2e_api challenge-service POST "challenges/$challenge/participations" 201 \
     -H "Idempotency-Key: $join_key" |
     jq -er --arg user "$test_user" --arg challenge "$challenge" '
       select(.userId == $user and .challengeId == $challenge and .status == "ACTIVE")
-      | .participationId | select(test("^[0-9a-f-]{36}$"))')
+      | .participationId | select(test("^[0-9a-f-]{36}$"))'
+}
+
+e2e_complete() {
+  local challenge=$1 join_key=$2 complete_key=$3
+  participation=$(e2e_join "$challenge" "$join_key") || return
   complete_path="participations/$participation/completions"
   completion=$(e2e_api challenge-service POST "$complete_path" 201 -H "Idempotency-Key: $complete_key" |
     jq -er 'select(.completionSequence == 1).completionId | select(test("^[0-9a-f-]{36}$"))')
@@ -115,9 +120,9 @@ e2e_publish() {
       --command-property request.timeout.ms=10000
 }
 
-# Read a bounded snapshot of each DLT partition. The console consumer can
+# Read a bounded snapshot of each topic partition. The console consumer can
 # return success after a timeout, so also verify the number of records read.
-e2e_dlt_records() {
+e2e_kafka_records() {
   local topic=$1 filter=$2 earliest latest row partition offset count records line key value
   local -A starts=()
   earliest=$(e2e_kafka get-offsets --topic "$topic" --time earliest) || return 4
@@ -152,7 +157,7 @@ e2e_dlt_records() {
 
 e2e_dlt_count() {
   local topic=$1 filter=$2 expected=$3 records count=0
-  if ! records=$(e2e_dlt_records "$topic" "$filter"); then
+  if ! records=$(e2e_kafka_records "$topic" "$filter"); then
     printf 'DLT lookup failed: %s\n' "$topic" >&2
     return 4
   fi
@@ -201,7 +206,7 @@ e2e_poison() {
   e2e_wait 'Notification group passed the poison record' e2e_caught_up ops01a-notification.web
   e2e_wait 'Reward DLT copy of the poison record' \
     e2e_dlt_count "$reward_dlt" ".id == \"$poison\" and .data.userId == \"not-a-uuid\"" 1
-  dead=$(e2e_dlt_records "$reward_dlt" ".id == \"$poison\"")
+  dead=$(e2e_kafka_records "$reward_dlt" ".id == \"$poison\"")
   [[ ${dead%%$'\t'*} == "$participation" ]]
   e2e_wait 'Notification DLT pointer for the poison record' e2e_dlt_count "$notification_dlt" \
     ".eventId == \"$poison\" and .reason == \"INVALID_EVENT\" and .topic == \"challenge.participation.events\"" 1
@@ -241,7 +246,7 @@ e2e_dead_letter_replay() {
   e2e_wait 'Reward reachable again with unchanged balance' e2e_balance 14 6
   [[ $(e2e_sql reward_db -c "SELECT count(*) FROM reward_inbox WHERE event_id = '$event_id'") == 0 ]]
 
-  dead=$(e2e_dlt_records "$reward_dlt" ".id == \"$event_id\"")
+  dead=$(e2e_kafka_records "$reward_dlt" ".id == \"$event_id\"")
   key=${dead%%$'\t'*}
   value=${dead#*$'\t'}
   [[ $key == "$participation" ]]
@@ -283,37 +288,29 @@ e2e_stream_received() {
   ' "$RESOURCE_FIXTURES/sse.events"
 }
 
-e2e_badge_and_sse() {
-  local event award badge
-  event=$(e2e_uuid)
-  award=$(e2e_uuid)
-  badge=$(e2e_uuid)
-  local payload notification_id stream_pid rc=0
-  payload=$(jq -cn --arg id "$event" --arg award "$award" --arg badge "$badge" --arg user "$test_user" \
-    --arg now "$(date -u +%FT%TZ)" '{
-      specversion:"1.0", id:$id, type:"badge.award.granted.v1", source:"/badge-service",
-      subject:("award/" + $award), time:$now, datacontenttype:"application/json",
-      dataschema:"urn:team-jegl:contracts:badge-service:event:badge.award.granted.v1",
-      partitionkey:$award, data:{awardId:$award,badgeId:$badge,userId:$user,tier:1,
-        badgeVisibility:"PUBLIC",awardSequence:1,source:{type:"ADMIN_GRANT",id:$award},grantedAt:$now}
-    }')
+# The caller declares notification_id so it can correlate the live frame with DB evidence.
+e2e_notification_sse() {
+  local category=$1 param=$2 value=$3 stream_pid rc=0
+  shift 3
+  : >"$RESOURCE_FIXTURES/sse.events"
+  : >"$RESOURCE_FIXTURES/sse.headers"
   (e2e_stream) &
   stream_pid=$!
   if e2e_wait 'SSE connection heartbeat' e2e_stream_ready &&
-    e2e_publish badge.award.events "$award" "$payload" &&
-    notification_id=$(e2e_wait 'badge notification' e2e_notification BADGE_AWARDED badgeId "\"$badge\"") &&
+    "$@" &&
+    notification_id=$(e2e_wait "$category notification" e2e_notification "$category" "$param" "$value") &&
     e2e_wait "live SSE notification $notification_id" e2e_stream_received "$notification_id"; then
     printf 'PASS SSE live: notification.created id=%s\n' "$notification_id"
-    printf 'PARTIAL badge: synthetic Kafka event=%s produced notification=%s\n' "$event" "$notification_id"
   else
     rc=1
   fi
   kill "$stream_pid" 2>/dev/null || true
   wait "$stream_pid" 2>/dev/null || true
-  (( rc == 0 )) || return "$rc"
+  return "$rc"
+}
 
-  local cursor
-  cursor=$(e2e_api notification-service GET notifications 200 | jq -er '.items[1].notificationId')
+e2e_notification_reconnect() {
+  local cursor=$1 notification_id=$2 stream_pid rc=0
   : >"$RESOURCE_FIXTURES/sse.events"
   (e2e_stream -H "Last-Event-ID: $cursor") &
   stream_pid=$!
@@ -322,6 +319,27 @@ e2e_badge_and_sse() {
   wait "$stream_pid" 2>/dev/null || true
   (( rc == 0 )) || return "$rc"
   printf 'PASS SSE reconnect: notification=%s replayed after cursor=%s\n' "$notification_id" "$cursor"
+}
+
+e2e_legacy_badge_and_sse() {
+  local event award badge
+  event=$(e2e_uuid)
+  award=$(e2e_uuid)
+  badge=$(e2e_uuid)
+  local payload notification_id
+  payload=$(jq -cn --arg id "$event" --arg award "$award" --arg badge "$badge" --arg user "$test_user" \
+    --arg now "$(date -u +%FT%TZ)" '{
+      specversion:"1.0", id:$id, type:"badge.award.granted.v1", source:"/badge-service",
+      subject:("award/" + $award), time:$now, datacontenttype:"application/json",
+      dataschema:"urn:team-jegl:contracts:badge-service:event:badge.award.granted.v1",
+      partitionkey:$award, data:{awardId:$award,badgeId:$badge,userId:$user,tier:1,
+        badgeVisibility:"PUBLIC",awardSequence:1,source:{type:"ADMIN_GRANT",id:$award},grantedAt:$now}
+    }')
+  e2e_notification_sse BADGE_AWARDED badgeId "\"$badge\"" e2e_publish badge.award.events "$award" "$payload"
+  printf 'PARTIAL badge: synthetic Kafka event=%s produced notification=%s\n' "$event" "$notification_id"
+  local cursor
+  cursor=$(e2e_api notification-service GET notifications 200 | jq -er '.items[1].notificationId')
+  e2e_notification_reconnect "$cursor" "$notification_id"
 }
 
 e2e_outbox_status() {
@@ -481,12 +499,17 @@ e2e_core() {
   echo 'CASE DLT: retry exhaustion, replay and idempotent reprocessing'
   e2e_dead_letter_replay
 
-  echo 'CASE badge event and SSE'
-  e2e_badge_and_sse
-
   # The MN56 stack can have locally supplied Compose overrides. Leave its app
   # containers configured as started. The Kafka recovery case already ran.
-  [[ $seed_mode == seed-profile ]] || return 0
+  if [[ $seed_mode != seed-profile ]]; then
+    # shellcheck source=scripts/mn56-challenge-e2e.sh
+    source scripts/mn56-challenge-e2e.sh
+    e2e_mn56_challenges
+    return
+  fi
+
+  echo 'CASE legacy badge consumer and SSE'
+  e2e_legacy_badge_and_sse
 
   echo 'CASE restart and persistence'
   before=$(e2e_snapshot)
@@ -527,7 +550,7 @@ e2e_run() {
     3) echo 'BLOCKED registration: direct registration request returned HTTP 401' ;;
     *) echo 'FAIL registration: see the observed registration, delivery, activation or profile evidence' ;;
   esac
-  echo 'INCOMPLETE badge: no product entry point invokes GrantBadge at Reward a96278f; synthetic event only'
+  echo 'INCOMPLETE scenarios 5 and 8: run the MN56 Auth E2E with --core on current service revisions'
   # 1 = product failure; 3 = core passed, dependency-blocked or upstream-incomplete items remain.
   (( registration == 0 || registration == 3 )) || return 1
   return 3
