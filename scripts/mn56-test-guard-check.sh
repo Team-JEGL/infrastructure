@@ -259,13 +259,17 @@ out=$(jan env FAKE_INSPECT="$mixed" 2>&1)
 check 'containers disagreeing on owner labels: skip' grep -qE "^$jp +skip" <<<"$out"
 
 # --- interface failure on a running stack restores Kafka UI ---------------------------
-undo() { fake env FAKE_KUI=1 FAKE_KUI_ENV="$2" bash -c 'source scripts/mn56-test-guard.sh
+printf '%s' '{"services":{"kafka-ui":{"labels":{"jegl.test":"true"}},"integration-interface":{"labels":{"jegl.test":"true"}}}}' >"$work/jegl-guard.yaml"
+undo() { fake env FAKE_KUI=1 FAKE_KUI_ENV="$2" RESOURCE_FIXTURES="$work" bash -c 'source scripts/mn56-test-guard.sh
   compose=(docker compose -p P -f compose.yaml -f compose.mn56-interface.yaml -f "$1/jegl-guard.yaml")
   guard_project=P guard_kafka_ui_before=$2; guard_undo_interface' _ "$work" "$1" 2>&1; }
 : >"$FAKE_LOG"; undo plain '' >/dev/null || true
 check 'interface undo removes integration-interface' grep -q 'compose -p P .* rm -sf integration-interface' "$FAKE_LOG"
 check 'interface undo recreates Kafka UI without the interface overlay' bash -c \
   'grep "up -d --no-deps --force-recreate kafka-ui" "$1" | grep -qv mn56-interface' _ "$FAKE_LOG"
+check 'interface undo drops integration-interface from the guard override (compose rejects it)' bash -c \
+  'grep "up -d --no-deps --force-recreate kafka-ui" "$1" | grep -q "jegl-guard.yaml.base" &&
+   jq -e ".services | has(\"kafka-ui\") and (has(\"integration-interface\") | not)" "$2/jegl-guard.yaml.base" >/dev/null' _ "$FAKE_LOG" "$work"
 : >"$FAKE_LOG"; undo absent '' >/dev/null || true
 check 'interface undo removes a Kafka UI it started' grep -q 'rm -sf kafka-ui' "$FAKE_LOG"
 out=$(undo plain 'SERVER_SERVLET_CONTEXT_PATH=/integration/kafka-ui\n') || true

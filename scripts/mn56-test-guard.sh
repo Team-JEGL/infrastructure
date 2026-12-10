@@ -335,10 +335,16 @@ guard_kafka_ui_path() {
 # overlay, or removed if this action started it).
 guard_undo_interface() {
   local -a base=()
-  local arg previous=${guard_kafka_ui_before:-unknown} now
-  # The model without "-f compose.mn56-interface.yaml".
+  local arg previous=${guard_kafka_ui_before:-unknown} now guard_file=${RESOURCE_FIXTURES:?}/jegl-guard.yaml
+  # The model without "-f compose.mn56-interface.yaml". The guard override lists
+  # integration-interface too (labels only), which compose rejects without the
+  # overlay, so the base model uses a copy without that service.
   for arg in "${compose[@]}"; do
     if [[ $arg == compose.mn56-interface.yaml ]]; then unset 'base[-1]'; continue; fi
+    if [[ $arg == "$guard_file" ]]; then
+      jq 'del(.services["integration-interface"])' "$guard_file" >"$guard_file.base" || return
+      arg=$guard_file.base
+    fi
     base+=("$arg")
   done
   timeout 60 "${compose[@]}" rm -sf integration-interface >&2 || true
