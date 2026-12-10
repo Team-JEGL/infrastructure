@@ -117,3 +117,18 @@ provision_topics() {
     broker --create --if-not-exists --partitions 3 --replication-factor 1 --topic "$topic"
   done
 }
+
+
+# Persist the selected port range through the state directory.
+mn56_ports() {
+  local offset=$1 port name
+  [[ $offset =~ ^(0|[1-9][0-9]{0,4})$ && $offset -le 47092 ]] || {
+    echo 'MN56 port offset must be an integer from 0 to 47092.' >&2
+    return 2
+  }
+  for port in 18025 18080 18081 18082 18083 18084 18085 18086 18333 18443; do
+    name=MN56_PORT_$port
+    printf -v "$name" '%d' "$((port + offset))"
+    export "${name?}"
+  done
+}
