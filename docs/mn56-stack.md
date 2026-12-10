@@ -4,10 +4,12 @@ MN56 로컬 Docker Engine에서 백엔드 6개와 Kafka·Kafka UI·PostgreSQL·R
 
 ## 재현
 
-JDK 25, Docker Engine 28 이상과 `!reset`을 지원하는 Compose, Git, OpenSSL, curl, jq가 필요합니다. [MN56 리비전 목록](../scripts/mn56-revisions.tsv)은 MN56에서 검증한 서비스 SHA를 고정합니다. Auth는 서비스 토큰 PR #14와 V7·V8이 포함된 `59fb4232`를 사용합니다.
+JDK 25, Docker Engine 28 이상과 `!reset`을 지원하는 Compose, Git, OpenSSL, curl, jq가 필요합니다. [MN56 리비전 목록](../scripts/mn56-revisions.tsv)은 MN56에서 검증한 서비스 SHA를 고정합니다. Auth는 서비스 토큰 PR #14와 V7·V8이 포함된 main 리비전 `f982a45`를 사용합니다.
 
 ```bash
-jars=$(mktemp -d)
+mkdir -p "$HOME/.cache/common-platform-mn56"
+export TMPDIR="$HOME/.cache/common-platform-mn56"
+jars=$(mktemp -d "$TMPDIR/jars.XXXXXX")
 state="$HOME/.local/state/common-platform-mn56-<name>"   # 새 경로
 bash scripts/resource-build.sh "$jars" scripts/mn56-revisions.tsv
 bash scripts/mn56-stack.sh init "$state" "$jars"
@@ -15,6 +17,7 @@ bash scripts/mn56-stack.sh start "$state"
 bash scripts/mn56-stack.sh interface "$state" <docs-commit>   # 선택: 18086 문서·Kafka UI 프록시
 bash scripts/mn56-stack.sh signup "$state"                    # 가입→메일→인증→프로필 E2E
 bash scripts/mn56-stack.sh stop "$state"                      # 데이터 보존
+# 일회용 테스트가 끝났으면 stop 대신 reset을 실행하여 볼륨까지 정리합니다.
 ```
 
 구형 state에 서비스 토큰 키, 공개 JWKS 또는 Auth TLS trust store가 없으면 `start`는 컨테이너를 기동하기 전에 종료합니다. 기존 state와 볼륨은 보존하고 위 절차의 `init`에 사용하지 않은 경로를 지정하세요. 같은 포트를 쓸 때는 기존 state를 `stop`하여 포트를 비웁니다. 장기 스택을 유지하며 추가 기동하려면 새 state를 만드는 `init` 명령 앞에 `MN56_PORT_OFFSET=1000`을 붙이세요. 이 값은 state에 저장되며 후속 기동에도 적용됩니다.
@@ -42,4 +45,4 @@ Auth는 `auth.account:register` 서비스 scope를 코드상 `web-bff` 클라이
 | 인증 메일 Mailpit 수신 | **실패.** 30초 동안 메일 없음. Auth 메일 outbox 1건이 남아 재시도하며 `Verification email delivery failed` 경고가 반복됨. Notification `email_request` 0건 |
 | 이메일 인증, 계정 활성화, User 프로필 생성 | 미실행(메일 단계에서 중단) |
 
-원인: Auth `f341322`의 `VerificationEmail` 클라이언트는 `Authorization` 헤더 없이 `POST /api/v1/emails`를 호출합니다. Notification `afab561`은 이 경로에 `svc-auth-service` 클라이언트(`notification.email:send` scope)의 bearer 토큰을 요구하므로 무인증 요청에 401을 반환합니다. PR #13은 요청 본문만 Notification 계약에 맞췄습니다. 현재 고정한 `59fb4232`에는 Auth가 자기 토큰 엔드포인트에서 `svc-auth-service` 서비스 토큰을 발급받아 전달하는 변경이 포함됩니다. 최신 결과는 [MN56 E2E 실측](backend-smoke-e2e.md#최신-auth를-사용하는-mn56-실측-실행기)에 기록합니다.
+원인: Auth `f341322`의 `VerificationEmail` 클라이언트는 `Authorization` 헤더 없이 `POST /api/v1/emails`를 호출합니다. Notification `afab561`은 이 경로에 `svc-auth-service` 클라이언트(`notification.email:send` scope)의 bearer 토큰을 요구하므로 무인증 요청에 401을 반환합니다. PR #13은 요청 본문만 Notification 계약에 맞췄습니다. 현재 고정한 `f982a45`에는 Auth가 자기 토큰 엔드포인트에서 `svc-auth-service` 서비스 토큰을 발급받아 전달하는 변경이 포함됩니다. 최신 결과는 [MN56 E2E 실측](backend-smoke-e2e.md#최신-auth를-사용하는-mn56-실측-실행기)에 기록합니다.
