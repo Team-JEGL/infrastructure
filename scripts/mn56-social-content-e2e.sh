@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# Sourced by mn56-auth-e2e.sh under its Test Guard and locked Compose project.
+# shellcheck disable=SC2154 # Uses the Auth runner's private fixtures and helpers.
+
+mn56_sc_password_login() {
+  local cookies=$1 username=$2 password_file=$3
+  auth_call -b "$cookies" -c "$cookies" --fail "$issuer/login" >"$sc_work/login.html"
+  sed -n 's/.*name="_csrf"[^>]*value="\([^"]*\)".*/\1/p' "$sc_work/login.html" | tr -d '\n' >"$sc_work/csrf"
+  [[ -s $sc_work/csrf ]]
+  [[ $(auth_call -b "$cookies" -c "$cookies" -o /dev/null -w '%{http_code}' "$issuer/login" \
+    --data-urlencode "username=$username" --data-urlencode "password@$password_file" \
+    --data-urlencode "_csrf@$sc_work/csrf") == 302 ]]
+}
+
+mn56_sc_bff_login() {
+  local status
+  status=$("${sc_bff_curl[@]}" -c "$sc_work/bff.cookies" -D "$sc_work/headers" -o /dev/null \
+    -w '%{http_code}' "$sc_bff/api/v1/auth/login?returnTo=%2F")
+  [[ $status == 302 ]]
+  mn56_redirect_config "$sc_work/headers" "$issuer/oauth2/authorize" >"$sc_work/authorize.curl"
+  [[ $(auth_call --config "$sc_work/authorize.curl" -c "$sc_work/bff-op.cookies" -o /dev/null -w '%{http_code}') == 302 ]]
+  mn56_sc_password_login "$sc_work/bff-op.cookies" "$sc_email" "$sc_work/target.password"
+  [[ $(auth_call --config "$sc_work/authorize.curl" -b "$sc_work/bff-op.cookies" -D "$sc_work/headers" \
+    -o /dev/null -w '%{http_code}') == 302 ]]
+  mn56_redirect_config "$sc_work/headers" "$redirect" "$sc_bff" >"$sc_work/callback.curl"
+  [[ $("${sc_bff_curl[@]}" --config "$sc_work/callback.curl" -b "$sc_work/bff.cookies" \
+    -c "$sc_work/bff.cookies" -D "$sc_work/headers" -o /dev/null -w '%{http_code}') == 302 ]]
+  grep -Eiq '^location: /[[:space:]]*$' "$sc_work/headers"
+  "${sc_bff_curl[@]}" -b "$sc_work/bff.cookies" --fail "$sc_bff/api/v1/session" |
+    jq -er 'select(.authenticated) | .csrfToken | select(length > 0) | "X-CSRF-Token: " + .' >"$sc_work/bff-csrf.header"
+}
+
+mn56_sc_bff_api() {
+  local method=$1 path=$2 expected=$3 status
+  shift 3
+  status=$("${sc_bff_curl[@]}" -b "$sc_work/bff.cookies" -H 'Origin: https://browser.example.test' \
+    -H "@$sc_work/bff-csrf.header" -X "$method" -o "$sc_work/bff-body.json" \
+    -w '%{http_code}' "$sc_bff/api/v1/$path" "$@") || return
+  if [[ $status != "$expected" ]]; then
+    printf 'BFF %s %s: HTTP %s, expected %s\n' "$method" "$path" "$status" "$expected" >&2
+    return 1
+  fi
+  cat "$sc_work/bff-body.json"
+}
+
+mn56_sc_projection() {
+  e2e_sql social_db -c "SELECT xmin::text FROM known_users WHERE user_id='$1'"
+}
+
+mn56_sc_profile_caught_up() {
+  e2e_kafka consumer-groups --describe --group social-service-profile |
+    awk '$2 == "user.profile.events" && $5 ~ /^[0-9]+$/ && $5 > 0 {
+      seen++; if ($4 != $5) behind++
+    } END { exit !(seen && !behind) }'
+}
+
+mn56_sc_profile_duplicate() {
+  local filter record before after
+  filter=".type == \"user.profile.created.v1\" and .data.userId == \"$sc_target\""
+  e2e_wait 'User profile event for Social target' e2e_dlt_count user.profile.events "$filter" 1
+  record=$(e2e_kafka_records user.profile.events "$filter")
+  [[ ${record%%$'\t'*} == "$sc_target" ]]
+  e2e_wait 'Social projects both activated accounts' mn56_sc_profile_caught_up
+  [[ -n $(mn56_sc_projection "$account") ]]
+  before=$(mn56_sc_projection "$sc_target")
+  [[ $before =~ ^[0-9]+$ ]]
+  e2e_publish user.profile.events "$sc_target" "${record#*$'\t'}"
+  e2e_dlt_count user.profile.events "$filter" 2
+  e2e_wait 'Social commits through the replayed profile event' mn56_sc_profile_caught_up
+  after=$(mn56_sc_projection "$sc_target")
+  [[ $after == "$before" ]]
+  echo 'PASS Social profile consumer: Kafka replay committed and known_users row version preserved'
+}
+
+mn56_sc_published() {
+  [[ $(e2e_sql "$1" -c "SELECT count(*) FROM $2 WHERE $3 AND published_at IS NOT NULL") == 1 ]]
+}
+
+# e2e_kafka_records uses explicit-partition Kafka console consumers, independent of product groups.
+mn56_sc_audit() {
+  local topic=$1 key=$2 filter=$3 expected=$4 records record value id first='' source
+  source="/${topic%%.*}-service"
+  records=$(e2e_kafka_records "$topic" "$filter") || return
+  [[ -n $records && $(wc -l <<<"$records") == "$expected" ]] || return 1
+  while IFS=$'\t' read -r record value; do
+    [[ $record == "$key" ]] || return 1
+    id=$(jq -er --arg key "$key" --arg source "$source" 'select(.specversion == "1.0" and
+      .partitionkey == $key and .source == $source and .datacontenttype == "application/json")
+      | .id | select(test("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))' <<<"$value") || return
+    if [[ -z $first ]]; then first=$value; fi
+    [[ $first == "$value" ]] || return 1
+  done <<<"$records"
+  printf '%s\n' "$id"
+}
+
+# Stage an interrupted relay completion on this scenario's own previously published row.
+# Keep a valid lease until the audit proves there is still just one broker record,
+# then backdate its expiry and let the real relay reclaim and publish it.
+mn56_sc_lease_republish() {
+  local database=$1 table=$2 topic=$3 key=$4 event=$5 marker filter
+  marker=$(e2e_uuid)
+  filter=".id == \"$event\""
+  [[ $(e2e_sql "$database" -c "UPDATE $table SET published_at=NULL, claim_token='$marker',
+    claim_expires_at=clock_timestamp() + interval '2 minutes'
+    WHERE id='$event' AND published_at IS NOT NULL AND claim_token IS NULL RETURNING id") == "$event" ]]
+  [[ $(mn56_sc_audit "$topic" "$key" "$filter" 1) == "$event" ]]
+  [[ $(e2e_sql "$database" -c "UPDATE $table SET claim_expires_at=clock_timestamp() - interval '1 second'
+    WHERE id='$event' AND claim_token='$marker' AND published_at IS NULL
+      AND claim_expires_at > clock_timestamp() RETURNING id") == "$event" ]]
+  e2e_wait "$topic expired lease reclaimed" mn56_sc_published "$database" "$table" "id='$event' AND claim_token IS NULL"
+  [[ $(mn56_sc_audit "$topic" "$key" "$filter" 2) == "$event" ]]
+  printf 'PASS %s: expired lease reclaimed; identical key and CloudEvent published twice\n' "$topic"
+}
+
+mn56_sc_relationships() {
+  local follow block block_event follow_event filter prefix=social.relationship
+  follow=$(mn56_sc_bff_api PUT "me/following/$account" 200 |
+    jq -er --arg owner "$sc_target" --arg target "$account" '
+      select(.followerId == $owner and .followeeId == $target and .state == "ACTIVE").relationshipId')
+  mn56_sc_bff_api PUT "me/following/$account" 200 |
+    jq -e --arg id "$follow" '.relationshipId == $id and .state == "ACTIVE"' >/dev/null
+  mn56_sc_bff_api GET "me/relationships/$account" 200 |
+    jq -e --arg target "$account" '.userId == $target and .outgoing == "ACTIVE" and .blocking == false' >/dev/null
+  block=$(mn56_sc_bff_api PUT "me/blocks/$account" 200 |
+    jq -er --arg owner "$sc_target" --arg target "$account" '
+      select(.blockerId == $owner and .blockedId == $target).blockId')
+  mn56_sc_bff_api PUT "me/blocks/$account" 200 |
+    jq -e --arg id "$block" '.blockId == $id' >/dev/null
+  mn56_sc_bff_api GET "me/relationships/$account" 200 |
+    jq -e --arg target "$account" '.userId == $target and .outgoing == "NONE" and .blocking == true' >/dev/null
+  mn56_sc_bff_api GET me/following 200 |
+    jq -e --arg id "$follow" 'all(.items[]; .relationshipId != $id)' >/dev/null
+  mn56_sc_bff_api GET me/blocks 200 |
+    jq -e --arg id "$block" 'any(.items[]; .blockId == $id)' >/dev/null
+
+  [[ $follow =~ $sc_uuid7 && $block =~ $sc_uuid7 ]]
+  e2e_wait 'Social block published' mn56_sc_published social_db relationship_outbox "partition_key='$block'"
+  e2e_wait 'Social follow deletion published' mn56_sc_published social_db relationship_outbox \
+    "partition_key='$follow' AND payload::jsonb->>'type'='$prefix.follow-deleted.v1'"
+  filter=".type == \"$prefix.follow-created.v1\" and .data.relationshipId == \"$follow\""
+  follow_event=$(mn56_sc_audit "$prefix.events" "$follow" "$filter" 1)
+  filter=".type == \"$prefix.block-created.v1\" and .data.blockId == \"$block\""
+  block_event=$(mn56_sc_audit "$prefix.events" "$block" "$filter" 1)
+  filter=".type == \"$prefix.follow-deleted.v1\" and .data.relationshipId == \"$follow\" and .data.reason == \"BLOCKED\" and .causationid == \"$block_event\""
+  mn56_sc_audit "$prefix.events" "$follow" "$filter" 1 >/dev/null
+  echo 'PASS BFF Social: follow, block, queries, repeated writes and causally linked Kafka events'
+  mn56_sc_lease_republish social_db relationship_outbox "$prefix.events" "$follow" "$follow_event"
+}
+
+mn56_sc_totp() {
+  node - "$sc_work/mfa.html" <<'JS'
+const { readFileSync } = require("node:fs");
+const { createHmac } = require("node:crypto");
+const seed = readFileSync(process.argv[2], "utf8").match(/<code>([A-Z2-7]+)<\/code>/)?.[1];
+if (!seed) process.exit(1);
+const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const bits = [...seed].map(char => alphabet.indexOf(char).toString(2).padStart(5, "0")).join("");
+const key = Buffer.from((bits.match(/.{8}/g) ?? []).map(byte => parseInt(byte, 2)));
+const counter = Buffer.alloc(8);
+counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
+const digest = createHmac("sha1", key).update(counter).digest();
+const offset = digest[digest.length - 1] & 15;
+process.stdout.write(String((digest.readUInt32BE(offset) & 0x7fffffff) % 1000000).padStart(6, "0"));
+JS
+}
+
+mn56_sc_admin_token() {
+  local verifier challenge status
+  local -a authorize
+  # The disposable account created in this scenario is the test ADMIN fixture.
+  [[ $(e2e_sql auth_db -c "UPDATE account SET administrator=true
+    WHERE id='$sc_target' AND email='$sc_email' AND activated_at IS NOT NULL AND NOT administrator RETURNING id") == "$sc_target" ]]
+  verifier=$(openssl rand -hex 32)
+  challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '/+' '_-' | tr -d '=')
+  authorize=(-G "$issuer/oauth2/authorize" --data response_type=code --data client_id=web-bff
+    --data-urlencode "redirect_uri=$redirect" --data-urlencode 'scope=openid content.review:manage content.category:manage'
+    --data "code_challenge=$challenge" --data code_challenge_method=S256 --data state=mn56-content-review)
+  [[ $(auth_call -c "$sc_work/admin.cookies" -o /dev/null -w '%{http_code}' "${authorize[@]}") == 302 ]]
+  mn56_sc_password_login "$sc_work/admin.cookies" "$sc_email" "$sc_work/target.password"
+  auth_call -b "$sc_work/admin.cookies" -c "$sc_work/admin.cookies" --fail "$issuer/login/mfa" >"$sc_work/mfa.html"
+  sed -n 's/.*name="_csrf"[^>]*value="\([^"]*\)".*/\1/p' "$sc_work/mfa.html" | tr -d '\n' >"$sc_work/csrf"
+  [[ -s $sc_work/csrf ]]
+  mn56_sc_totp >"$sc_work/otp"
+  [[ $(auth_call -b "$sc_work/admin.cookies" -c "$sc_work/admin.cookies" -o /dev/null -w '%{http_code}' \
+    "$issuer/login/mfa" --data action=verify --data-urlencode "code@$sc_work/otp" \
+    --data-urlencode "_csrf@$sc_work/csrf") == 200 ]]
+  [[ $(auth_call -b "$sc_work/admin.cookies" -D "$sc_work/admin.headers" -o /dev/null -w '%{http_code}' \
+    "${authorize[@]}") == 302 ]]
+  node - "$sc_work/admin.headers" "$redirect" >"$sc_work/code" <<'JS'
+const headers = require("node:fs").readFileSync(process.argv[2], "utf8");
+const location = headers.match(/^location:[ \t]*([^\r\n]+)/im);
+if (!location) process.exit(1);
+const url = new URL(location[1]);
+const code = url.searchParams.get("code");
+if (url.origin + url.pathname !== process.argv[3] || url.searchParams.get("state") !== "mn56-content-review" || !code) {
+  process.exit(1);
+}
+process.stdout.write(code);
+JS
+  status=$(token_request authorization_code "$sc_work/admin.json" --data-urlencode "code@$sc_work/code" \
+    --data-urlencode "redirect_uri=$redirect" --data "code_verifier=$verifier")
+  if [[ $status != 200 ]]; then
+    printf 'Content administrator token exchange: HTTP %s\n' "$status" >&2
+    return 1
+  fi
+  node - "$sc_work/admin.json" "$sc_target" <<'JS'
+const tokens = JSON.parse(require("node:fs").readFileSync(process.argv[2], "utf8"));
+const claims = JSON.parse(Buffer.from(tokens.access_token.split(".")[1], "base64url"));
+const scopes = claims.scope?.split(" ") ?? [];
+const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+if (claims.sub !== process.argv[3] || !claims.roles?.includes("ADMIN") ||
+    !claims.amr?.includes("mfa") || !audiences.includes("content-service") ||
+    !["content.review:manage", "content.category:manage"].every(scope => scopes.includes(scope))) {
+  process.exit(1);
+}
+JS
+  jq -er '"Authorization: Bearer " + .access_token' "$sc_work/admin.json" >"$sc_work/admin.header"
+}
+
+mn56_sc_content_api() {
+  local header=$1 method=$2 path=$3 expected=$4 status
+  shift 4
+  status=$(curl "${curl_args[@]}" --resolve "localhost:$MN56_PORT_18088:127.0.0.1" -H "@$header" \
+    -X "$method" -o "$sc_work/content-body.json" -w '%{http_code}' \
+    "http://localhost:$MN56_PORT_18088/api/v1/$path" "$@") || return
+  if [[ $status != "$expected" ]]; then
+    printf 'Content %s %s: HTTP %s, expected %s\n' "$method" "$path" "$status" "$expected" >&2
+    return 1
+  fi
+  cat "$sc_work/content-body.json"
+}
+
+mn56_sc_content() {
+  local content response event key title body filter
+  local -a json=(-H 'Content-Type: application/json') search
+  title="MN56 E2E $(e2e_uuid)"
+  body=$(jq -cn --arg title "$title" '{categoryKey:"movie",title:$title,visibility:"PUBLIC"}')
+  key=$(e2e_uuid)
+  response=$(mn56_sc_bff_api POST contents 201 "${json[@]}" -H "Idempotency-Key: $key" --data-binary "$body")
+  content=$(jq -er --arg title "$title" --arg owner "$sc_target" '
+    select(.title == $title and .categoryKey == "movie" and .visibility == "PUBLIC" and .version == 1 and
+      .reviewStatus == "PENDING" and .registeredBy == {type:"USER",id:$owner}).contentId' <<<"$response")
+  [[ $content =~ $sc_uuid7 ]]
+  [[ $(mn56_sc_bff_api POST contents 201 "${json[@]}" -H "Idempotency-Key: $key" --data-binary "$body" | jq -cS .) == \
+    "$(jq -cS . <<<"$response")" ]]
+  mn56_sc_bff_api GET "contents/$content" 200 |
+    jq -e --arg id "$content" '.contentId == $id and .reviewStatus == "PENDING"' >/dev/null
+
+  mn56_sc_bff_api POST auth/logout 200 >/dev/null
+  jq -er '"Authorization: Bearer " + .access_token' "$work/rotated.json" >"$sc_work/reader.header"
+  mn56_sc_content_api "$sc_work/reader.header" GET "contents/$content" 404 >/dev/null
+  # BFF #5 relays catalog writes and detail reads. Search uses the user's
+  # delegated catalog scope against the Content collection endpoint.
+  search=(-G --data-urlencode "query=$title" --data-urlencode 'categoryKey=movie')
+  mn56_sc_content_api "$sc_work/reader.header" GET contents 200 "${search[@]}" |
+    jq -e --arg id "$content" 'all(.items[]; .contentId != $id)' >/dev/null
+  e2e_wait 'Content registration published' mn56_sc_published content_db outbox_event "partition_key='$content'"
+  filter=".type == \"content.catalog.item-registered.v1\" and .data.contentId == \"$content\""
+  event=$(mn56_sc_audit content.catalog.events "$content" "$filter" 1)
+  echo 'PASS BFF Content: submission, idempotent API retry, pending owner read, unrelated reader 404 and Kafka registration event'
+  mn56_sc_lease_republish content_db outbox_event content.catalog.events "$content" "$event"
+
+  if [[ $sc_mode != admin ]]; then
+    echo 'SKIP Content ADMIN+MFA approval (initialize the guarded stack with --admin-delegation)'
+    return 0
+  fi
+
+  mn56_sc_content_api "$sc_work/reader.header" POST "contents/$content/review-decisions" 403 \
+    "${json[@]}" -H "Idempotency-Key: $(e2e_uuid)" --data-binary '{"decision":"APPROVE"}' >/dev/null
+  mn56_sc_admin_token
+  mn56_sc_content_api "$sc_work/admin.header" GET 'content-reviews?status=PENDING&size=100' 200 |
+    jq -e --arg id "$content" 'any(.items[]; .contentId == $id and .reviewStatus == "PENDING")' >/dev/null
+  key=$(e2e_uuid)
+  response=$(mn56_sc_content_api "$sc_work/admin.header" POST "contents/$content/review-decisions" 200 \
+    "${json[@]}" -H "Idempotency-Key: $key" --data-binary '{"decision":"APPROVE"}')
+  jq -e --arg id "$content" '.contentId == $id and .reviewStatus == "APPROVED" and .version == 2' <<<"$response" >/dev/null
+  [[ $(mn56_sc_content_api "$sc_work/admin.header" POST "contents/$content/review-decisions" 200 \
+    "${json[@]}" -H "Idempotency-Key: $key" --data-binary '{"decision":"APPROVE"}' | jq -cS .) == \
+    "$(jq -cS . <<<"$response")" ]]
+  e2e_wait 'Content approval published' mn56_sc_published content_db outbox_event \
+    "partition_key='$content' AND payload::jsonb->>'type'='content.catalog.item-approved.v1'"
+  filter=".type == \"content.catalog.item-approved.v1\" and .data.contentId == \"$content\" and .data.reviewedBy.id == \"$sc_target\""
+  mn56_sc_audit content.catalog.events "$content" "$filter" 1 >/dev/null
+  mn56_sc_content_api "$sc_work/reader.header" GET "contents/$content" 200 |
+    jq -e --arg id "$content" --arg title "$title" '
+      .contentId == $id and .title == $title and .reviewStatus == "APPROVED" and .version == 2' >/dev/null
+  mn56_sc_content_api "$sc_work/reader.header" GET contents 200 "${search[@]}" |
+    jq -e --arg id "$content" --arg title "$title" '
+      any(.items[]; .contentId == $id and .title == $title and .reviewStatus == "APPROVED")' >/dev/null
+  echo 'PASS Content: real Auth ADMIN+MFA approval, idempotent API retry, Kafka approval event, public search and detail read'
+}
+
+mn56_social_content_e2e() {
+  local sc_work="$work/social-content" sc_mode sc_email sc_target
+  local sc_uuid7='^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+  local sc_bff="http://localhost:${MN56_PORT_18085:?missing guarded BFF port}"
+  local -a sc_bff_curl=(curl "${curl_args[@]}" --resolve "localhost:$MN56_PORT_18085:127.0.0.1")
+  [[ $account =~ $sc_uuid7 && -r $state/social-content-mode && -n ${MN56_PORT_18088:-} ]]
+  sc_mode=$(<"$state/social-content-mode")
+  [[ $sc_mode == user || $sc_mode == admin ]]
+  mkdir -m 700 -- "$sc_work"
+
+  sc_email="mn56-social-e2e-$(openssl rand -hex 8)@example.test"
+  openssl rand -hex 24 | tr -d '\n' >"$sc_work/target.password"
+  e2e_auth_post accounts 202 < <(jq -cn --arg email "$sc_email" --rawfile password "$sc_work/target.password" \
+    '{email:$email,password:$password}')
+  sc_target=$(e2e_sql auth_db -c "SELECT id FROM account WHERE email='$sc_email' AND activated_at IS NULL")
+  [[ $sc_target =~ $sc_uuid7 ]]
+  e2e_wait 'Mailpit verification for the second Social/Content account' e2e_mail_token "$sc_email" >"$sc_work/mail-token"
+  e2e_auth_post email-verifications 204 < <(jq -Rn 'input | {token:.}' <"$sc_work/mail-token")
+  mn56_sc_profile_duplicate
+  mn56_sc_bff_login
+  mn56_sc_relationships
+  mn56_sc_content
+
+  # Source contracts expose producers only for these output topics. The audit
+  # above is independent of the Social profile group, which is a real subscriber.
+  echo 'INFO social.relationship.events and content.catalog.events: Kafka audit consumption (no downstream product subscriber)'
+}

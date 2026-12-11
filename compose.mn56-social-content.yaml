@@ -1,0 +1,47 @@
+# Apply only for a state initialized with mn56-stack.sh init-social-content.
+x-app: &app
+  image: eclipse-temurin:25-jre-noble@sha256:04c0a4b8142d7076cdf29a1620086935887ecb45568a24fb881234863a94ef7a
+  command: [java, -jar, /fixtures/app.jar, --spring.config.additional-location=file:/fixtures/application.properties]
+  networks: [default, data]
+  mem_limit: 512m
+  environment:
+    JAVA_TOOL_OPTIONS: "-XX:InitialRAMPercentage=10 -XX:MaxRAMPercentage=50"
+    JDK_JAVA_OPTIONS: "-Djavax.net.ssl.trustStore=/auth-trust/trust.jks"
+
+services:
+  postgres:
+    volumes:
+      - type: bind
+        source: ${RESOURCE_FIXTURES:?Generate the MN56 Social/Content fixtures first}/social-content.sql
+        target: /docker-entrypoint-initdb.d/20-mn56-social-content.sql
+        read_only: true
+        bind:
+          create_host_path: false
+  social-service:
+    <<: *app
+    ports: ["127.0.0.1:${MN56_PORT_18087:?Set the MN56 Social port}:8080"]
+    volumes:
+      - type: bind
+        source: ${RESOURCE_FIXTURES}/social-service
+        target: /fixtures
+        read_only: true
+        bind:
+          create_host_path: false
+      - &auth-trust
+        type: bind
+        source: ${RESOURCE_FIXTURES}/web-bff/trust.jks
+        target: /auth-trust/trust.jks
+        read_only: true
+        bind:
+          create_host_path: false
+  content-service:
+    <<: *app
+    ports: ["127.0.0.1:${MN56_PORT_18088:?Set the MN56 Content port}:8080"]
+    volumes:
+      - type: bind
+        source: ${RESOURCE_FIXTURES}/content-service
+        target: /fixtures
+        read_only: true
+        bind:
+          create_host_path: false
+      - *auth-trust
