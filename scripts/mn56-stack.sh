@@ -4,21 +4,32 @@ umask 077
 
 usage() {
   echo 'Usage: bash scripts/mn56-stack.sh {init STATE BOOT_JAR_DIRECTORY|interface STATE DOCS_COMMIT|check STATE|provision STATE|start STATE|status STATE|measure STATE|signup STATE|stop STATE|reset STATE}'
+  echo '       bash scripts/mn56-stack.sh init-social-content STATE BOOT_JAR_DIRECTORY [--admin-delegation]'
   echo 'Stop preserves volumes. Reset removes containers for this project, networks and volumes, keeping its fixture directory.'
 }
 
 case ${1:-} in
   -h|--help) usage; exit 0 ;;
+  init-social-content)
+    [[ $# == 3 || ( $# == 4 && $4 == --admin-delegation ) ]] || { usage >&2; exit 2; } ;;
   init|interface) [[ $# == 3 ]] || { usage >&2; exit 2; } ;;
   check|provision|start|status|measure|signup|stop|reset) [[ $# == 2 ]] || { usage >&2; exit 2; } ;;
   *) usage >&2; exit 2 ;;
 esac
 action=$1
 state=$(realpath -m -- "$2")
+social_content_init=
+if [[ $action == init-social-content ]]; then
+  social_content_init=user
+  if [[ ${4:-} == --admin-delegation ]]; then social_content_init='admin'; fi
+  action=init
+fi
 if [[ $action == init ]]; then jars=$(realpath -- "$3"); fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # shellcheck source=scripts/resource-stack.sh
 source scripts/resource-stack.sh
+# shellcheck source=scripts/mn56-social-content-stack.sh
+source scripts/mn56-social-content-stack.sh
 
 # Select one local engine explicitly so lifecycle commands cannot inherit a
 # remote context. Use an already authorized Unix socket via DOCKER_HOST.
@@ -31,7 +42,9 @@ unset DOCKER_CONTEXT COMPOSE_ENV_FILES COMPOSE_PROFILES
 export DOCKER_HOST="$endpoint"
 
 if [[ $action == init ]]; then
-  for service in "${apps[@]}"; do
+  required_apps=("${apps[@]}")
+  if [[ -n $social_content_init ]]; then required_apps+=(social-service content-service); fi
+  for service in "${required_apps[@]}"; do
     [[ -s $jars/$service.jar ]] || { printf 'Missing bootJar: %s\n' "$service" >&2; exit 2; }
   done
   mn56_ports "${MN56_PORT_OFFSET:-0}"
@@ -40,6 +53,10 @@ if [[ $action == init ]]; then
   exec 9>"$state/.lock"
   flock -n 9
   timeout 90 bash scripts/resource-fixtures.sh "$jars" "$state" mn56
+  if [[ -n $social_content_init ]]; then
+    timeout 30 bash scripts/mn56-social-content-fixtures.sh "$jars" "$state" "$social_content_init"
+    printf '%s\n' "$social_content_init" >"$state/social-content-mode"
+  fi
   cat /proc/sys/kernel/random/uuid >"$state/project-id"
   printf '%s\n' "$endpoint" >"$state/docker-endpoint"
   openssl rand -base64 16 | tr '+/' '_-' | tr -d '=\n' >"$state/kafka-id"
@@ -98,10 +115,17 @@ fi
 service_count=14
 port_count=9
 kafka_ui_base_path=
+mn56_social_content_compose "$state" "$offset"
+if [[ -n $mn56_social_content_mode ]]; then
+  # Run the new resource servers before the BFF, which relays to them.
+  apps=("${apps[@]:0:${#apps[@]}-1}" social-service content-service web-bff)
+  service_count=$((service_count + 2))
+  port_count=$((port_count + 2))
+fi
 if [[ -d $state/interface ]]; then
   compose+=(-f compose.mn56-interface.yaml)
-  service_count=15
-  port_count=10
+  service_count=$((service_count + 1))
+  port_count=$((port_count + 1))
   kafka_ui_base_path=/integration/kafka-ui
 fi
 
@@ -190,6 +214,8 @@ measure() {
   printf 'Fixture directory KiB: '; du -sk -- "$state"
 }
 
+# mn56_ports dynamically exports these existing loopback port variables.
+# shellcheck disable=SC2153
 probe_ports() {
   local port path expected actual service
   timeout 10 curl --noproxy '*' --fail --silent --show-error --cacert "$state/auth.cer" \
@@ -216,6 +242,7 @@ PROBES
   echo 'All loopback and infrastructure probes passed.'
 }
 
+# shellcheck disable=SC2153
 start_interface() {
   local path
   timeout 45 "${compose[@]}" up -d --no-deps integration-interface
@@ -235,7 +262,8 @@ sql() {
 
 # Registration through the test-only web-bff OAuth client, verification email,
 # activation and User profile creation. Never prints tokens or the password.
-# shellcheck disable=SC2015 # result always succeeds and records failures itself.
+# SC2015: result records failures itself. SC2153: mn56_ports exports the port.
+# shellcheck disable=SC2015,SC2153
 signup_e2e() (
   local issuer=https://auth-service:8443 auth=https://127.0.0.1:${MN56_PORT_18443} mailpit=http://127.0.0.1:${MN56_PORT_18025}
   local work status email account message claims deadline profile=0 failed=0
@@ -381,14 +409,24 @@ case $action in
     fi
     timeout 300 "${compose[@]}" pull
     start_infra
+    if [[ -n $mn56_social_content_mode ]]; then mn56_social_content_provision_topics; fi
     start oauth-client-jwks
-    for service in "${apps[@]}"; do start "$service"; done
+    for service in "${apps[@]}"; do
+      case $service in
+        social-service) mn56_social_content_start "$service" /api/v1/me/following ;;
+        content-service) mn56_social_content_start "$service" /api/v1/categories ;;
+        *) start "$service" ;;
+      esac
+    done
     timeout 45 "${compose[@]}" up -d --no-deps backchannel-relay
     probe_ports
     if [[ -n $kafka_ui_base_path ]]; then start_interface; fi
     measure | tee "$state/stack-after.txt"
     ;;
-  provision) provision_topics ;;
+  provision)
+    provision_topics
+    if [[ -n $mn56_social_content_mode ]]; then mn56_social_content_provision_topics; fi
+    ;;
   status) timeout 20 "${compose[@]}" ps -a ;;
   measure) measure ;;
   signup) signup_e2e ;;
