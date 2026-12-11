@@ -11,7 +11,11 @@ user_scopes=social.relationship:read,social.relationship:write,content.catalog:r
 auth_scopes=$user_scopes
 case $mode in
   user) ;;
-  admin) auth_scopes+=,content.review:manage,content.category:manage ;;
+  admin)
+    auth_scopes+=,content.review:manage,content.category:manage
+    mfa_key=$(openssl rand -base64 32)
+    printf 'auth.mfa.encryption-key=%s\n' "$mfa_key" >>auth-service/application.properties
+    ;;
   *) exit 2 ;;
 esac
 sed -i "/^auth\.oauth\.clients\[0\]\.user-scopes=/s/\$/,$auth_scopes/" auth-service/application.properties

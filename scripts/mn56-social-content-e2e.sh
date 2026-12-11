@@ -233,7 +233,7 @@ mn56_sc_content_api() {
 
 mn56_sc_content() {
   local content response event key title body filter
-  local -a json=(-H 'Content-Type: application/json')
+  local -a json=(-H 'Content-Type: application/json') search
   title="MN56 E2E $(e2e_uuid)"
   body=$(jq -cn --arg title "$title" '{categoryKey:"movie",title:$title,visibility:"PUBLIC"}')
   key=$(e2e_uuid)
@@ -250,6 +250,11 @@ mn56_sc_content() {
   mn56_sc_bff_api POST auth/logout 200 >/dev/null
   jq -er '"Authorization: Bearer " + .access_token' "$work/rotated.json" >"$sc_work/reader.header"
   mn56_sc_content_api "$sc_work/reader.header" GET "contents/$content" 404 >/dev/null
+  # BFF #5 relays catalog writes and detail reads. Search uses the user's
+  # delegated catalog scope against the Content collection endpoint.
+  search=(-G --data-urlencode "query=$title" --data-urlencode 'categoryKey=movie')
+  mn56_sc_content_api "$sc_work/reader.header" GET contents 200 "${search[@]}" |
+    jq -e --arg id "$content" 'all(.items[]; .contentId != $id)' >/dev/null
   e2e_wait 'Content registration published' mn56_sc_published content_db outbox_event "partition_key='$content'"
   filter=".type == \"content.catalog.item-registered.v1\" and .data.contentId == \"$content\""
   event=$(mn56_sc_audit content.catalog.events "$content" "$filter" 1)
@@ -280,7 +285,10 @@ mn56_sc_content() {
   mn56_sc_content_api "$sc_work/reader.header" GET "contents/$content" 200 |
     jq -e --arg id "$content" --arg title "$title" '
       .contentId == $id and .title == $title and .reviewStatus == "APPROVED" and .version == 2' >/dev/null
-  echo 'PASS Content: real Auth ADMIN+MFA approval, idempotent API retry, Kafka approval event and approved public read'
+  mn56_sc_content_api "$sc_work/reader.header" GET contents 200 "${search[@]}" |
+    jq -e --arg id "$content" --arg title "$title" '
+      any(.items[]; .contentId == $id and .title == $title and .reviewStatus == "APPROVED")' >/dev/null
+  echo 'PASS Content: real Auth ADMIN+MFA approval, idempotent API retry, Kafka approval event, public search and detail read'
 }
 
 mn56_social_content_e2e() {
@@ -309,5 +317,4 @@ mn56_social_content_e2e() {
   # Source contracts expose producers only for these output topics. The audit
   # above is independent of the Social profile group, which is a real subscriber.
   echo 'INFO social.relationship.events and content.catalog.events: Kafka audit consumption (no downstream product subscriber)'
-  echo 'SKIP Content catalog search: the deployed Content revision exposes no search endpoint'
 }

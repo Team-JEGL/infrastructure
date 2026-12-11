@@ -3,19 +3,21 @@ set -Eeuo pipefail
 umask 077
 
 if [[ $# == 0 || -z $1 ]]; then
-  echo 'Usage: bash scripts/mn56-auth-e2e.sh STATE [--core] [--backchannel]' >&2
+  echo 'Usage: bash scripts/mn56-auth-e2e.sh STATE [--core] [--backchannel] [--social-content]' >&2
   exit 2
 fi
 state=$(realpath -- "$1")
 shift
 core=false
 backchannel=false
+social_content=false
 for option in "$@"; do
   case $option in
     --core) core=true ;;
     --backchannel) backchannel=true ;;
+    --social-content) social_content=true ;;
     *) printf 'Unknown MN56 E2E option: %s\n' "$option" >&2
-       echo 'Usage: bash scripts/mn56-auth-e2e.sh STATE [--core] [--backchannel]' >&2
+       echo 'Usage: bash scripts/mn56-auth-e2e.sh STATE [--core] [--backchannel] [--social-content]' >&2
        exit 2 ;;
   esac
 done
@@ -43,10 +45,17 @@ export KAFKA_CLUSTER_ID
 compose=(docker compose --env-file /dev/null -p "$project" -f compose.yaml -f compose.data.yaml
   -f compose.mail-storage.yaml -f compose.resources.measure.yaml -f compose.resources.yaml
   -f compose.backend-smoke.yaml -f compose.mn56.yaml)
-if [[ -d $state/interface ]]; then compose+=(-f compose.mn56-interface.yaml); fi
 [[ -r $state/.lock && -r $state/web-bff/signing.jwk ]]
 exec 9<>"$state/.lock"
 flock -n 9
+# shellcheck source=scripts/mn56-social-content-stack.sh
+source scripts/mn56-social-content-stack.sh
+mn56_social_content_compose "$state" "$offset"
+if [[ $social_content == true && -z $mn56_social_content_mode ]]; then
+  echo '--social-content requires a state initialized with mn56-stack.sh init-social-content.' >&2
+  exit 2
+fi
+if [[ -d $state/interface ]]; then compose+=(-f compose.mn56-interface.yaml); fi
 for service in auth-service user-service challenge-service reward-service notification-service web-bff mailpit kafka; do
   id=$(timeout 10 "${compose[@]}" ps -q "$service")
   [[ -n $id ]]
@@ -148,11 +157,15 @@ echo 'PASS verification: HTTP 204, activated Auth account and activated Kafka ev
 e2e_wait 'User profile projected from activation' e2e_profile "$account" '1:0'
 echo 'PASS profile: User row level=1 XP=0 for the activated account'
 
+user_scopes='openid auth.session:manage user.profile:read challenge.participation:write reward:read notification:read'
+if [[ $social_content == true ]]; then
+  user_scopes+=' social.relationship:read social.relationship:write content.catalog:read content.catalog:write'
+fi
 verifier=$(openssl rand -hex 32)
 challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '/+' '_-' | tr -d '=')
 auth_call -c "$work/cookies" -b "$work/cookies" -o /dev/null -G "$issuer/oauth2/authorize" \
   --data response_type=code --data client_id=web-bff --data-urlencode "redirect_uri=$redirect" \
-  --data-urlencode "scope=openid auth.session:manage user.profile:read challenge.participation:write reward:read notification:read" \
+  --data-urlencode "scope=$user_scopes" \
   --data "code_challenge=$challenge" --data code_challenge_method=S256 --data state=mn56-e2e
 auth_call -c "$work/cookies" -b "$work/cookies" --fail "$issuer/login" >"$work/login.html"
 sed -n 's/.*name="_csrf"[^>]*value="\([^"]*\)".*/\1/p' "$work/login.html" | tr -d '\n' >"$work/csrf"
@@ -161,7 +174,7 @@ sed -n 's/.*name="_csrf"[^>]*value="\([^"]*\)".*/\1/p' "$work/login.html" | tr -
   --data-urlencode "username=$email" --data-urlencode "password@$work/password" --data-urlencode "_csrf@$work/csrf") == 302 ]]
 auth_call -b "$work/cookies" -D "$work/authorization.headers" -o /dev/null -G "$issuer/oauth2/authorize" \
   --data response_type=code --data client_id=web-bff --data-urlencode "redirect_uri=$redirect" \
-  --data-urlencode "scope=openid auth.session:manage user.profile:read challenge.participation:write reward:read notification:read" \
+  --data-urlencode "scope=$user_scopes" \
   --data "code_challenge=$challenge" --data code_challenge_method=S256 --data state=mn56-e2e
 node - "$work/authorization.headers" "$redirect" >"$work/code" <<'JS'
 const location = require("node:fs").readFileSync(process.argv[2], "utf8").match(/^location: (.+)\r?$/im);
@@ -195,6 +208,12 @@ echo 'PASS login: browser form, PKCE code, private_key_jwt exchange, refresh rot
 if [[ $core == true ]]; then
   jq -er '"Authorization: Bearer " + .access_token' "$work/rotated.json" >"$state/bearer.header"
   e2e_core "$account"
+fi
+
+if [[ $social_content == true ]]; then
+  # shellcheck source=scripts/mn56-social-content-e2e.sh
+  source scripts/mn56-social-content-e2e.sh
+  mn56_social_content_e2e
 fi
 
 if ! jq -jer '.id_token // empty' "$work/rotated.json" >"$work/id-token"; then
