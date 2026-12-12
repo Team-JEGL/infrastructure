@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:team-jegl:contracts:social-service:event:social.relationship.block-created.v2",
+  "title": "social.relationship.block-created.v2 — 차단됨",
+  "description": "차단이 생겼다. 두 사용자 사이 팔로우·요청 해제는 별도 follow-deleted.v1(reason BLOCKED, causationid = 이 이벤트 id)로 나간다. blockId는 차단 하나의 식별자다. 차단이 유지되는 동안 같은 차단자→대상 차단 요청이 다시 오면 새 이벤트 없이 기존 blockId를 돌려준다. 차단을 해제(block-deleted.v1)한 뒤 다시 차단하면 새 blockId를 발급한다. blockId가 이벤트 파티션 키(x-partition-key)이므로 한 차단의 block-created·block-deleted는 같은 파티션 키에서 최초 발행 순서를 보장한다. 같은 id의 중복은 늦게 도착할 수 있다(D-V41-25). 재차단 이벤트는 이전 차단과 다른 파티션에 들어갈 수 있다. 소비자는 blockId별로 상태를 관리하며, 같은 쌍의 이전 차단과 재차단 이벤트 사이처럼 파티션 간 순서는 보장되지 않는다. 소비자는 차단 사실을 차단당한 사용자에게 드러내지 않는다. 이 차단으로 생긴 follow-deleted.v1(reason BLOCKED)로도 알림을 보내지 않는다(D-V41-16). 차단의 나머지 효과(재팔로우·조회 제한)는 Q-07.",
+  "x-topic": "social.relationship.events",
+  "x-producer": "social-service",
+  "x-consumers": [
+    "user-service (차단 반영 여부 Q-07)",
+    "recommendation-service (E4, 계획)"
+  ],
+  "x-partition-key": "/data/blockId",
+  "x-pending-decision": [
+    "Q-07"
+  ],
+  "x-envelope-note": "cloudevent-envelope 1.1.0은 platform-common 변경 요청(PLATFORM_COMMON_CHANGES.md). 1.0.0은 source /social-service·/content-service를 거부한다",
+  "allOf": [
+    {
+      "$ref": "urn:team-jegl:contracts:platform-common:schema:cloudevent-envelope:1.1.0"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "social.relationship.block-created.v2"
+    },
+    "source": {
+      "const": "/social-service"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^block/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "dataschema": {
+      "const": "urn:team-jegl:contracts:social-service:event:social.relationship.block-created.v2"
+    },
+    "data": {
+      "$ref": "#/$defs/data"
+    }
+  },
+  "$defs": {
+    "data": {
+      "type": "object",
+      "required": [
+        "blockId",
+        "blockerId",
+        "blockedId",
+        "createdAt",
+        "version"
+      ],
+      "properties": {
+        "blockId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "blockerId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "blockedId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/instant"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "blockId별로 상태가 변경될 때마다 단조 증가하는 버전(E1-D09)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "uuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "instant": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    }
+  }
+}

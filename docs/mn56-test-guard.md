@@ -144,9 +144,10 @@ bash scripts/mn56-test-usage.sh --check   # 기준 초과 시 종료 코드 1
 | 최저 호스트 `MemAvailable` (MiB) | — | 6,249 |
 | 호스트 `MemAvailable` 최대 감소 (MiB) | 2,840 | **3,676** |
 | 테스트 세트 컨테이너 최대값 합계 (MiB) | — | 3,852 |
-| swap 사용 / OOM kill | — | 0 / 0 |
+| 테스트 컨테이너 swap 사용 / OOM kill (컨테이너 cgroup 기준) | — | 0 / 0 |
+| 호스트 swap 사용 (MiB, 테스트 전부터 사용 중) | — | 696 (실행 내내 변화 없음) |
 
-—: 이 문서에 옮긴 기록이 없는 값입니다.
+—: 이 문서에 옮긴 기록이 없는 값입니다. swap·OOM 0은 테스트 컨테이너의 cgroup(`memory.swap.current`, `memory.events`) 값입니다. 호스트 swap 696 MiB는 테스트 시작 전(사전 점검 16:01:28)부터 쓰이던 값이며, 30초 간격 22회 측정에서 변하지 않았습니다. 따라서 테스트 세트가 호스트 swap을 늘리지 않았다는 뜻이지, 호스트 swap이 0이라는 뜻은 아닙니다.
 
 2차 실행의 컨테이너별 최대 메모리(MiB)입니다. 복구 시나리오에서 label 없이 재생성된 Kafka는 `docker stats` 값으로 보충했습니다.
 
