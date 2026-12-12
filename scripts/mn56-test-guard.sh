@@ -7,6 +7,8 @@
 # Settings come from the environment, then from the optional KEY=VALUE file
 # ${MN56_TEST_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/jegl/mn56-test.env}.
 # The file is parsed, never sourced; only MN56_TEST_* keys are accepted.
+# A caller may set guard_min_available_default before guard_begin to change
+# the MN56_TEST_MIN_AVAILABLE_MIB default for its set (environment and file win).
 
 guard_config_keys=(MN56_TEST_LOCK_WAIT MN56_TEST_TTL MN56_TEST_ONESHOT_TTL
   MN56_TEST_MIN_AVAILABLE_MIB MN56_TEST_MAX_SWAP_PCT MN56_TEST_MAX_TEMP_C MN56_TEST_SWAP_MIB
@@ -30,7 +32,7 @@ guard_load_config() {
     done <"$file"
   fi
   : "${MN56_TEST_LOCK_WAIT:=0}" "${MN56_TEST_TTL:=12h}" "${MN56_TEST_ONESHOT_TTL:=2h}"
-  : "${MN56_TEST_MIN_AVAILABLE_MIB:=4096}" "${MN56_TEST_MAX_SWAP_PCT:=50}" "${MN56_TEST_MAX_TEMP_C:=90}"
+  : "${MN56_TEST_MIN_AVAILABLE_MIB:=${guard_min_available_default:-4096}}" "${MN56_TEST_MAX_SWAP_PCT:=50}" "${MN56_TEST_MAX_TEMP_C:=90}"
   : "${MN56_TEST_SWAP_MIB:=0}"
   : "${MN56_TEST_CEZAR_RUNS:=$HOME/AI/projects/*/.ai/cezar/runs:$HOME/AI/ai-team/.ai/cezar/runs}"
   : "${MN56_TEST_AGENT_TMP:=$HOME/.cache/agent-tmp}" "${MN56_TEST_AGENT_TMP_AGE:=24h}"
@@ -182,7 +184,8 @@ guard_preflight() {
     1) ;;
     *) [[ ${GITHUB_ACTIONS:-} == true ]] && return 0 ;;
   esac
-  bash scripts/mn56-test-usage.sh --check --quiet
+  # Pass the floor chosen for this set; the child reloads the rest itself.
+  MN56_TEST_MIN_AVAILABLE_MIB=$MN56_TEST_MIN_AVAILABLE_MIB bash scripts/mn56-test-usage.sh --check --quiet
 }
 
 # Compose config JSON on stdin -> override JSON (valid YAML) with owner labels

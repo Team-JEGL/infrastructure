@@ -41,7 +41,9 @@ bash scripts/mn56-test-run.sh "$state" -- bash scripts/mn56-auth-e2e.sh "$state"
 PR #18 실행기(`mn56-auth-e2e.sh --core|--backchannel`, `mn56-challenge-e2e.sh`, `mn56-backchannel-e2e.sh`)도 같은 방식으로 감쌀 수 있습니다.
 
 - 래퍼는 스택 기동이 끝나면 `$state/.lock`을 놓습니다. 그래서 실행기의 `flock -n`이 성공합니다.
-- 실행기는 컨테이너를 `exec`·`stop`·`start`만 하고 재생성하지 않습니다. 그래서 owner label과 메모리 제한이 유지됩니다.
+- 실행기는 `scripts/mn56-e2e-compose.sh`의 `mn56_e2e_compose`로 `mn56-stack.sh start`와 같은 Compose 파일 목록을 만들고, 마지막에 `$state/jegl-guard.yaml`(Guard override)을 붙입니다. override가 없으면 실행을 거부합니다(종료 코드 2).
+- Kafka 복구 시나리오의 `start kafka`는 `compose up -d --no-deps kafka`이므로 Kafka 컨테이너를 다시 만들 수 있습니다. override가 같은 목록에 있어 재생성된 Kafka에도 `jegl.*` label과 `memswap_limit`이 유지되고, janitor가 이 세트를 정리할 수 있습니다. #18~#21의 실행기는 override 없이 이 명령을 호출해 label 없는 Kafka를 만들었고, janitor가 세트를 `skip`했습니다.
+- `scripts/mn56-e2e-compose-check.sh`가 이 동작을 오프라인으로 검사합니다(`compose config`만 사용, CI 실행). 기본·Social/Content·인터페이스 조합마다 override 없는 state를 거부하는지, override 없는 모델이 실제로 label과 `memswap_limit`이 없는지, 실행기의 모델과 `compose config kafka`가 모든 `jegl.*` label과 `memswap_limit = mem_limit + MN56_TEST_SWAP_MIB`를 갖는지 확인합니다.
 - `backend-smoke-e2e.sh`의 중첩 `timeout`이 새 프로세스 그룹을 만들어도 scope와 실행 토큰으로 함께 종료합니다.
 
 SIGKILL을 받거나 에이전트 프로세스 트리가 강제로 종료되면 trap이 실행되지 않습니다. 이런 세트는 아래의 방치 감지로 찾습니다.
@@ -115,7 +117,7 @@ bash scripts/mn56-test-usage.sh --check   # 기준 초과 시 종료 코드 1
 
 - 기본 14개 상한 합계는 8,512 MiB(8.31 GiB)입니다. Social/Content 16개는 `8,512 + 2 × 512 = 9,536 MiB`(9.31 GiB), 인터페이스 포함 17개는 9,600 MiB(9.38 GiB)입니다. `scripts/mn56-social-content-fixtures.sh`가 만드는 `social_db`와 `content_db`는 기존 PostgreSQL 컨테이너의 논리 DB입니다. 두 DB의 연결, 쿼리, 캐시는 기존 2,048 MiB 한도 안에서 메모리를 함께 사용합니다.
 - 일반 JVM은 `InitialRAMPercentage=10`과 `MaxRAMPercentage=50`을 적용합니다. Social/Content 각각의 초기 힙은 설정상 약 51 MiB, 최대 힙은 약 256 MiB이며, 최대 힙에 도달하면 각 컨테이너 한도에서 약 256 MiB가 네이티브 메모리, 스레드 스택, 페이지 캐시 등에 남습니다. Kafka는 `-Xms256m -Xmx1g`, Backchannel Relay는 `-Xmx32m`을 사용합니다. 최대 힙 설정의 합은 기본 세트 `384 + 320 + 5 × 256 + 1,024 + 32 = 3,040 MiB`, Social/Content 세트 `3,040 + 2 × 256 = 3,552 MiB`입니다. 힙은 컨테이너 상한 안에 포함되며 실제 사용량은 워크로드에 따라 달라집니다.
-- 기존 약 2.8 GiB 추정에 새 앱의 최대 힙 설정 512 MiB만 더한 비교값은 약 3.3 GiB입니다. 새 앱이 각각 컨테이너 상한까지 쓰고 기존 서비스의 사용량이 그대로라고 가정하면 약 3.8 GiB로, 4 GiB 사전 점검 기준과의 차이는 약 0.2 GiB입니다. PostgreSQL·Kafka 등 공유 서비스의 부하 증가와 호스트 프로세스 사용량은 두 비교값에 반영되지 않습니다. 4,096 MiB는 기동 전 호스트 `MemAvailable` 하한이며, 상한 합계는 각 컨테이너가 사용할 수 있는 최대치의 합입니다. 기존 2.8 GiB 추정의 적용 여부와 4 GiB 하한의 충분성은 **실측 필요**입니다.
+- 기존 약 2.8 GiB 추정에 새 앱의 최대 힙 설정 512 MiB만 더한 비교값은 약 3.3 GiB입니다. 새 앱이 각각 컨테이너 상한까지 쓰고 기존 서비스의 사용량이 그대로라고 가정하면 약 3.8 GiB로, 4 GiB 사전 점검 기준과의 차이는 약 0.2 GiB입니다. PostgreSQL·Kafka 등 공유 서비스의 부하 증가와 호스트 프로세스 사용량은 두 비교값에 반영되지 않습니다. 4,096 MiB는 기동 전 호스트 `MemAvailable` 하한이며, 상한 합계는 각 컨테이너가 사용할 수 있는 최대치의 합입니다. 이 추정치를 2차 실행에서 실측했습니다. 결과와 기준 변경은 아래 "실측"에 정리했습니다.
 
 2026-12-12에 로컬 Docker 캐시에서 유효 Compose의 고유 이미지 8개를 모두 digest로 찾았습니다. Compose 출력의 `.services[].image`를 중복 제거하고 각 참조에 `docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Size}}' "$image"`를 실행한 결과입니다(Docker 보조 그룹 사용, 모두 `linux/amd64`).
 
@@ -132,7 +134,40 @@ bash scripts/mn56-test-usage.sh --check   # 기준 초과 시 종료 코드 1
 
 `.Size`는 로컬 이미지 레이어의 크기 메타데이터입니다. Social/Content는 기존 Eclipse Temurin digest를 공유하고 앱 JAR는 bind mount로 제공하므로 Compose에 새 이미지가 추가되지 않습니다. 두 논리 DB도 기존 PostgreSQL 이미지를 공유합니다. 이미지 레이어 크기, fixture JAR와 DB의 디스크 사용량, 실행 중 cgroup 메모리는 각각 별도 지표입니다.
 
-**실측 필요** 항목은 예정된 Social/Content E2E 한 세트에서 확인합니다. 기동 전 호스트 `MemAvailable`·swap을 기록한 뒤 기동, 준비 완료 후 유휴, E2E 부하 구간에서 같은 시점의 세트 전체 및 컨테이너별 `memory.current`와 `memory.swap.current`를 샘플링합니다. 세트 합계의 피크, Social/Content·PostgreSQL·Kafka의 개별 피크, JVM 힙 사용량, 호스트의 최저 `MemAvailable`, swap 변화 및 `memory.events`의 OOM 카운터 변화를 기록해 4 GiB 하한과 비교합니다. `mn56-test-usage.sh`는 세트 합계와 호스트 값의 시점별 기록에 사용합니다.
+#### 실측 (Social/Content E2E 2차 실행, 2026-12-12)
+
+2차 실행은 Social 관계 이벤트 버전 불일치(v1 대기, 실제 v2 발행)로 통과하지 못했습니다. 아래 값은 그 실행에서 기동부터 Social 관계 시나리오까지 측정한 값입니다. **Content 등록·승인 구간과 logout 구간은 실행되지 않아 미측정**이므로, 아래 값은 Social/Content 세트 전체 부하의 하한 추정입니다.
+
+| 항목 | 1차 실행 | 2차 실행 |
+| --- | ---: | ---: |
+| 기동 직전 호스트 `MemAvailable` (MiB) | — | 9,925 |
+| 최저 호스트 `MemAvailable` (MiB) | — | 6,249 |
+| 호스트 `MemAvailable` 최대 감소 (MiB) | 2,840 | **3,676** |
+| 테스트 세트 컨테이너 최대값 합계 (MiB) | — | 3,852 |
+| 테스트 컨테이너 swap 사용 / OOM kill (컨테이너 cgroup 기준) | — | 0 / 0 |
+| 호스트 swap 사용 (MiB, 테스트 전부터 사용 중) | — | 696 (실행 내내 변화 없음) |
+
+—: 이 문서에 옮긴 기록이 없는 값입니다. swap·OOM 0은 테스트 컨테이너의 cgroup(`memory.swap.current`, `memory.events`) 값입니다. 호스트 swap 696 MiB는 테스트 시작 전(사전 점검 16:01:28)부터 쓰이던 값이며, 30초 간격 22회 측정에서 변하지 않았습니다. 따라서 테스트 세트가 호스트 swap을 늘리지 않았다는 뜻이지, 호스트 swap이 0이라는 뜻은 아닙니다.
+
+2차 실행의 컨테이너별 최대 메모리(MiB)입니다. 복구 시나리오에서 label 없이 재생성된 Kafka는 `docker stats` 값으로 보충했습니다.
+
+| 서비스 | 최대 (MiB) | 서비스 | 최대 (MiB) |
+| --- | ---: | --- | ---: |
+| kafka | 621 | reward | 290 |
+| auth | 467 | web-bff | 263 |
+| postgres | 343 | challenge | 244 |
+| social | 327 | content | 210 |
+| kafka-ui | 319 | seaweedfs | 82 |
+| notification | 294 | relay | 48 |
+| user | 292 | mailpit 22 · jwks 16 · redis 14 | — |
+
+| 측정 구간 | 상태 |
+| --- | --- |
+| 기동, 준비 완료 후 유휴 | 측정 |
+| 가입·프로필 이벤트·Social 관계(팔로우·차단) | 측정 |
+| Content 등록·관리자 승인·검색, logout | **미측정** (실행되지 않음) |
+
+**판단:** 감소 3,676 MiB만으로도 4,096 MiB에서 기동하면 여유가 약 0.4 GiB만 남고, 함께 도는 Gradle/Kotlin daemon(0.5~1.2 GiB)을 감당할 수 없습니다. 그래서 Social/Content 세트(`mn56-stack.sh init-social-content`로 만든 state)의 `MN56_TEST_MIN_AVAILABLE_MIB` 기본값을 **6,144 MiB**로 올렸습니다(최소 5,120 권고). 기본 14개 세트는 4,096 MiB를 유지합니다. Content 구간까지 통과하는 실행에서 다시 측정해 확정해야 합니다.
 
 ## 주기 실행: systemd user timer (dry-run)
 
@@ -185,7 +220,7 @@ export TMPDIR="$HOME/.cache/agent-tmp"
 | --- | --- | --- |
 | `MN56_TEST_LOCK_WAIT` | `0` | lock 대기 시간(초) |
 | `MN56_TEST_TTL` / `MN56_TEST_ONESHOT_TTL` | `12h` / `2h` | 장기/일회성 TTL(`h`, `m`, `s` 또는 초) |
-| `MN56_TEST_MIN_AVAILABLE_MIB` | `4096` | 기동에 필요한 최소 MemAvailable(4 GiB). Social/Content 세트에 충분한지는 실측 필요. |
+| `MN56_TEST_MIN_AVAILABLE_MIB` | `4096` (Social/Content 세트 `6144`) | 기동에 필요한 최소 MemAvailable. 기본 14개 세트는 4 GiB, Social/Content 세트는 2차 실행 실측(최대 감소 3,676 MiB, Content 구간 미측정)에 따라 6 GiB입니다. 환경 변수나 설정 파일 값이 있으면 세트와 관계없이 그 값을 씁니다. |
 | `MN56_TEST_MAX_SWAP_PCT` | `50` | 기동을 거부하는 swap 사용률 |
 | `MN56_TEST_MAX_TEMP_C` | `90` | 기동을 거부하는 최고 온도. MN56의 k10temp는 유휴 시 약 70~80°C이고 기동 중에는 약 87°C입니다. |
 | `MN56_TEST_SWAP_MIB` | `0` | 컨테이너별로 허용할 swap |

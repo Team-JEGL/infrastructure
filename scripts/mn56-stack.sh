@@ -121,6 +121,9 @@ if [[ -n $mn56_social_content_mode ]]; then
   apps=("${apps[@]:0:${#apps[@]}-1}" social-service content-service web-bff)
   service_count=$((service_count + 2))
   port_count=$((port_count + 2))
+  # Host MemAvailable dropped by up to 3,676 MiB in the second Social/Content
+  # run (docs/mn56-test-guard.md); the 14-service set keeps 4,096.
+  guard_min_available_default=6144
 fi
 if [[ -d $state/interface ]]; then
   compose+=(-f compose.mn56-interface.yaml)

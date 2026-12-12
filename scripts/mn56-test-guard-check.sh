@@ -45,6 +45,27 @@ check 'environment wins over the config file' bash -c "
   export MN56_TEST_CONFIG=$work/cfg.env MN56_TEST_MAX_SWAP_PCT=70
   source scripts/mn56-test-guard.sh; guard_load_config; [[ \$MN56_TEST_MAX_SWAP_PCT == 70 ]]"
 
+# Memory floor: 4,096 MiB for the 14-service set, 6,144 MiB for Social/Content
+# (mn56-stack.sh sets guard_min_available_default); environment and file win.
+floor() { env -u MN56_TEST_MIN_AVAILABLE_MIB "$@" bash -c 'source scripts/mn56-test-guard.sh
+  guard_min_available_default=${SET_DEFAULT:-}; [[ -n $guard_min_available_default ]] || unset guard_min_available_default
+  guard_load_config; echo "$MN56_TEST_MIN_AVAILABLE_MIB"'; }
+check 'memory floor default 4096 (14-service set)' test "$(floor)" = 4096
+check 'memory floor default 6144 (Social/Content set)' test "$(floor SET_DEFAULT=6144)" = 6144
+check 'environment memory floor wins over the set default' test "$(floor SET_DEFAULT=6144 MN56_TEST_MIN_AVAILABLE_MIB=5000)" = 5000
+check 'config file memory floor wins over the set default' test "$(floor SET_DEFAULT=6144 MN56_TEST_CONFIG="$work/cfg.env")" = 1234
+check 'mn56-stack.sh selects 6144 for the Social/Content set only' bash -c \
+  'grep -B8 -x "  guard_min_available_default=6144" scripts/mn56-stack.sh | grep -q "if \[\[ -n \$mn56_social_content_mode \]\]" &&
+   [[ $(grep -c guard_min_available_default= scripts/mn56-stack.sh) == 1 ]]'
+# The preflight child (mn56-test-usage.sh) reloads its config: it must get the set's floor.
+mkdir -p "$work/bin-usage"
+printf '%s\n' '#!/bin/sh' '[ "$1" = scripts/mn56-test-usage.sh ] && { echo "floor=$MN56_TEST_MIN_AVAILABLE_MIB"; exit 0; }' \
+  'exec /bin/bash "$@"' >"$work/bin-usage/bash"
+chmod +x "$work/bin-usage/bash"
+check 'preflight passes the Social/Content floor to mn56-test-usage.sh' test "$(env -u MN56_TEST_MIN_AVAILABLE_MIB \
+  MN56_TEST_PREFLIGHT=1 bash -c 'source scripts/mn56-test-guard.sh; guard_min_available_default=6144; guard_load_config
+  PATH="$1:$PATH" guard_preflight' _ "$work/bin-usage")" = floor=6144
+
 runs=$work/runs; mkdir -p "$runs"
 id=11111111-2222-3333-4444-555555555555
 lc() { printf '{"type":"lifecycle","message":"run %s"}\n' "$@"; }

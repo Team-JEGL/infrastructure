@@ -1,0 +1,19 @@
+{
+  "specversion": "1.0",
+  "id": "01a22161-fe80-7000-8000-0000000ee305",
+  "source": "/social-service",
+  "type": "social.relationship.block-deleted.v2",
+  "subject": "block/01a22161-fe80-7000-8000-00000000b101",
+  "time": "2026-11-30T10:00:00Z",
+  "datacontenttype": "application/json",
+  "dataschema": "urn:team-jegl:contracts:social-service:event:social.relationship.block-deleted.v2",
+  "partitionkey": "01a22161-fe80-7000-8000-00000000b101",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "correlationid": "01a22161-fe80-7000-8000-0000000ee305",
+  "data": {
+    "blockId": "01a22161-fe80-7000-8000-00000000b101",
+    "blockerId": "01a22161-fe80-7000-8000-00000000a001",
+    "blockedId": "01a22161-fe80-7000-8000-00000000a003",
+    "deletedAt": "2026-11-30T10:00:00Z"
+  }
+}

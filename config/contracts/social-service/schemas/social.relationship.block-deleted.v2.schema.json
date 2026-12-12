@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:team-jegl:contracts:social-service:event:social.relationship.block-deleted.v2",
+  "title": "social.relationship.block-deleted.v2 — 차단 해제됨",
+  "description": "차단이 해제됐다. 해제된 팔로우는 복구하지 않는다. blockId는 해제된 차단의 block-created.v1과 같다. 해제한 뒤 다시 차단하면 새 blockId를 발급하므로, 재차단의 block-created.v1은 이 이벤트와 다른 파티션에 들어갈 수 있다(파티션 키 = blockId). 소비자는 같은 쌍의 해제와 재차단 사이 순서를 파티션 순서로 가정하지 않고 blockId별로 상태를 관리한다. 소비자는 차단 사실을 차단당한 사용자에게 드러내지 않는다. 차단의 나머지 효과(재팔로우·조회 제한)는 Q-07.",
+  "x-topic": "social.relationship.events",
+  "x-producer": "social-service",
+  "x-consumers": [
+    "user-service (차단 반영 여부 Q-07)",
+    "recommendation-service (E4, 계획)"
+  ],
+  "x-partition-key": "/data/blockId",
+  "x-envelope-note": "cloudevent-envelope 1.1.0은 platform-common 변경 요청(PLATFORM_COMMON_CHANGES.md). 1.0.0은 source /social-service·/content-service를 거부한다",
+  "allOf": [
+    {
+      "$ref": "urn:team-jegl:contracts:platform-common:schema:cloudevent-envelope:1.1.0"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "social.relationship.block-deleted.v2"
+    },
+    "source": {
+      "const": "/social-service"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^block/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "dataschema": {
+      "const": "urn:team-jegl:contracts:social-service:event:social.relationship.block-deleted.v2"
+    },
+    "data": {
+      "$ref": "#/$defs/data"
+    }
+  },
+  "$defs": {
+    "data": {
+      "type": "object",
+      "required": [
+        "blockId",
+        "blockerId",
+        "blockedId",
+        "deletedAt",
+        "version"
+      ],
+      "properties": {
+        "blockId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "blockerId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "blockedId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/instant"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "blockId별로 상태가 변경될 때마다 단조 증가하는 버전(E1-D09)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "uuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "instant": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    }
+  }
+}

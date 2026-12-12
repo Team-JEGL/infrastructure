@@ -148,11 +148,11 @@
         "E1"
       ],
       "eventTypes": [
-        "social.relationship.follow-created.v1",
-        "social.relationship.follow-deleted.v1",
-        "social.relationship.follow-requested.v1",
-        "social.relationship.block-created.v1",
-        "social.relationship.block-deleted.v1"
+        "social.relationship.follow-created.v2",
+        "social.relationship.follow-deleted.v2",
+        "social.relationship.follow-requested.v2",
+        "social.relationship.block-created.v2",
+        "social.relationship.block-deleted.v2"
       ]
     },
     {

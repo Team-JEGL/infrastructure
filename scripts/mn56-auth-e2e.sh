@@ -38,24 +38,19 @@ mn56_ports "$offset"
 endpoint=$(cat "$state/docker-endpoint")
 [[ $endpoint == unix:///* && "${DOCKER_HOST:-$endpoint}" == "$endpoint" ]]
 unset DOCKER_CONTEXT COMPOSE_ENV_FILES COMPOSE_PROFILES
-export DOCKER_HOST="$endpoint" RESOURCE_FIXTURES="$state" DATA_SECRET_DIR="$state/data"
-export SEAWEED_S3_CONFIG="$state/seaweed.json" KAFKA_NETWORK_NAME="${project}_kafka"
-KAFKA_CLUSTER_ID=$(cat "$state/kafka-id")
-export KAFKA_CLUSTER_ID
-compose=(docker compose --env-file /dev/null -p "$project" -f compose.yaml -f compose.data.yaml
-  -f compose.mail-storage.yaml -f compose.resources.measure.yaml -f compose.resources.yaml
-  -f compose.backend-smoke.yaml -f compose.mn56.yaml)
+export DOCKER_HOST="$endpoint"
 [[ -r $state/.lock && -r $state/web-bff/signing.jwk ]]
 exec 9<>"$state/.lock"
 flock -n 9
-# shellcheck source=scripts/mn56-social-content-stack.sh
-source scripts/mn56-social-content-stack.sh
-mn56_social_content_compose "$state" "$offset"
+# Same files as mn56-stack.sh start, Guard override last, so "start kafka" in
+# the Kafka recovery case keeps the jegl.* labels and memswap_limit.
+# shellcheck source=scripts/mn56-e2e-compose.sh
+source scripts/mn56-e2e-compose.sh
+mn56_e2e_compose "$state" "$project" "$offset"
 if [[ $social_content == true && -z $mn56_social_content_mode ]]; then
   echo '--social-content requires a state initialized with mn56-stack.sh init-social-content.' >&2
   exit 2
 fi
-if [[ -d $state/interface ]]; then compose+=(-f compose.mn56-interface.yaml); fi
 for service in auth-service user-service challenge-service reward-service notification-service web-bff mailpit kafka; do
   id=$(timeout 10 "${compose[@]}" ps -q "$service")
   [[ -n $id ]]

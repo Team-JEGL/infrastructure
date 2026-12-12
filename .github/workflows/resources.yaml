@@ -12,6 +12,8 @@ on:
       - 'scripts/postgres-init.sh'
       - 'scripts/resource-*'
       - 'scripts/backend-smoke*'
+      - 'scripts/mn56-*'
+      - 'scripts/mn56-*/**'
   workflow_dispatch:
 
 permissions:
@@ -54,9 +56,18 @@ jobs:
           distribution: temurin
           java-version: '25'
       - name: Lint
-        run: shellcheck -x scripts/backend-smoke.sh scripts/resource-{build,fixtures,stack}.sh scripts/mn56-test-*.sh
+        run: |
+          shellcheck -x scripts/backend-smoke.sh scripts/resource-{build,fixtures,stack}.sh scripts/mn56-test-*.sh \
+            scripts/mn56-auth-e2e.sh scripts/mn56-e2e-compose*.sh scripts/mn56-totp-retry-check.sh \
+            scripts/mn56-social-content-*.sh scripts/mn56-social-events-check.sh
       - name: Check the test environment guard offline
         run: bash scripts/mn56-test-guard-check.sh
+      - name: Check the MN56 E2E Compose model keeps the Guard override offline
+        run: bash scripts/mn56-e2e-compose-check.sh
+      - name: Check the administrator TOTP retry offline
+        run: bash scripts/mn56-totp-retry-check.sh
+      - name: Check Social v2 relationship-event assertions offline
+        run: bash scripts/mn56-social-events-check.sh
       - name: Build pinned integration revisions
         run: bash scripts/resource-build.sh "$RUNNER_TEMP/backend-jars" scripts/backend-smoke-revisions.tsv
       - name: Run disposable backend smoke

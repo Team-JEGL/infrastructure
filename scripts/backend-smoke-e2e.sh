@@ -120,9 +120,18 @@ e2e_publish() {
       --command-property request.timeout.ms=10000
 }
 
+# Matching records as KEY<TAB>VALUE lines (see e2e_kafka_scan).
+e2e_kafka_records() {
+  local records
+  records=$(e2e_kafka_scan "$@") || return
+  [[ -z $records ]] || cut -f2- <<<"$records"
+}
+
 # Read a bounded snapshot of each topic partition. The console consumer can
 # return success after a timeout, so also verify the number of records read.
-e2e_kafka_records() {
+# Prints PARTITION<TAB>KEY<TAB>VALUE for each record whose value matches the
+# jq filter, partition by partition in offset order.
+e2e_kafka_scan() {
   local topic=$1 filter=$2 earliest latest row partition offset count records line key value
   local -A starts=()
   earliest=$(e2e_kafka get-offsets --topic "$topic" --time earliest) || return 4
@@ -146,7 +155,7 @@ e2e_kafka_records() {
         key=${line%%|*}
         value=${line#*|}
         if jq -e "$filter" <<<"$value" >/dev/null 2>&1; then
-          printf '%s\t%s\n' "$key" "$value"
+          printf '%s\t%s\t%s\n' "$partition" "$key" "$value"
         fi
       done <<<"$records"
     fi

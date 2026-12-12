@@ -77,44 +77,134 @@ mn56_sc_published() {
   [[ $(e2e_sql "$1" -c "SELECT count(*) FROM $2 WHERE $3 AND published_at IS NOT NULL") == 1 ]]
 }
 
-# e2e_kafka_records uses explicit-partition Kafka console consumers, independent of product groups.
+# Events of one entity key from e2e_kafka_scan lines (PARTITION<TAB>KEY<TAB>VALUE)
+# of a whole topic on stdin. Prints a JSON array of distinct CloudEvents in
+# offset order: [{partition, key, id, copies, event}]. Records belong to the
+# entity when their Kafka record key or payload partitionkey is KEY; both must
+# then be KEY, and all of them must be in one partition (one (partition, key)
+# group). A duplicate is a record with the same CloudEvent id whose Kafka key
+# and payload bytes are identical; it only raises copies. The same id with any
+# other key or payload fails. Every check here uses this one rule.
+mn56_sc_entity_events() {
+  jq -Rn --arg key "$1" '
+    [inputs | select(length > 0) | split("\t") as $f
+      | {partition: $f[0], key: $f[1], raw: ($f[2:] | join("\t"))}
+      | .event = (try (.raw | fromjson) catch null)
+      | select(.key == $key or (.event | type == "object" and .partitionkey == $key))]
+    | if any(.[]; .key != $key or (.event | type != "object") or .event.partitionkey != $key) then
+        error("Kafka record key and payload partitionkey differ for \($key)")
+      elif ([.[].partition] | unique | length) > 1 then
+        error("entity \($key) appears in partitions \([.[].partition] | unique | join(","))")
+      else . end
+    | reduce .[] as $r ({index: {}, out: []};
+        ($r.event.id | tostring) as $id
+        | if .index[$id] == null then
+            .index[$id] = (.out | length)
+            | .out += [{partition: $r.partition, key: $r.key, id: $r.event.id, copies: 1, event: $r.event, raw: $r.raw}]
+          elif .out[.index[$id]].raw == $r.raw and .out[.index[$id]].key == $r.key then
+            .out[.index[$id]].copies += 1
+          else error("CloudEvent \($id) published again with a different key or payload") end)
+    | .out | map(del(.raw))'
+}
+
+# mn56_sc_events TOPIC KEY: mn56_sc_entity_events for KEY over the whole topic.
+# e2e_kafka_scan uses explicit-partition Kafka console consumers, independent of product groups.
+mn56_sc_events() {
+  local records
+  records=$(e2e_kafka_scan "$1" true) || return
+  mn56_sc_entity_events "$2" <<<"$records"
+}
+
+# mn56_sc_audit TOPIC KEY FILTER: exactly one distinct CloudEvent of entity KEY
+# matches the jq FILTER and has the producer envelope; prints its id. Identical
+# relay duplicates of it are accepted (mn56_sc_entity_events).
 mn56_sc_audit() {
-  local topic=$1 key=$2 filter=$3 expected=$4 records record value id first='' source
-  source="/${topic%%.*}-service"
-  records=$(e2e_kafka_records "$topic" "$filter") || return
-  [[ -n $records && $(wc -l <<<"$records") == "$expected" ]] || return 1
-  while IFS=$'\t' read -r record value; do
-    [[ $record == "$key" ]] || return 1
-    id=$(jq -er --arg key "$key" --arg source "$source" 'select(.specversion == "1.0" and
-      .partitionkey == $key and .source == $source and .datacontenttype == "application/json")
-      | .id | select(test("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))' <<<"$value") || return
-    if [[ -z $first ]]; then first=$value; fi
-    [[ $first == "$value" ]] || return 1
-  done <<<"$records"
-  printf '%s\n' "$id"
+  local topic=$1 key=$2 filter=$3 events program
+  events=$(mn56_sc_events "$topic" "$key") || return
+  # shellcheck disable=SC2016 # jq variables, not shell expansions.
+  program='map(select(.event | ('"$filter"')))
+    | if length != 1 then error("\(length) distinct events match") else .[0].event end
+    | select(.specversion == "1.0" and .source == $source and .datacontenttype == "application/json")
+    | .id | select(test("^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))'
+  jq -er --arg source "/${topic%%.*}-service" "$program" <<<"$events"
+}
+
+# mn56_sc_copies TOPIC KEY ID: identical Kafka records of CloudEvent ID.
+mn56_sc_copies() {
+  local events
+  events=$(mn56_sc_events "$1" "$2") || return
+  jq -er --arg id "$3" 'map(select(.id == $id)) | if length == 1 then .[0].copies else error("no event \($id)") end' <<<"$events"
 }
 
 # Stage an interrupted relay completion on this scenario's own previously published row.
-# Keep a valid lease until the audit proves there is still just one broker record,
-# then backdate its expiry and let the real relay reclaim and publish it.
+# Keep a valid lease while the audit counts the identical broker records of the
+# event, then backdate its expiry and let the real relay reclaim and publish it:
+# exactly one more identical record (same key, same payload bytes) must appear.
 mn56_sc_lease_republish() {
-  local database=$1 table=$2 topic=$3 key=$4 event=$5 marker filter
+  local database=$1 table=$2 topic=$3 key=$4 event=$5 marker filter copies
   marker=$(e2e_uuid)
   filter=".id == \"$event\""
   [[ $(e2e_sql "$database" -c "UPDATE $table SET published_at=NULL, claim_token='$marker',
     claim_expires_at=clock_timestamp() + interval '2 minutes'
     WHERE id='$event' AND published_at IS NOT NULL AND claim_token IS NULL RETURNING id") == "$event" ]]
-  [[ $(mn56_sc_audit "$topic" "$key" "$filter" 1) == "$event" ]]
+  [[ $(mn56_sc_audit "$topic" "$key" "$filter") == "$event" ]]
+  copies=$(mn56_sc_copies "$topic" "$key" "$event")
   [[ $(e2e_sql "$database" -c "UPDATE $table SET claim_expires_at=clock_timestamp() - interval '1 second'
     WHERE id='$event' AND claim_token='$marker' AND published_at IS NULL
       AND claim_expires_at > clock_timestamp() RETURNING id") == "$event" ]]
   e2e_wait "$topic expired lease reclaimed" mn56_sc_published "$database" "$table" "id='$event' AND claim_token IS NULL"
-  [[ $(mn56_sc_audit "$topic" "$key" "$filter" 2) == "$event" ]]
+  [[ $(mn56_sc_audit "$topic" "$key" "$filter") == "$event" ]]
+  [[ $(mn56_sc_copies "$topic" "$key" "$event") == $((copies + 1)) ]]
   printf 'PASS %s: expired lease reclaimed; identical key and CloudEvent published twice\n' "$topic"
+}
+
+mn56_sc_all_published() {
+  [[ $(e2e_sql "$1" -c "SELECT count(*) || ':' || count(published_at) FROM $2 WHERE partition_key='$3'") == "$4:$4" ]]
+}
+
+# Social relationship events are v2 (social-service #3, ai-team contracts
+# common-platform/e1-v0.1.0): the v1 data fields plus a required data.version,
+# one counter per relationshipId or blockId shared by every event type of that
+# entity. The distinct CloudEvents of the entity, in its single partition and
+# offset order (mn56_sc_entity_events), must carry exactly the versions
+# VERSIONS, and each data[FIELD] must be the key.
+mn56_sc_versions() {
+  local topic=$1 key=$2 field=$3 expected=$4 events observed
+  events=$(mn56_sc_events "$topic" "$key") || return
+  observed=$(jq -r --arg key "$key" --arg field "$field" '
+    if all(.[]; .event.data[$field] == $key and (.event.data.version | type) == "number") then
+      [.[].event.data.version | tostring] | join(" ")
+    else error("relationship event without its key or a numeric data.version") end' <<<"$events") || return
+  if [[ $observed != "$expected" ]]; then
+    printf '%s %s versions: [%s], expected [%s]\n' "$topic" "$key" "$observed" "$expected" >&2
+    return 1
+  fi
+}
+
+# Validate every distinct event of entity KEY against the vendored ai-team v2
+# JSON Schemas (config/contracts/social-service, ajv 2020-12 via
+# scripts/mn56-event-schema.mjs): envelope fields such as subject and
+# dataschema, data enums such as via, types such as mutual.
+mn56_sc_schema() {
+  local events
+  events=$(mn56_sc_events "$1" "$2") || return
+  jq -c '.[].event' <<<"$events" |
+    node scripts/mn56-event-schema.mjs "$sc_schema_modules" config/contracts/social-service/schemas validate
+}
+
+# Pinned ajv for mn56_sc_schema, installed from the lock file into DIR.
+mn56_sc_schema_install() {
+  local dir=$1
+  mkdir -p -- "$dir" &&
+    cp scripts/mn56-event-schema/package.json scripts/mn56-event-schema/package-lock.json "$dir/" &&
+    timeout 180 npm ci --prefix "$dir" --ignore-scripts --no-audit --no-fund --silent >&2
 }
 
 mn56_sc_relationships() {
   local follow block block_event follow_event filter prefix=social.relationship
+  local created_keys='["activatedAt","followeeId","followerId","mutual","relationshipId","version","via"]'
+  local deleted_keys='["deletedAt","followeeId","followerId","previousState","reason","relationshipId","version"]'
+  local block_keys='["blockId","blockedId","blockerId","createdAt","version"]'
   follow=$(mn56_sc_bff_api PUT "me/following/$account" 200 |
     jq -er --arg owner "$sc_target" --arg target "$account" '
       select(.followerId == $owner and .followeeId == $target and .state == "ACTIVE").relationshipId')
@@ -122,6 +212,13 @@ mn56_sc_relationships() {
     jq -e --arg id "$follow" '.relationshipId == $id and .state == "ACTIVE"' >/dev/null
   mn56_sc_bff_api GET "me/relationships/$account" 200 |
     jq -e --arg target "$account" '.userId == $target and .outgoing == "ACTIVE" and .blocking == false' >/dev/null
+  # Unfollow, then follow again: the pair keeps its relationshipId, so the
+  # entity version goes created 1 -> deleted 2 -> created 3 (block deletes it: 4).
+  mn56_sc_bff_api DELETE "me/following/$account" 204 >/dev/null
+  mn56_sc_bff_api GET "me/relationships/$account" 200 |
+    jq -e --arg target "$account" '.userId == $target and .outgoing == "NONE" and .blocking == false' >/dev/null
+  mn56_sc_bff_api PUT "me/following/$account" 200 |
+    jq -e --arg id "$follow" '.relationshipId == $id and .state == "ACTIVE"' >/dev/null
   block=$(mn56_sc_bff_api PUT "me/blocks/$account" 200 |
     jq -er --arg owner "$sc_target" --arg target "$account" '
       select(.blockerId == $owner and .blockedId == $target).blockId')
@@ -135,16 +232,36 @@ mn56_sc_relationships() {
     jq -e --arg id "$block" 'any(.items[]; .blockId == $id)' >/dev/null
 
   [[ $follow =~ $sc_uuid7 && $block =~ $sc_uuid7 ]]
-  e2e_wait 'Social block published' mn56_sc_published social_db relationship_outbox "partition_key='$block'"
-  e2e_wait 'Social follow deletion published' mn56_sc_published social_db relationship_outbox \
-    "partition_key='$follow' AND payload::jsonb->>'type'='$prefix.follow-deleted.v1'"
-  filter=".type == \"$prefix.follow-created.v1\" and .data.relationshipId == \"$follow\""
-  follow_event=$(mn56_sc_audit "$prefix.events" "$follow" "$filter" 1)
-  filter=".type == \"$prefix.block-created.v1\" and .data.blockId == \"$block\""
-  block_event=$(mn56_sc_audit "$prefix.events" "$block" "$filter" 1)
-  filter=".type == \"$prefix.follow-deleted.v1\" and .data.relationshipId == \"$follow\" and .data.reason == \"BLOCKED\" and .causationid == \"$block_event\""
-  mn56_sc_audit "$prefix.events" "$follow" "$filter" 1 >/dev/null
-  echo 'PASS BFF Social: follow, block, queries, repeated writes and causally linked Kafka events'
+  e2e_wait 'Social block published' mn56_sc_all_published social_db relationship_outbox "$block" 1
+  e2e_wait 'Social follow, unfollow, refollow and block deletion published' \
+    mn56_sc_all_published social_db relationship_outbox "$follow" 4
+  filter=".type == \"$prefix.follow-created.v2\" and .data.relationshipId == \"$follow\" and .data.version == 1
+    and (.data | keys) == $created_keys"
+  follow_event=$(mn56_sc_audit "$prefix.events" "$follow" "$filter")
+  filter=".type == \"$prefix.follow-deleted.v2\" and .data.relationshipId == \"$follow\" and .data.version == 2
+    and .data.reason == \"UNFOLLOWED\" and (.data | keys) == $deleted_keys"
+  mn56_sc_audit "$prefix.events" "$follow" "$filter" >/dev/null
+  filter=".type == \"$prefix.follow-created.v2\" and .data.relationshipId == \"$follow\" and .data.version == 3
+    and (.data | keys) == $created_keys"
+  mn56_sc_audit "$prefix.events" "$follow" "$filter" >/dev/null
+  filter=".type == \"$prefix.block-created.v2\" and .data.blockId == \"$block\" and .data.version == 1
+    and (.data | keys) == $block_keys"
+  block_event=$(mn56_sc_audit "$prefix.events" "$block" "$filter")
+  filter=".type == \"$prefix.follow-deleted.v2\" and .data.relationshipId == \"$follow\" and .data.version == 4
+    and .data.reason == \"BLOCKED\" and .causationid == \"$block_event\" and (.data | keys) == $deleted_keys"
+  mn56_sc_audit "$prefix.events" "$follow" "$filter" >/dev/null
+  # Identical duplicates (the lease republish below) are not new versions.
+  mn56_sc_versions "$prefix.events" "$follow" relationshipId '1 2 3 4'
+  mn56_sc_versions "$prefix.events" "$block" blockId '1'
+  mn56_sc_schema "$prefix.events" "$follow"
+  mn56_sc_schema "$prefix.events" "$block"
+  # follow-requested.v2 (private accounts) and block-deleted.v2 (unblock) do not
+  # occur in this flow: they are only registered in topic-contracts.json and
+  # their schemas are checked offline; not observed on Kafka here.
+  echo 'PASS BFF Social: follow, unfollow, refollow, block, queries, repeated writes and causally linked v2 Kafka events'
+  echo 'PASS Social v2 data.version: relationshipId 1 -> 2 -> 3 -> 4 and blockId 1, one partition per key, offset order'
+  echo 'PASS Social v2 events match the ai-team JSON Schemas (follow-created, follow-deleted, block-created)'
+  echo 'INFO social.relationship follow-requested.v2 and block-deleted.v2: not observed (not produced by this flow)'
   mn56_sc_lease_republish social_db relationship_outbox "$prefix.events" "$follow" "$follow_event"
 }
 
@@ -168,6 +285,13 @@ process.stdout.write(String(step));
 JS
 }
 
+# One verify, plus at most one retry with a fresh code from the next 30 s step.
+# Premise: Auth checks administrator TOTP with pastSteps=1 (AdministratorMfa),
+# so a code whose step ended during the request is still accepted and a 401 is
+# normally a real failure. The retry runs only when the code was rejected and
+# the host clock has just moved to the next step (e.g. Auth's clock a step
+# ahead of the host's at a boundary), so it is expected to run rarely.
+# Offline mock checks: scripts/mn56-totp-retry-check.sh.
 mn56_sc_verify_admin_totp() {
   local attempt step retry_step='' now status
   for attempt in 1 2; do
@@ -274,7 +398,7 @@ mn56_sc_content() {
     jq -e --arg id "$content" 'all(.items[]; .contentId != $id)' >/dev/null
   e2e_wait 'Content registration published' mn56_sc_published content_db outbox_event "partition_key='$content'"
   filter=".type == \"content.catalog.item-registered.v1\" and .data.contentId == \"$content\""
-  event=$(mn56_sc_audit content.catalog.events "$content" "$filter" 1)
+  event=$(mn56_sc_audit content.catalog.events "$content" "$filter")
   echo 'PASS BFF Content: submission, idempotent API retry, pending owner read, unrelated reader 404 and Kafka registration event'
   mn56_sc_lease_republish content_db outbox_event content.catalog.events "$content" "$event"
 
@@ -298,7 +422,7 @@ mn56_sc_content() {
   e2e_wait 'Content approval published' mn56_sc_published content_db outbox_event \
     "partition_key='$content' AND payload::jsonb->>'type'='content.catalog.item-approved.v1'"
   filter=".type == \"content.catalog.item-approved.v1\" and .data.contentId == \"$content\" and .data.reviewedBy.id == \"$sc_target\""
-  mn56_sc_audit content.catalog.events "$content" "$filter" 1 >/dev/null
+  mn56_sc_audit content.catalog.events "$content" "$filter" >/dev/null
   mn56_sc_content_api "$sc_work/reader.header" GET "contents/$content" 200 |
     jq -e --arg id "$content" --arg title "$title" '
       .contentId == $id and .title == $title and .reviewStatus == "APPROVED" and .version == 2' >/dev/null
@@ -309,7 +433,7 @@ mn56_sc_content() {
 }
 
 mn56_social_content_e2e() {
-  local sc_work="$work/social-content" sc_mode sc_email sc_target
+  local sc_work="$work/social-content" sc_mode sc_email sc_target sc_schema_modules
   local sc_uuid7='^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
   local sc_bff="http://localhost:${MN56_PORT_18085:?missing guarded BFF port}"
   local -a sc_bff_curl=(curl "${curl_args[@]}" --resolve "localhost:$MN56_PORT_18085:127.0.0.1")
@@ -317,6 +441,8 @@ mn56_social_content_e2e() {
   sc_mode=$(<"$state/social-content-mode")
   [[ $sc_mode == user || $sc_mode == admin ]]
   mkdir -m 700 -- "$sc_work"
+  mn56_sc_schema_install "$sc_work/schema"
+  sc_schema_modules=$sc_work/schema/node_modules
 
   sc_email="mn56-social-e2e-$(openssl rand -hex 8)@example.test"
   openssl rand -hex 24 | tr -d '\n' >"$sc_work/target.password"
