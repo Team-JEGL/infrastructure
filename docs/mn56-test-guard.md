@@ -94,6 +94,46 @@ bash scripts/mn56-test-usage.sh --check   # 기준 초과 시 종료 코드 1
 
 테스트 세트별 RAM과 swap 합계(cgroup `memory.current`, `memory.swap.current`)를 출력합니다. 호스트의 가용 메모리, swap, tmpfs `/tmp`, 에이전트 임시 경로 용량, 최고 온도, load도 함께 출력합니다. 상주 프로세스는 만들지 않습니다. 기동 사전 점검은 같은 `--check`를 사용하며, GitHub Actions에서는 건너뜁니다(`MN56_TEST_PREFLIGHT=1`이면 강제로 실행하고 `0`이면 끕니다). 온도 센서가 없으면 `--quiet`에서도 "온도 검사 생략" 한 줄을 stderr로 출력합니다.
 
+### Social/Content 세트 메모리 산정
+
+`scripts/mn56-stack.sh`와 같은 순서로 `compose.yaml`, `compose.data.yaml`, `compose.mail-storage.yaml`, `compose.resources.measure.yaml`, `compose.resources.yaml`, `compose.backend-smoke.yaml`, `compose.mn56.yaml`을 합칩니다. Social/Content 세트에는 `compose.mn56-social-content.yaml`을 추가하고, 인터페이스를 쓰는 경우 마지막에 `compose.mn56-interface.yaml`을 추가합니다. 아래 값은 Compose v5.8.1의 `config --format json` 출력으로 확인했습니다. `--env-file /dev/null`, 임시 fixture 경로와 Social/Content 포트 18087·18088을 지정하고 각 `.services[].mem_limit` 바이트 값을 1,048,576으로 나눴습니다.
+
+| 서비스 | 개수 | 컨테이너당 상한 (MiB) | 컨테이너당 최대 JVM 힙 (MiB) |
+| --- | ---: | ---: | ---: |
+| Auth | 1 | 768 | 384 |
+| Notification | 1 | 640 | 320 |
+| User, Challenge, Reward, Web BFF, Kafka UI | 5 | 512 | 256 |
+| Kafka | 1 | 1,536 | 1,024 |
+| PostgreSQL | 1 | 2,048 | — |
+| Redis | 1 | 256 | — |
+| SeaweedFS | 1 | 512 | — |
+| Mailpit | 1 | 64 | — |
+| OAuth Client JWKS | 1 | 32 | — |
+| Backchannel Relay | 1 | 96 | 32 |
+| Social, Content | 2 | 512 | 256 |
+| Integration Interface (선택) | 1 | 64 | — |
+
+- 기본 14개 상한 합계는 8,512 MiB(8.31 GiB)입니다. Social/Content 16개는 `8,512 + 2 × 512 = 9,536 MiB`(9.31 GiB), 인터페이스 포함 17개는 9,600 MiB(9.38 GiB)입니다. `scripts/mn56-social-content-fixtures.sh`가 만드는 `social_db`와 `content_db`는 기존 PostgreSQL 컨테이너의 논리 DB입니다. 두 DB의 연결, 쿼리, 캐시는 기존 2,048 MiB 한도 안에서 메모리를 함께 사용합니다.
+- 일반 JVM은 `InitialRAMPercentage=10`과 `MaxRAMPercentage=50`을 적용합니다. Social/Content 각각의 초기 힙은 설정상 약 51 MiB, 최대 힙은 약 256 MiB이며, 최대 힙에 도달하면 각 컨테이너 한도에서 약 256 MiB가 네이티브 메모리, 스레드 스택, 페이지 캐시 등에 남습니다. Kafka는 `-Xms256m -Xmx1g`, Backchannel Relay는 `-Xmx32m`을 사용합니다. 최대 힙 설정의 합은 기본 세트 `384 + 320 + 5 × 256 + 1,024 + 32 = 3,040 MiB`, Social/Content 세트 `3,040 + 2 × 256 = 3,552 MiB`입니다. 힙은 컨테이너 상한 안에 포함되며 실제 사용량은 워크로드에 따라 달라집니다.
+- 기존 약 2.8 GiB 추정에 새 앱의 최대 힙 설정 512 MiB만 더한 비교값은 약 3.3 GiB입니다. 새 앱이 각각 컨테이너 상한까지 쓰고 기존 서비스의 사용량이 그대로라고 가정하면 약 3.8 GiB로, 4 GiB 사전 점검 기준과의 차이는 약 0.2 GiB입니다. PostgreSQL·Kafka 등 공유 서비스의 부하 증가와 호스트 프로세스 사용량은 두 비교값에 반영되지 않습니다. 4,096 MiB는 기동 전 호스트 `MemAvailable` 하한이며, 상한 합계는 각 컨테이너가 사용할 수 있는 최대치의 합입니다. 기존 2.8 GiB 추정의 적용 여부와 4 GiB 하한의 충분성은 **실측 필요**입니다.
+
+2026-12-12에 로컬 Docker 캐시에서 유효 Compose의 고유 이미지 8개를 모두 digest로 찾았습니다. Compose 출력의 `.services[].image`를 중복 제거하고 각 참조에 `docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Size}}' "$image"`를 실행한 결과입니다(Docker 보조 그룹 사용, 모두 `linux/amd64`).
+
+| 이미지 | Digest 접두사 | 로컬 이미지 크기 (bytes) |
+| --- | --- | ---: |
+| Eclipse Temurin | `04c0a4b8142d` | 438,990,168 |
+| PostgreSQL | `64c8b0d31e4a` | 669,597,069 |
+| Kafka | `77e3df905404` | 685,875,752 |
+| Kafka UI | `c0585fdfed6a` | 617,216,718 |
+| Redis | `91cc9227bca4` | 210,767,450 |
+| Mailpit | `23a2ef85bc50` | 53,284,758 |
+| SeaweedFS | `7ca46aeae2f2` | 1,105,940,279 |
+| Nginx | `7fc0fb4af7bf` | 102,203,117 |
+
+`.Size`는 로컬 이미지 레이어의 크기 메타데이터입니다. Social/Content는 기존 Eclipse Temurin digest를 공유하고 앱 JAR는 bind mount로 제공하므로 Compose에 새 이미지가 추가되지 않습니다. 두 논리 DB도 기존 PostgreSQL 이미지를 공유합니다. 이미지 레이어 크기, fixture JAR와 DB의 디스크 사용량, 실행 중 cgroup 메모리는 각각 별도 지표입니다.
+
+**실측 필요** 항목은 예정된 Social/Content E2E 한 세트에서 확인합니다. 기동 전 호스트 `MemAvailable`·swap을 기록한 뒤 기동, 준비 완료 후 유휴, E2E 부하 구간에서 같은 시점의 세트 전체 및 컨테이너별 `memory.current`와 `memory.swap.current`를 샘플링합니다. 세트 합계의 피크, Social/Content·PostgreSQL·Kafka의 개별 피크, JVM 힙 사용량, 호스트의 최저 `MemAvailable`, swap 변화 및 `memory.events`의 OOM 카운터 변화를 기록해 4 GiB 하한과 비교합니다. `mn56-test-usage.sh`는 세트 합계와 호스트 값의 시점별 기록에 사용합니다.
+
 ## 주기 실행: systemd user timer (dry-run)
 
 [`config/mn56/systemd`](../config/mn56/systemd)의 `mn56-test-janitor.service`/`.timer`는 20분마다 janitor dry-run(`--record`)과 usage 측정을 실행합니다. `--apply`는 사용하지 않습니다. 저장소는 이 timer를 설치하거나 활성화하지 않으며, 활성화는 PR 병합 뒤 별도 작업에서 합니다.
@@ -145,7 +185,7 @@ export TMPDIR="$HOME/.cache/agent-tmp"
 | --- | --- | --- |
 | `MN56_TEST_LOCK_WAIT` | `0` | lock 대기 시간(초) |
 | `MN56_TEST_TTL` / `MN56_TEST_ONESHOT_TTL` | `12h` / `2h` | 장기/일회성 TTL(`h`, `m`, `s` 또는 초) |
-| `MN56_TEST_MIN_AVAILABLE_MIB` | `4096` | 기동에 필요한 최소 MemAvailable. 세트 하나가 약 2.8GiB를 씁니다. |
+| `MN56_TEST_MIN_AVAILABLE_MIB` | `4096` | 기동에 필요한 최소 MemAvailable(4 GiB). Social/Content 세트에 충분한지는 실측 필요. |
 | `MN56_TEST_MAX_SWAP_PCT` | `50` | 기동을 거부하는 swap 사용률 |
 | `MN56_TEST_MAX_TEMP_C` | `90` | 기동을 거부하는 최고 온도. MN56의 k10temp는 유휴 시 약 70~80°C이고 기동 중에는 약 87°C입니다. |
 | `MN56_TEST_SWAP_MIB` | `0` | 컨테이너별로 허용할 swap |
