@@ -30,10 +30,13 @@ bash scripts/mn56-test-run.sh "$STATE" -- \
 
 | 시나리오 | 확인하는 결과 |
 | --- | --- |
-| 가입·팔로우·차단 | 이메일 인증, Kafka 프로필 이벤트의 Social 반영, BFF 팔로우·차단 및 관계 조회, 같은 변경 요청의 응답 일치, 팔로우 생성·차단·차단으로 인한 팔로우 삭제 이벤트 |
+| 가입·팔로우·차단 | 이메일 인증, Kafka 프로필 이벤트의 Social 반영, BFF 팔로우·언팔로우·재팔로우·차단 및 관계 조회, 같은 변경 요청의 응답 일치, v2 관계 이벤트(팔로우 생성 → `UNFOLLOWED` 삭제 → 재생성 → 차단 생성 → `BLOCKED` 삭제)와 `data` 필드 구성 |
+| 관계 이벤트 버전 | 같은 `relationshipId`의 이벤트가 파티션 순서대로 `data.version` 1 → 2 → 3 → 4, `blockId`는 1인지 확인(같은 CloudEvent `id`의 재발행은 새 버전으로 세지 않음) |
 | 콘텐츠 등록 | BFF 등록, 동일 idempotency key 재시도, 소유자 상세 조회, 다른 사용자의 승인 전 상세·검색 차단, 등록 이벤트 |
 | 관리자 승인 | 일반 사용자 승인 거절, Auth에서 테스트 ADMIN 계정의 실제 TOTP 인증과 관리자 scope 확인, 승인 대기열·승인·동일 요청 재시도, 승인 이벤트, 다른 사용자의 승인 후 검색·상세 조회 |
 | Outbox 재전송 | Social·Content에서 시나리오가 발행한 행만 조작해 유효 리스 중 발행 1건과 만료 후 동일 Kafka 키·CloudEvent의 재발행을 확인 |
 | 중복 소비 | 캡처한 `user.profile.created.v1`을 재전송하고 Social 소비 그룹이 해당 레코드까지 처리한 뒤 프로필 행 버전이 유지되는지 확인 |
+
+Social 관계 이벤트는 Social #3부터 v2로 발행됩니다(ai-team `contracts/common-platform/e1-v0.1.0/social-service`). v2 `data`는 v1 필드에 필수 `version`을 더한 것이며, 같은 엔터티(`relationshipId` 또는 `blockId`)의 이벤트 종류가 버전 하나를 공유합니다. `config/kafka/topic-contracts.json`도 v2 이벤트 타입으로 맞췄습니다.
 
 Social의 실제 입력 소비 그룹은 `social-service-profile`입니다. `social.relationship.events`와 `content.catalog.events`에는 확인된 제품 소비자가 없어 별도 Kafka 콘솔 소비자로 키·이벤트 ID·본문을 검증합니다. Content의 승인과 검색은 BFF #5의 릴레이 범위 밖이므로 Auth가 위임한 토큰으로 Content에 직접 요청합니다.

@@ -113,8 +113,37 @@ mn56_sc_lease_republish() {
   printf 'PASS %s: expired lease reclaimed; identical key and CloudEvent published twice\n' "$topic"
 }
 
+mn56_sc_all_published() {
+  [[ $(e2e_sql "$1" -c "SELECT count(*) || ':' || count(published_at) FROM $2 WHERE partition_key='$3'") == "$4:$4" ]]
+}
+
+# Social relationship events are v2 (social-service #3, ai-team contracts
+# common-platform/e1-v0.1.0): the v1 data fields plus a required data.version,
+# one counter per relationshipId or blockId shared by every event type of that
+# entity. Distinct CloudEvents on the entity key, in partition (offset) order,
+# must carry exactly the versions VERSIONS and each data[FIELD] must be the key.
+# A republished duplicate (same CloudEvent id) is not a new version.
+mn56_sc_versions() {
+  local topic=$1 key=$2 field=$3 expected=$4 records observed
+  records=$(e2e_kafka_records "$topic" ".partitionkey == \"$key\"") || return
+  observed=$(cut -f2- <<<"$records" | jq -rs --arg key "$key" --arg field "$field" '
+    reduce .[] as $event ({seen: {}, versions: []};
+      if .seen[$event.id] then . else .seen[$event.id] = true | .versions += [$event] end)
+    | .versions
+    | if all(.[]; .data[$field] == $key and (.data.version | type) == "number") then
+        [.[].data.version] | map(tostring) | join(" ")
+      else error("relationship event without its key or a numeric data.version") end') || return
+  if [[ $observed != "$expected" ]]; then
+    printf '%s %s versions: [%s], expected [%s]\n' "$topic" "$key" "$observed" "$expected" >&2
+    return 1
+  fi
+}
+
 mn56_sc_relationships() {
   local follow block block_event follow_event filter prefix=social.relationship
+  local created_keys='["activatedAt","followeeId","followerId","mutual","relationshipId","version","via"]'
+  local deleted_keys='["deletedAt","followeeId","followerId","previousState","reason","relationshipId","version"]'
+  local block_keys='["blockId","blockedId","blockerId","createdAt","version"]'
   follow=$(mn56_sc_bff_api PUT "me/following/$account" 200 |
     jq -er --arg owner "$sc_target" --arg target "$account" '
       select(.followerId == $owner and .followeeId == $target and .state == "ACTIVE").relationshipId')
@@ -122,6 +151,13 @@ mn56_sc_relationships() {
     jq -e --arg id "$follow" '.relationshipId == $id and .state == "ACTIVE"' >/dev/null
   mn56_sc_bff_api GET "me/relationships/$account" 200 |
     jq -e --arg target "$account" '.userId == $target and .outgoing == "ACTIVE" and .blocking == false' >/dev/null
+  # Unfollow, then follow again: the pair keeps its relationshipId, so the
+  # entity version goes created 1 -> deleted 2 -> created 3 (block deletes it: 4).
+  mn56_sc_bff_api DELETE "me/following/$account" 204 >/dev/null
+  mn56_sc_bff_api GET "me/relationships/$account" 200 |
+    jq -e --arg target "$account" '.userId == $target and .outgoing == "NONE" and .blocking == false' >/dev/null
+  mn56_sc_bff_api PUT "me/following/$account" 200 |
+    jq -e --arg id "$follow" '.relationshipId == $id and .state == "ACTIVE"' >/dev/null
   block=$(mn56_sc_bff_api PUT "me/blocks/$account" 200 |
     jq -er --arg owner "$sc_target" --arg target "$account" '
       select(.blockerId == $owner and .blockedId == $target).blockId')
@@ -135,16 +171,29 @@ mn56_sc_relationships() {
     jq -e --arg id "$block" 'any(.items[]; .blockId == $id)' >/dev/null
 
   [[ $follow =~ $sc_uuid7 && $block =~ $sc_uuid7 ]]
-  e2e_wait 'Social block published' mn56_sc_published social_db relationship_outbox "partition_key='$block'"
-  e2e_wait 'Social follow deletion published' mn56_sc_published social_db relationship_outbox \
-    "partition_key='$follow' AND payload::jsonb->>'type'='$prefix.follow-deleted.v1'"
-  filter=".type == \"$prefix.follow-created.v1\" and .data.relationshipId == \"$follow\""
+  e2e_wait 'Social block published' mn56_sc_all_published social_db relationship_outbox "$block" 1
+  e2e_wait 'Social follow, unfollow, refollow and block deletion published' \
+    mn56_sc_all_published social_db relationship_outbox "$follow" 4
+  filter=".type == \"$prefix.follow-created.v2\" and .data.relationshipId == \"$follow\" and .data.version == 1
+    and (.data | keys) == $created_keys"
   follow_event=$(mn56_sc_audit "$prefix.events" "$follow" "$filter" 1)
-  filter=".type == \"$prefix.block-created.v1\" and .data.blockId == \"$block\""
-  block_event=$(mn56_sc_audit "$prefix.events" "$block" "$filter" 1)
-  filter=".type == \"$prefix.follow-deleted.v1\" and .data.relationshipId == \"$follow\" and .data.reason == \"BLOCKED\" and .causationid == \"$block_event\""
+  filter=".type == \"$prefix.follow-deleted.v2\" and .data.relationshipId == \"$follow\" and .data.version == 2
+    and .data.reason == \"UNFOLLOWED\" and (.data | keys) == $deleted_keys"
   mn56_sc_audit "$prefix.events" "$follow" "$filter" 1 >/dev/null
-  echo 'PASS BFF Social: follow, block, queries, repeated writes and causally linked Kafka events'
+  filter=".type == \"$prefix.follow-created.v2\" and .data.relationshipId == \"$follow\" and .data.version == 3
+    and (.data | keys) == $created_keys"
+  mn56_sc_audit "$prefix.events" "$follow" "$filter" 1 >/dev/null
+  filter=".type == \"$prefix.block-created.v2\" and .data.blockId == \"$block\" and .data.version == 1
+    and (.data | keys) == $block_keys"
+  block_event=$(mn56_sc_audit "$prefix.events" "$block" "$filter" 1)
+  filter=".type == \"$prefix.follow-deleted.v2\" and .data.relationshipId == \"$follow\" and .data.version == 4
+    and .data.reason == \"BLOCKED\" and .causationid == \"$block_event\" and (.data | keys) == $deleted_keys"
+  mn56_sc_audit "$prefix.events" "$follow" "$filter" 1 >/dev/null
+  # Before the lease republish below adds a duplicate of version 1 to the key.
+  mn56_sc_versions "$prefix.events" "$follow" relationshipId '1 2 3 4'
+  mn56_sc_versions "$prefix.events" "$block" blockId '1'
+  echo 'PASS BFF Social: follow, unfollow, refollow, block, queries, repeated writes and causally linked v2 Kafka events'
+  echo 'PASS Social v2 data.version: relationshipId 1 -> 2 -> 3 -> 4 and blockId 1, increasing in partition order'
   mn56_sc_lease_republish social_db relationship_outbox "$prefix.events" "$follow" "$follow_event"
 }
 
@@ -168,6 +217,13 @@ process.stdout.write(String(step));
 JS
 }
 
+# One verify, plus at most one retry with a fresh code from the next 30 s step.
+# Premise: Auth checks administrator TOTP with pastSteps=1 (AdministratorMfa),
+# so a code whose step ended during the request is still accepted and a 401 is
+# normally a real failure. The retry runs only when the code was rejected and
+# the host clock has just moved to the next step (e.g. Auth's clock a step
+# ahead of the host's at a boundary), so it is expected to run rarely.
+# Offline mock checks: scripts/mn56-totp-retry-check.sh.
 mn56_sc_verify_admin_totp() {
   local attempt step retry_step='' now status
   for attempt in 1 2; do
