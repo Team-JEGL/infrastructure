@@ -149,8 +149,8 @@ mn56_sc_relationships() {
 }
 
 mn56_sc_totp() {
-  node - "$sc_work/mfa.html" <<'JS'
-const { readFileSync } = require("node:fs");
+  node - "$sc_work/mfa.html" "$sc_work/otp" <<'JS'
+const { readFileSync, writeFileSync } = require("node:fs");
 const { createHmac } = require("node:crypto");
 const seed = readFileSync(process.argv[2], "utf8").match(/<code>([A-Z2-7]+)<\/code>/)?.[1];
 if (!seed) process.exit(1);
@@ -158,11 +158,31 @@ const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const bits = [...seed].map(char => alphabet.indexOf(char).toString(2).padStart(5, "0")).join("");
 const key = Buffer.from((bits.match(/.{8}/g) ?? []).map(byte => parseInt(byte, 2)));
 const counter = Buffer.alloc(8);
-counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
+const step = Math.floor(Date.now() / 30000);
+counter.writeBigUInt64BE(BigInt(step));
 const digest = createHmac("sha1", key).update(counter).digest();
 const offset = digest[digest.length - 1] & 15;
-process.stdout.write(String((digest.readUInt32BE(offset) & 0x7fffffff) % 1000000).padStart(6, "0"));
+const code = String((digest.readUInt32BE(offset) & 0x7fffffff) % 1000000).padStart(6, "0");
+writeFileSync(process.argv[3], code, { mode: 0o600 });
+process.stdout.write(String(step));
 JS
+}
+
+mn56_sc_verify_admin_totp() {
+  local attempt step retry_step='' now status
+  for attempt in 1 2; do
+    step=$(mn56_sc_totp) || return
+    [[ $attempt == 1 || $step == "$retry_step" ]] || return 1
+    status=$(auth_call -b "$sc_work/admin.cookies" -c "$sc_work/admin.cookies" -o /dev/null -w '%{http_code}' \
+      "$issuer/login/mfa" --data action=verify --data-urlencode "code@$sc_work/otp" \
+      --data-urlencode "_csrf@$sc_work/csrf") || return
+    [[ $status != 200 ]] || return 0
+    # Auth returns 401 for a rejected code and 429 when attempts are locked.
+    [[ $attempt == 1 && $status == 401 ]] || return 1
+    now=$(date +%s) || return
+    retry_step=$((step + 1))
+    [[ $((now / 30)) == "$retry_step" ]] || return 1
+  done
 }
 
 mn56_sc_admin_token() {
@@ -181,10 +201,7 @@ mn56_sc_admin_token() {
   auth_call -b "$sc_work/admin.cookies" -c "$sc_work/admin.cookies" --fail "$issuer/login/mfa" >"$sc_work/mfa.html"
   sed -n 's/.*name="_csrf"[^>]*value="\([^"]*\)".*/\1/p' "$sc_work/mfa.html" | tr -d '\n' >"$sc_work/csrf"
   [[ -s $sc_work/csrf ]]
-  mn56_sc_totp >"$sc_work/otp"
-  [[ $(auth_call -b "$sc_work/admin.cookies" -c "$sc_work/admin.cookies" -o /dev/null -w '%{http_code}' \
-    "$issuer/login/mfa" --data action=verify --data-urlencode "code@$sc_work/otp" \
-    --data-urlencode "_csrf@$sc_work/csrf") == 200 ]]
+  mn56_sc_verify_admin_totp || return
   [[ $(auth_call -b "$sc_work/admin.cookies" -D "$sc_work/admin.headers" -o /dev/null -w '%{http_code}' \
     "${authorize[@]}") == 302 ]]
   node - "$sc_work/admin.headers" "$redirect" >"$sc_work/code" <<'JS'
