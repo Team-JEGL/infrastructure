@@ -172,7 +172,7 @@ refuse_counts_as_failure() { # COMMAND...: refuse must record exactly one failur
   (( failures == before + 1 )) || return
   failures=$before
 }
-# shellcheck disable=SC2329 # The inner e2e_kafka replaces the mock under mn56_sc_schema.
+# shellcheck disable=SC2317,SC2329 # The inner e2e_kafka replaces the mock under mn56_sc_schema.
 kafka_down() ( e2e_kafka() { return 1; }; mn56_sc_schema "$topic" "$rel" )
 load "0:$rel:$(jq -c '.data.via = "FRIEND"' <<<"$c1")" "0:$rel:$d2"
 check 'refuse self-test: a missing validator function (exit 127) fails' \
