@@ -131,6 +131,8 @@ e2e_kafka_records() {
 # return success after a timeout, so also verify the number of records read.
 # Prints PARTITION<TAB>KEY<TAB>VALUE for each record whose value matches the
 # jq filter, partition by partition in offset order.
+# Bash command substitution drops NUL bytes, so byte comparisons of keys and
+# values assume values without NUL (producers publish JSON).
 e2e_kafka_scan() {
   local topic=$1 filter=$2 earliest latest row partition offset count records line key value
   local -A starts=()

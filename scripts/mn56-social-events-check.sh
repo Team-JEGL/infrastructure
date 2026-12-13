@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016 # Single-quoted jq programs on purpose.
-# Offline checks for the Social v2 relationship-event assertions of
+# Checks for the Social v2 relationship-event assertions of
 # scripts/mn56-social-content-e2e.sh. No Docker and no Kafka: e2e_kafka, the
 # Kafka CLI wrapper under the reader, is replaced by a mock that serves topic
 # partitions from files, so the real reader (e2e_kafka_scan) runs too.
@@ -19,10 +19,21 @@ check() { # NAME COMMAND...: the command must succeed
   shift
   if "$@" >/dev/null 2>&1; then printf 'PASS %s\n' "$name"; else printf 'FAIL %s\n' "$name"; failures=$((failures + 1)); fi
 }
-refuse() { # NAME COMMAND...: the command must fail
-  local name=$1
-  shift
-  if "$@" >/dev/null 2>&1; then printf 'FAIL %s (accepted)\n' "$name"; failures=$((failures + 1)); else printf 'PASS %s\n' "$name"; fi
+# refuse NAME STATUS DIAGNOSTIC COMMAND...: the command must reject with exactly
+# exit STATUS and print the expected DIAGNOSTIC (an extended regex) on stdout or
+# stderr. Any other failure (a missing function: 127, a Kafka read failure: 4,
+# another check firing first) is a failed check, not a rejection.
+# Exit statuses: 1 validator (SCHEMA FAIL) or version mismatch, 5 jq error().
+refuse() {
+  local name=$1 expected=$2 diagnostic=$3 output status
+  shift 3
+  output=$("$@" 2>&1) && status=0 || status=$?
+  if [[ $status == "$expected" ]] && grep -Eq -- "$diagnostic" <<<"$output"; then
+    printf 'PASS %s\n' "$name"
+  else
+    printf 'FAIL %s (exit %s, expected %s with /%s/)\n' "$name" "$status" "$expected" "$diagnostic"
+    failures=$((failures + 1))
+  fi
 }
 
 # --- Kafka mock: $work/kafka/<partition> holds KEY|VALUE lines in offset order.
@@ -69,9 +80,13 @@ d2=$(event follow-deleted 002 2)
 c3=$(event follow-created 003 3)
 b1=$(event block-created 005 1)
 d4=$(event follow-deleted 004 4 ".data.reason = \"BLOCKED\" | .causationid = $(jq .id <<<"$b1")")
-other=$(jq -c '.partitionkey = "01a22161-fe80-7000-8000-00000000f0bb" | .data.relationshipId = .partitionkey' <<<"$c1")
+other=$(event follow-created 0bb 1 '.partitionkey = "01a22161-fe80-7000-8000-00000000f0bb" | .data.relationshipId = .partitionkey')
 versions() { mn56_sc_versions "$topic" "$rel" relationshipId '1 2 3 4'; }
-created1() { [[ $(mn56_sc_audit "$topic" "$rel" '.type == "social.relationship.follow-created.v2" and .data.version == 1') == "${1:-}" ]]; }
+created1() {
+  local id
+  id=$(mn56_sc_audit "$topic" "$rel" '.type == "social.relationship.follow-created.v2" and .data.version == 1') || return
+  [[ $id == "${1:-}" ]]
+}
 
 # --- Reader: partition and Kafka record key in the output --------------------------
 scan_columns() { [[ $(e2e_kafka_scan "$topic" true | cut -f1,2) == "0"$'\t'"$rel"$'\n'"1"$'\t'"$blk" ]]; }
@@ -85,14 +100,16 @@ load "0:$rel:$c1" "0:$blk:$b1" "0:$rel:$d2" "0:$rel:$c3" "0:$rel:$d4" "2:x:$othe
 check 'one partition, versions 1 2 3 4' versions
 check 'block entity has version 1' mn56_sc_versions "$topic" "$blk" blockId 1
 load "0:$rel:$c1" "0:$rel:$d2" "1:$rel:$c3" "1:$rel:$d4"
-refuse '[M1] 1->2 on partition 0 and 3->4 on partition 1 is not one sequence' versions
-refuse '[M1] audit refuses an entity spread over two partitions' created1 "$(jq -r .id <<<"$c1")"
+spread="entity $rel appears in partitions 0,1"
+refuse '[M1] 1->2 on partition 0 and 3->4 on partition 1 is not one sequence' 5 "$spread" versions
+refuse '[M1] audit refuses an entity spread over two partitions' 5 "$spread" created1 "$(jq -r .id <<<"$c1")"
+keys_differ="Kafka record key and payload partitionkey differ for $rel"
 load "0:$rel:$c1" "0:$rel:$d2" "0:wrong-key:$c3" "0:$rel:$d4"
-refuse '[M1] Kafka record key differing from partitionkey fails' versions
+refuse '[M1] Kafka record key differing from partitionkey fails' 5 "$keys_differ" versions
 load "0:$rel:$c1" "0:$rel:$d2" "0:$rel:$c3" "0:$rel:$(jq -c '.partitionkey = "01a22161-fe80-7000-8000-00000000f0cc"' <<<"$d4")"
-refuse '[M1] payload partitionkey differing from the Kafka key fails' versions
+refuse '[M1] payload partitionkey differing from the Kafka key fails' 5 "$keys_differ" versions
 load "0:$rel:$c1" "0:$rel:$c3" "0:$rel:$d2" "0:$rel:$d4"
-refuse 'offset order 1 3 2 4 fails' versions
+refuse 'offset order 1 3 2 4 fails' 1 'versions: \[1 3 2 4\], expected \[1 2 3 4\]' versions
 
 # --- [Medium 2] one duplicate rule for the audit and the version check ---------------
 id1=$(jq -r .id <<<"$c1")
@@ -102,11 +119,25 @@ check '[M2] identical republish is not a new version' versions
 two_copies() { [[ $(mn56_sc_copies "$topic" "$rel" "$id1") == 2 ]]; }
 check 'identical copies are counted (lease republish)' two_copies
 c1x=$(jq -c '.data.mutual = (.data.mutual | not)' <<<"$c1")
+collision="CloudEvent $id1 published again with a different key or payload"
 load "0:$rel:$c1" "0:$rel:$d2" "0:$rel:$c1x" "0:$rel:$c3" "0:$rel:$d4"
-refuse '[M2] same id with different data fails the version check' versions
-refuse '[M2] same id with different data fails the audit' created1 "$id1"
+refuse '[M2] same id with different data fails the version check' 5 "$collision" versions
+refuse '[M2] same id with different data fails the audit' 5 "$collision" created1 "$id1"
 load "0:$rel:$c1" "0:$rel:$d2" "0:$rel:$(jq -c . <<<"$c1" | sed 's/,"time"/, "time"/')" "0:$rel:$c3" "0:$rel:$d4"
-refuse '[M2] same id, same JSON but different bytes fails' versions
+refuse '[M2] same id, same JSON but different bytes fails' 5 "$collision" versions
+
+# --- Same CloudEvent id under another Kafka key: checked over the whole topic ------
+# The republished copy carries Kafka key and partitionkey f0dd, so the entity
+# filter for $rel alone drops it; the id check runs before that filter.
+rel2=01a22161-fe80-7000-8000-00000000f0dd
+rekeyed=$(jq -c --arg k "$rel2" '.partitionkey = $k | .data.relationshipId = $k | .subject = "relationship/" + $k' <<<"$c1")
+load "0:$rel:$c1" "0:$rel:$d2" "0:$rel:$c3" "0:$rel:$d4" "1:$rel2:$rekeyed"
+refuse 'same id under another key and partitionkey fails the version check' 5 "$collision" versions
+refuse 'same id under another key and partitionkey fails the audit' 5 "$collision" created1 "$id1"
+refuse 'same id under another key fails for that other entity too' 5 "$collision" \
+  mn56_sc_versions "$topic" "$rel2" relationshipId 1
+load "0:$rel:$c1" "0:$rel:$d2" "0:$rel:$c3" "0:$rel:$d4" "1:$rel2:$c1"
+refuse 'same id and bytes under another Kafka key fails' 5 "$collision" versions
 
 # --- [Medium 3] ai-team v2 JSON Schema validation -------------------------------------
 check 'pinned ajv installs from scripts/mn56-event-schema/package-lock.json' mn56_sc_schema_install "$work/schema"
@@ -116,13 +147,39 @@ check 'vendored ai-team examples: valid pass, invalid fail' node scripts/mn56-ev
 load "0:$rel:$c1" "0:$rel:$d2" "0:$rel:$c3" "0:$rel:$d4" "0:$blk:$b1"
 both_schemas() { mn56_sc_schema "$topic" "$rel" && mn56_sc_schema "$topic" "$blk"; }
 check 'observed follow and block events match the v2 schemas' both_schemas
-for bad in '.data.via = "FRIEND"' '.data.mutual = "true"' 'del(.subject)' 'del(.dataschema)' \
-  '.subject = "block/" + .partitionkey' '.data.activatedAt = "yesterday"' '.data.extra = 1'; do
+# Each case: jq mutation of c1 <TAB> expected validator diagnostic (the ajv
+# instancePath and keyword, or the missing-schema line).
+while IFS=$'\t' read -r bad diagnostic; do
   load "0:$rel:$(jq -c "$bad" <<<"$c1")" "0:$rel:$d2"
-  refuse "[M3] schema rejects: $bad" mn56_sc_schema "$topic" "$rel"
-done
+  refuse "[M3] schema rejects: $bad" 1 "^SCHEMA FAIL event [^ ]+ .*$diagnostic" mn56_sc_schema "$topic" "$rel"
+done <<'CASES'
+.data.via = "FRIEND"	instancePath=/data/via keyword=enum
+.data.mutual = "true"	instancePath=/data/mutual keyword=type
+del(.subject)	instancePath=/ keyword=required must have required property 'subject'
+del(.dataschema)	no schema for type "social[.]relationship[.]follow-created[.]v2" / dataschema undefined
+.subject = "block/" + .partitionkey	instancePath=/subject keyword=pattern
+.data.activatedAt = "yesterday"	instancePath=/data/activatedAt keyword=format
+.data.extra = 1	instancePath=/data keyword=additionalProperties
+CASES
 load "0:$rel:$(jq -c '.data.reason = "GONE"' <<<"$d2")"
-refuse '[M3] schema rejects follow-deleted reason outside the enum' mn56_sc_schema "$topic" "$rel"
+refuse '[M3] schema rejects follow-deleted reason outside the enum' 1 'instancePath=/data/reason keyword=enum' \
+  mn56_sc_schema "$topic" "$rel"
+
+# --- refuse itself: a missing validator or a failed Kafka read is not a rejection ---
+refuse_counts_as_failure() { # COMMAND...: refuse must record exactly one failure for it
+  local before=$failures
+  refuse self-test 1 'instancePath=/data/via keyword=enum' "$@" >/dev/null
+  (( failures == before + 1 )) || return
+  failures=$before
+}
+# shellcheck disable=SC2329 # The inner e2e_kafka replaces the mock under mn56_sc_schema.
+kafka_down() ( e2e_kafka() { return 1; }; mn56_sc_schema "$topic" "$rel" )
+load "0:$rel:$(jq -c '.data.via = "FRIEND"' <<<"$c1")" "0:$rel:$d2"
+check 'refuse self-test: a missing validator function (exit 127) fails' \
+  refuse_counts_as_failure mn56_sc_schema_removed "$topic" "$rel"
+check 'refuse self-test: a failed Kafka read (exit 4) fails' refuse_counts_as_failure kafka_down
+check 'refuse self-test: another diagnostic with the same exit fails' refuse_counts_as_failure \
+  bash -c 'echo "SCHEMA FAIL event x (t): instancePath=/data/mutual keyword=type"; exit 1'
 registered_types() {
   local registered vendored
   registered=$(jq -r '.plannedTopics[] | select(.name == "social.relationship.events") | .eventTypes[]' \

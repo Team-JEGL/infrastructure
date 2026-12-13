@@ -41,6 +41,6 @@ bash scripts/mn56-test-run.sh "$STATE" -- \
 
 Social 관계 이벤트는 Social #3부터 v2로 발행됩니다(ai-team `contracts/common-platform/e1-v0.1.0/social-service`). v2 `data`는 v1 필드에 필수 `version`을 더한 것이며, 같은 엔터티(`relationshipId` 또는 `blockId`)의 이벤트 종류가 버전 하나를 공유합니다. `config/kafka/topic-contracts.json`도 v2 이벤트 타입으로 맞췄습니다.
 
-`follow-requested.v2`(비공개 계정 팔로우 요청)와 `block-deleted.v2`(차단 해제)는 이 E2E 흐름에서 발생하지 않습니다. 따라서 Kafka에서 **미관측**입니다. 이 두 타입은 `topic-contracts.json` 등록과 스키마 사본의 오프라인 예시 검사(`scripts/mn56-social-events-check.sh`)만 확인합니다.
+`follow-requested.v2`(비공개 계정 팔로우 요청)와 `block-deleted.v2`(차단 해제)는 이 E2E 흐름에서 발생하지 않습니다. 따라서 Kafka에서 **미관측**입니다. 이 두 타입은 `topic-contracts.json` 등록과 스키마 사본의 예시 검사(Docker·Kafka 없이 실행하며 고정된 ajv는 npm에서 설치, `scripts/mn56-social-events-check.sh`)만 확인합니다.
 
 Social의 실제 입력 소비 그룹은 `social-service-profile`입니다. `social.relationship.events`와 `content.catalog.events`에는 확인된 제품 소비자가 없어 별도 Kafka 콘솔 소비자로 키·이벤트 ID·본문을 검증합니다. Content의 승인과 검색은 BFF #5의 릴레이 범위 밖이므로 Auth가 위임한 토큰으로 Content에 직접 요청합니다.

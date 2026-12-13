@@ -66,7 +66,7 @@ jobs:
         run: bash scripts/mn56-e2e-compose-check.sh
       - name: Check the administrator TOTP retry offline
         run: bash scripts/mn56-totp-retry-check.sh
-      - name: Check Social v2 relationship-event assertions offline
+      - name: Check Social v2 relationship-event assertions without Docker or Kafka (installs pinned ajv from npm)
         run: bash scripts/mn56-social-events-check.sh
       - name: Build pinned integration revisions
         run: bash scripts/resource-build.sh "$RUNNER_TEMP/backend-jars" scripts/backend-smoke-revisions.tsv

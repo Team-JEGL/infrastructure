@@ -8,7 +8,8 @@
 //   node scripts/mn56-event-schema.mjs NODE_MODULES SCHEMA_DIR validate < events.ndjson
 //     Each line is one event. Its schema is the one whose $id equals the
 //     event's dataschema, and that $id must end with ":event:" + type.
-//     Prints one line per failure and exits 1 if any event fails.
+//     Prints one SCHEMA FAIL line per failing event (ajv instancePath and
+//     keyword of each error) and exits 1 if any event fails.
 //   node scripts/mn56-event-schema.mjs NODE_MODULES SCHEMA_DIR examples EXAMPLE_DIR
 //     EXAMPLE_DIR/<type>/valid-*.json must pass, invalid-*.json must fail.
 import fs from 'node:fs';
@@ -38,7 +39,10 @@ const check = (event, label) => {
   const validate = typeof id === 'string' && id.endsWith(`:event:${event.type}`) ? ajv.getSchema(id) : undefined;
   if (!validate) return `${label}: no schema for type ${JSON.stringify(event?.type)} / dataschema ${JSON.stringify(id)}`;
   if (validate(event)) return null;
-  return `${label} (${event.type}): ${ajv.errorsText(validate.errors, { separator: '; ' })}`;
+  // One "instancePath=<path> keyword=<keyword> <message>" per ajv error, so a
+  // negative check can name the exact rejection it expects.
+  const errors = validate.errors.map((e) => `instancePath=${e.instancePath || '/'} keyword=${e.keyword} ${e.message}`);
+  return `${label} (${event.type}): ${errors.join('; ')}`;
 };
 
 if (mode === 'validate') {

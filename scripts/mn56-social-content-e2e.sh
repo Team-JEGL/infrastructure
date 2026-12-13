@@ -79,18 +79,26 @@ mn56_sc_published() {
 
 # Events of one entity key from e2e_kafka_scan lines (PARTITION<TAB>KEY<TAB>VALUE)
 # of a whole topic on stdin. Prints a JSON array of distinct CloudEvents in
-# offset order: [{partition, key, id, copies, event}]. Records belong to the
-# entity when their Kafka record key or payload partitionkey is KEY; both must
-# then be KEY, and all of them must be in one partition (one (partition, key)
-# group). A duplicate is a record with the same CloudEvent id whose Kafka key
-# and payload bytes are identical; it only raises copies. The same id with any
-# other key or payload fails. Every check here uses this one rule.
+# offset order: [{partition, key, id, copies, event}]. First, over every record
+# of the topic (before any entity filter), all records carrying one CloudEvent
+# id must have the same Kafka key and the same payload bytes: the same id
+# republished under another key (and its matching partitionkey) fails here even
+# though it no longer belongs to KEY. Then records belong to the entity when
+# their Kafka record key or payload partitionkey is KEY; both must then be KEY,
+# and all of them must be in one partition (one (partition, key) group). A
+# duplicate is a record with the same CloudEvent id whose Kafka key and payload
+# bytes are identical; it only raises copies. Every check here uses this one rule.
 mn56_sc_entity_events() {
   jq -Rn --arg key "$1" '
     [inputs | select(length > 0) | split("\t") as $f
       | {partition: $f[0], key: $f[1], raw: ($f[2:] | join("\t"))}
-      | .event = (try (.raw | fromjson) catch null)
-      | select(.key == $key or (.event | type == "object" and .partitionkey == $key))]
+      | .event = (try (.raw | fromjson) catch null)]
+    | (reduce (.[] | select(.event | type == "object" and has("id"))) as $r ({};
+        ($r.event.id | tostring) as $id
+        | if .[$id] == null then .[$id] = {key: $r.key, raw: $r.raw}
+          elif .[$id].key == $r.key and .[$id].raw == $r.raw then .
+          else error("CloudEvent \($id) published again with a different key or payload") end)) as $ids
+    | map(select(.key == $key or (.event | type == "object" and .partitionkey == $key)))
     | if any(.[]; .key != $key or (.event | type != "object") or .event.partitionkey != $key) then
         error("Kafka record key and payload partitionkey differ for \($key)")
       elif ([.[].partition] | unique | length) > 1 then
