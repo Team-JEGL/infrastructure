@@ -37,7 +37,7 @@ jobs:
         run: bash scripts/resource-measure.sh "$RUNNER_TEMP/d1-jars" "$RUNNER_TEMP/d1-report"
       - name: Upload measurements
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: d1-resources-linux-x86-64
           path: ${{ runner.temp }}/d1-report/
