@@ -182,11 +182,17 @@
         "E1"
       ],
       "eventTypes": [
-        "content.catalog.item-registered.v1",
-        "content.catalog.item-approved.v1",
+        "content.catalog.item-registered.v2",
+        "content.catalog.item-approved.v2",
         "content.catalog.item-updated.v1",
-        "content.catalog.item-rejected.v1"
-      ]
+        "content.catalog.item-rejected.v2"
+      ],
+      "schemaRefs": {
+        "content.catalog.item-registered.v2": "urn:team-jegl:contracts:content-service:event:content.catalog.item-registered.v2",
+        "content.catalog.item-approved.v2": "urn:team-jegl:contracts:content-service:event:content.catalog.item-approved.v2",
+        "content.catalog.item-updated.v1": "urn:team-jegl:contracts:content-service:event:content.catalog.item-updated.v1",
+        "content.catalog.item-rejected.v2": "urn:team-jegl:contracts:content-service:event:content.catalog.item-rejected.v2"
+      }
     },
     {
       "name": "community.space.events",
