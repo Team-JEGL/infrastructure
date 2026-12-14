@@ -21,8 +21,8 @@ mn56_social_content_provision_topics() {
   local -a topic_names
   # user.profile.events is already provisioned by the base stack.
   topics=$(jq -er '
-    [.plannedTopics[].name | select(. == "social.relationship.events" or . == "content.catalog.events")] |
-    unique | if length == 2 then .[] else error("Missing MN56 Social/Content topic contract") end
+    [.plannedTopics[].name | select(. == "social.relationship.events" or . == "content.catalog.events" or . == "content.preference.events")] |
+    unique | if length == 3 then .[] else error("Missing MN56 Social/Content topic contract") end
   ' config/kafka/topic-contracts.json) || return
   mapfile -t topic_names <<<"$topics"
   for topic in "${topic_names[@]}"; do
