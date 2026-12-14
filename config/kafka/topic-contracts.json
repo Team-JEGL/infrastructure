@@ -109,6 +109,22 @@
       }
     },
     {
+      "name": "title.award.events",
+      "status": "producer-implemented",
+      "producer": "reward-service",
+      "eventTypes": [
+        "title.award.granted.v1"
+      ],
+      "consumers": [],
+      "decision": "D-V41-45",
+      "envelope": {
+        "source": "/reward-service",
+        "dataschema": "urn:team-jegl:contracts:reward-service:event:title.award.granted.v1",
+        "subject": "title-award/<awardId>",
+        "partitionkey": "<awardId>"
+      }
+    },
+    {
       "nameEnv": "NOTIFICATION_DELIVERY_TOPIC",
       "status": "producer-configured",
       "producer": "notification-service",
