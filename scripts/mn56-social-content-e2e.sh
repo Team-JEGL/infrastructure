@@ -272,8 +272,10 @@ mn56_sc_content() {
   search=(-G --data-urlencode "query=$title" --data-urlencode 'categoryKey=movie')
   mn56_sc_content_api "$sc_work/reader.header" GET contents 200 "${search[@]}" |
     jq -e --arg id "$content" 'all(.items[]; .contentId != $id)' >/dev/null
-  e2e_wait 'Content registration published' mn56_sc_published content_db outbox_event "partition_key='$content'"
-  filter=".type == \"content.catalog.item-registered.v1\" and .data.contentId == \"$content\""
+  e2e_wait 'Content registration published' mn56_sc_published content_db outbox_event \
+    "partition_key='$content' AND payload::jsonb->>'type'='content.catalog.item-registered.v2'
+      AND payload::jsonb->'data'->'version'='1'::jsonb"
+  filter=".type == \"content.catalog.item-registered.v2\" and .data.version == 1 and .data.contentId == \"$content\""
   event=$(mn56_sc_audit content.catalog.events "$content" "$filter" 1)
   echo 'PASS BFF Content: submission, idempotent API retry, pending owner read, unrelated reader 404 and Kafka registration event'
   mn56_sc_lease_republish content_db outbox_event content.catalog.events "$content" "$event"
@@ -296,8 +298,9 @@ mn56_sc_content() {
     "${json[@]}" -H "Idempotency-Key: $key" --data-binary '{"decision":"APPROVE"}' | jq -cS .) == \
     "$(jq -cS . <<<"$response")" ]]
   e2e_wait 'Content approval published' mn56_sc_published content_db outbox_event \
-    "partition_key='$content' AND payload::jsonb->>'type'='content.catalog.item-approved.v1'"
-  filter=".type == \"content.catalog.item-approved.v1\" and .data.contentId == \"$content\" and .data.reviewedBy.id == \"$sc_target\""
+    "partition_key='$content' AND payload::jsonb->>'type'='content.catalog.item-approved.v2'
+      AND payload::jsonb->'data'->'version'='2'::jsonb"
+  filter=".type == \"content.catalog.item-approved.v2\" and .data.version == 2 and .data.contentId == \"$content\" and .data.reviewedBy.id == \"$sc_target\""
   mn56_sc_audit content.catalog.events "$content" "$filter" 1 >/dev/null
   mn56_sc_content_api "$sc_work/reader.header" GET "contents/$content" 200 |
     jq -e --arg id "$content" --arg title "$title" '
