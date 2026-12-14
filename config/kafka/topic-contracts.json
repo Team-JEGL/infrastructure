@@ -86,8 +86,8 @@
     },
     {
       "name": "badge.award.events",
-      "status": "consumer-implemented",
-      "producer": null,
+      "status": "producer-implemented",
+      "producer": "reward-service",
       "eventTypes": [
         "badge.award.granted.v1"
       ],
@@ -97,9 +97,13 @@
           "groupEnv": "NOTIFICATION_CONSUMER_GROUP",
           "groupSuffix": ".web",
           "deadLetter": "notification"
+        },
+        {
+          "service": "user-service",
+          "group": "user-service-badge",
+          "deadLetter": "user-badge"
         }
       ],
-      "plannedProducer": "reward-service",
       "phase": "E3-04",
       "envelope": {
         "source": "/badge-service",
@@ -243,14 +247,16 @@
     },
     {
       "name": "content.preference.events",
-      "status": "candidate",
+      "status": "draft",
       "phases": [
         "E4"
       ],
       "eventTypes": [
-        "content.rating.changed.v1",
-        "content.ranking.changed.v1",
-        "content.collection.changed.v1"
+        "content.preference.like-added.v1",
+        "content.preference.like-removed.v1",
+        "content.preference.review-created.v1",
+        "content.preference.review-updated.v1",
+        "content.preference.review-deleted.v1"
       ]
     },
     {
@@ -404,6 +410,11 @@
       "id": "user-growth-level",
       "status": "hardcoded",
       "name": "reward.level.events.user-service.dlt"
+    },
+    {
+      "id": "user-badge",
+      "status": "hardcoded",
+      "name": "badge.award.events.user-service.dlt"
     }
   ],
   "proposedDeadLetterNaming": {
