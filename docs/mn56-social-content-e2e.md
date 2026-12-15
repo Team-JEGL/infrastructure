@@ -4,7 +4,7 @@
 
 ## 실행 조건
 
-- `scripts/mn56-social-content-revisions.tsv`에 고정한 서비스 리비전으로 실행합니다. Auth #18, Web BFF #5, Social #3, Content #5의 병합 커밋이 반영되어 있습니다.
+- `scripts/mn56-social-content-revisions.tsv`에 고정한 서비스 리비전으로 실행합니다. Auth #18, Web BFF #5, Social #3, Content #7의 병합 커밋이 반영되어 있습니다.
 - MN56의 승인된 로컬 Docker Unix 소켓과 준비된 빌드 환경을 사용합니다. 새 JAR 출력 경로와 아직 존재하지 않는 전용 `STATE`를 사용합니다. 기존 개발·운영 스택의 state와 볼륨은 공유하지 않습니다.
 - [MN56 Test Guard와 Janitor](mn56-test-guard.md)를 적용합니다. 기존 테스트 세트가 종료된 뒤 한 세트만 실행합니다. 테스트 전용 JAR·DB 설정·OAuth 키·토큰은 Git에 추가하지 않습니다.
 
