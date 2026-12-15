@@ -192,5 +192,17 @@ check 'topic-contracts.json registers exactly the vendored relationship v2 types
 check 'E2E states follow-requested.v2 and block-deleted.v2 are not observed' \
   grep -q 'follow-requested.v2 and block-deleted.v2: not observed' scripts/mn56-social-content-e2e.sh
 
+# Content registration is deliberately replayed by the lease test.
+topic=content.catalog.events
+content_versions() { mn56_sc_versions "$topic" "$rel" contentId '1 2'; }
+registered=$(jq -cn --arg key "$rel" '{id:"reg",partitionkey:$key,data:{contentId:$key,version:1}}')
+approved=$(jq -c '.id="approval" | .data.version=2' <<<"$registered")
+load "0:$rel:$registered" "0:$rel:$registered" "0:$rel:$approved"
+check 'Content replay retains versions 1 2' content_versions
+load "0:$rel:$registered" "0:$rel:$approved" "0:$rel:$(jq -c '.id="other"' <<<"$approved")"
+refuse 'Content duplicate approval version fails' 1 'versions: \[1 2 2\]' content_versions
+load "0:$rel:$registered" "0:$rel:$approved" "0:$rel:$(jq -c '.id="extra" | .data.version=3' <<<"$approved")"
+refuse 'Content unexpected version fails' 1 'versions: \[1 2 3\]' content_versions
+
 if (( failures > 0 )); then printf '%s check(s) failed.\n' "$failures"; exit 1; fi
-echo 'All Social event checks passed.'
+echo 'All Social and Content event checks passed.'
