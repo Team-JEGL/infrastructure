@@ -59,7 +59,7 @@ jobs:
         run: |
           shellcheck -x scripts/backend-smoke.sh scripts/resource-{build,fixtures,stack}.sh scripts/mn56-test-*.sh \
             scripts/mn56-auth-e2e.sh scripts/mn56-e2e-compose*.sh scripts/mn56-totp-retry-check.sh \
-            scripts/mn56-social-content-*.sh scripts/mn56-social-events-check.sh
+            scripts/mn56-social-content-{e2e,fixtures,stack}.sh scripts/mn56-social-events-check.sh
       - name: Check the test environment guard offline
         run: bash scripts/mn56-test-guard-check.sh
       - name: Check the MN56 E2E Compose model keeps the Guard override offline
