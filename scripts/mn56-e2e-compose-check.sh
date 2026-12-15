@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016 # Single-quoted snippets run in child shells on purpose.
+# Offline regression checks for the MN56 E2E runner's Compose model. Needs the
+# docker compose CLI for "compose config" only: no daemon, no containers.
+#
+# The Kafka recovery case (backend-smoke-e2e.sh) restarts Kafka with
+# resource-stack.sh start, i.e. "compose up -d --no-deps kafka" on the
+# runner's compose array. Whatever that array renders is what Kafka is
+# recreated with, so the rendered model must keep the Test Guard owner labels
+# and memswap_limit that mn56-stack.sh start gave it.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+export MN56_TEST_OFFLINE=1 MN56_TEST_LOCK="$work/test.lock" MN56_TEST_CONFIG="$work/none.env" XDG_CONFIG_HOME="$work"
+unset DOCKER_CONTEXT COMPOSE_ENV_FILES COMPOSE_PROFILES
+# shellcheck source=scripts/resource-stack.sh
+source scripts/resource-stack.sh
+# shellcheck source=scripts/mn56-e2e-compose.sh
+source scripts/mn56-e2e-compose.sh
+failures=0
+check() {
+  local name=$1
+  shift
+  if "$@"; then printf 'PASS %s\n' "$name"; else printf 'FAIL %s\n' "$name"; failures=$((failures + 1)); fi
+}
+jqe() { jq -e "$@" >/dev/null; }
+
+# Labels and limits every recreated Kafka must carry (guard_override_json).
+guard_labels='["jegl.boot","jegl.created","jegl.mode","jegl.owner.pid","jegl.owner.pidstart","jegl.owner.run","jegl.state","jegl.test","jegl.ttl"]'
+kafka_guarded() { # CONFIG_JSON STATE
+  jq -e --argjson want "$guard_labels" --arg state "$2" '.services.kafka as $k
+    | ($k.labels | keys | map(select(startswith("jegl."))) | sort) == $want
+    and $k.labels["jegl.test"] == "true" and $k.labels["jegl.state"] == $state
+    and $k.labels["jegl.owner.run"] == "check-run"
+    and ($k.mem_limit | tonumber) > 0
+    and ($k.memswap_limit | tonumber) == ($k.mem_limit | tonumber) + 64 * 1048576' <<<"$1" >/dev/null
+}
+
+# variant NAME [social-content-mode] [interface]
+variant() {
+  local name=$1 mode=${2:-} interface=${3:-} state rc config
+  state=$work/$name
+  mkdir -m 700 "$state" "$state/data"
+  echo abcdefghijklmnopqrstuv >"$state/kafka-id"
+  [[ -z $mode ]] || echo "$mode" >"$state/social-content-mode"
+  [[ -z $interface ]] || mkdir "$state/interface"
+  local project=mn56-test-11111111-2222-3333-4444-55555555555${#name}
+  mn56_ports 0
+
+  # Before start: no Guard override. The runner refuses instead of
+  # rendering (and later recreating Kafka from) an unlabelled model.
+  rc=0
+  mn56_e2e_compose "$state" "$project" 0 2>/dev/null || rc=$?
+  check "[$name] runner refuses a state without jegl-guard.yaml (rc $rc)" test "$rc" = 2
+  # The array built so far is the model mn56-stack.sh start hands to
+  # guard_begin, and the one the runner used before this fix (#18-#21):
+  # Kafka rendered from it has no owner labels and no memswap_limit.
+  config=$("${compose[@]}" config --format json kafka)
+  check "[$name] the unguarded model is detected (Kafka without jegl.* or memswap_limit)" \
+    jqe '.services.kafka | (.labels // {} | has("jegl.test") | not) and .memswap_limit == null' <<<"$config"
+  # Write the override the same way guard_begin does.
+  "${compose[@]}" config --format json |
+    MN56_TEST_SWAP_MIB=64 guard_override_json check-run 4242 77 2026-12-12T00:00:00Z 7200 long "$state" boot-1 \
+    >"$state/jegl-guard.yaml"
+
+  mn56_e2e_compose "$state" "$project" 0
+  check "[$name] Guard override is the last compose file" test "${compose[-1]}" = "$state/jegl-guard.yaml"
+  config=$("${compose[@]}" config --format json)
+  check "[$name] Kafka keeps the jegl.* owner labels after start kafka" kafka_guarded "$config" "$state"
+  check "[$name] every service is labelled and swap-limited" jqe '
+    all(.services[]; .labels["jegl.test"] == "true" and (.memswap_limit | tonumber) == (.mem_limit | tonumber) + 64 * 1048576)' \
+    <<<"$config"
+  if [[ -n $mode ]]; then
+    check "[$name] Social and Content are in the guarded model" jqe \
+      '.services["social-service"].labels["jegl.test"] == "true" and .services["content-service"].labels["jegl.test"] == "true"' <<<"$config"
+  fi
+  if [[ -n $interface ]]; then
+    check "[$name] integration-interface is in the guarded model" jqe \
+      '.services["integration-interface"].labels["jegl.test"] == "true"' <<<"$config"
+  fi
+  # The model "start kafka" renders for the single service it recreates.
+  config=$("${compose[@]}" config --format json kafka)
+  check "[$name] compose config kafka (the restart's model) is guarded" kafka_guarded "$config" "$state"
+}
+
+if ! docker compose version >/dev/null 2>&1; then
+  echo 'docker compose CLI is required for these checks.' >&2
+  exit 2
+fi
+variant core
+variant social user
+variant iface '' interface
+variant social-iface admin interface
+
+# The runner and the recovery step use this model, not a private array.
+check 'mn56-auth-e2e.sh builds compose only through mn56_e2e_compose' bash -c \
+  'grep -q "^mn56_e2e_compose " scripts/mn56-auth-e2e.sh && ! grep -qE "^ *compose(\\+)?=\\(" scripts/mn56-auth-e2e.sh'
+# The literal line of resource-stack.sh start.
+restart_line='timeout 45 "${compose[@]}" up -d --no-deps "$service"'
+check 'Kafka recovery restarts through the shared start helper' bash -c \
+  'grep -qx "  start kafka" scripts/backend-smoke-e2e.sh && grep -qF -- "$1" scripts/resource-stack.sh' _ "$restart_line"
+
+if (( failures > 0 )); then printf '%s check(s) failed.\n' "$failures"; exit 1; fi
+echo 'All MN56 E2E compose checks passed.'

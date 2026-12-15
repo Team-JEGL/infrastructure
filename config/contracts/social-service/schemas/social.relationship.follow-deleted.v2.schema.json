@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:team-jegl:contracts:social-service:event:social.relationship.follow-deleted.v2",
+  "title": "social.relationship.follow-deleted.v2 — 팔로우·요청 해제",
+  "description": "팔로우(ACTIVE) 또는 대기 요청(REQUESTED)이 사라졌다. reason BLOCKED는 차단에 따른 해제이며 causationid(= block-created 이벤트 id)가 필수다. reason BLOCKED 이벤트로는 관계의 어느 쪽 사용자에게도 알림을 보내지 않는다. 차단 사실을 상대에게 통지하지 않기 위해서다(D-V41-16). 같은 팔로워→대상 쌍은 다시 팔로우해도 같은 relationshipId를 쓴다. 한 쌍의 이벤트는 같은 파티션 키를 쓰며 최초 발행 순서를 보장한다. 같은 id의 중복은 늦게 도착할 수 있다(D-V41-25).",
+  "x-topic": "social.relationship.events",
+  "x-producer": "social-service",
+  "x-consumers": [
+    "user-service (FOLLOWERS 공개 범위 조회 모델, E1-01)",
+    "notification-service (E2, 계획. reason BLOCKED는 알림을 만들지 않고 건너뛴다, D-V41-16)"
+  ],
+  "x-partition-key": "/data/relationshipId",
+  "x-envelope-note": "cloudevent-envelope 1.1.0은 platform-common 변경 요청(PLATFORM_COMMON_CHANGES.md). 1.0.0은 source /social-service·/content-service를 거부한다",
+  "allOf": [
+    {
+      "$ref": "urn:team-jegl:contracts:platform-common:schema:cloudevent-envelope:1.1.0"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "social.relationship.follow-deleted.v2"
+    },
+    "source": {
+      "const": "/social-service"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^relationship/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "dataschema": {
+      "const": "urn:team-jegl:contracts:social-service:event:social.relationship.follow-deleted.v2"
+    },
+    "data": {
+      "$ref": "#/$defs/data"
+    }
+  },
+  "$defs": {
+    "data": {
+      "type": "object",
+      "required": [
+        "relationshipId",
+        "followerId",
+        "followeeId",
+        "previousState",
+        "reason",
+        "deletedAt",
+        "version"
+      ],
+      "properties": {
+        "relationshipId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "followerId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "followeeId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "previousState": {
+          "enum": [
+            "REQUESTED",
+            "ACTIVE"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "UNFOLLOWED",
+            "REQUEST_CANCELLED",
+            "REQUEST_REJECTED",
+            "REMOVED_BY_FOLLOWEE",
+            "BLOCKED"
+          ]
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/instant"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "relationshipId별로 상태가 변경될 때마다 단조 증가하는 버전(E1-D09)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "uuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "instant": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    }
+  },
+  "if": {
+    "properties": {
+      "data": {
+        "properties": {
+          "reason": {
+            "const": "BLOCKED"
+          }
+        }
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "causationid"
+    ]
+  }
+}
