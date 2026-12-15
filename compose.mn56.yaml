@@ -20,7 +20,7 @@ services:
     ports: ["127.0.0.1:${MN56_PORT_18085:-18085}:8080"]
   # Preserve an armed delivery briefly in tmpfs while forwarding to the actual BFF.
   backchannel-relay:
-    image: eclipse-temurin:25-jre-noble@sha256:04c0a4b8142d7076cdf29a1620086935887ecb45568a24fb881234863a94ef7a
+    image: eclipse-temurin:25-jre-noble@sha256:22979b66470fe2b26bfe2716793388ddcc131cc6965772f1d0383c8154138fdd
     command: [java, -Xmx32m, -cp, /fixtures, Mn56BackchannelRelay]
     volumes:
       - type: bind

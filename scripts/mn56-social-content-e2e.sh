@@ -170,9 +170,8 @@ mn56_sc_all_published() {
   [[ $(e2e_sql "$1" -c "SELECT count(*) || ':' || count(published_at) FROM $2 WHERE partition_key='$3'") == "$4:$4" ]]
 }
 
-# Social relationship events are v2 (social-service #3, ai-team contracts
-# common-platform/e1-v0.1.0): the v1 data fields plus a required data.version,
-# one counter per relationshipId or blockId shared by every event type of that
+# Social and Content v2 events require data.version, one counter per
+# relationshipId, blockId or contentId shared by every event type of that
 # entity. The distinct CloudEvents of the entity, in its single partition and
 # offset order (mn56_sc_entity_events), must carry exactly the versions
 # VERSIONS, and each data[FIELD] must be the key.
@@ -182,7 +181,7 @@ mn56_sc_versions() {
   observed=$(jq -r --arg key "$key" --arg field "$field" '
     if all(.[]; .event.data[$field] == $key and (.event.data.version | type) == "number") then
       [.[].event.data.version | tostring] | join(" ")
-    else error("relationship event without its key or a numeric data.version") end' <<<"$events") || return
+    else error("event without its key or a numeric data.version") end' <<<"$events") || return
   if [[ $observed != "$expected" ]]; then
     printf '%s %s versions: [%s], expected [%s]\n' "$topic" "$key" "$observed" "$expected" >&2
     return 1
@@ -404,9 +403,12 @@ mn56_sc_content() {
   search=(-G --data-urlencode "query=$title" --data-urlencode 'categoryKey=movie')
   mn56_sc_content_api "$sc_work/reader.header" GET contents 200 "${search[@]}" |
     jq -e --arg id "$content" 'all(.items[]; .contentId != $id)' >/dev/null
-  e2e_wait 'Content registration published' mn56_sc_published content_db outbox_event "partition_key='$content'"
-  filter=".type == \"content.catalog.item-registered.v1\" and .data.contentId == \"$content\""
+  e2e_wait 'Content registration published' mn56_sc_published content_db outbox_event \
+    "partition_key='$content' AND payload::jsonb->>'type'='content.catalog.item-registered.v2'
+      AND payload::jsonb->'data'->'version'='1'::jsonb"
+  filter=".type == \"content.catalog.item-registered.v2\" and .data.version == 1 and .data.contentId == \"$content\""
   event=$(mn56_sc_audit content.catalog.events "$content" "$filter")
+  mn56_sc_versions content.catalog.events "$content" contentId '1'
   echo 'PASS BFF Content: submission, idempotent API retry, pending owner read, unrelated reader 404 and Kafka registration event'
   mn56_sc_lease_republish content_db outbox_event content.catalog.events "$content" "$event"
 
@@ -428,9 +430,11 @@ mn56_sc_content() {
     "${json[@]}" -H "Idempotency-Key: $key" --data-binary '{"decision":"APPROVE"}' | jq -cS .) == \
     "$(jq -cS . <<<"$response")" ]]
   e2e_wait 'Content approval published' mn56_sc_published content_db outbox_event \
-    "partition_key='$content' AND payload::jsonb->>'type'='content.catalog.item-approved.v1'"
-  filter=".type == \"content.catalog.item-approved.v1\" and .data.contentId == \"$content\" and .data.reviewedBy.id == \"$sc_target\""
+    "partition_key='$content' AND payload::jsonb->>'type'='content.catalog.item-approved.v2'
+      AND payload::jsonb->'data'->'version'='2'::jsonb"
+  filter=".type == \"content.catalog.item-approved.v2\" and .data.version == 2 and .data.contentId == \"$content\" and .data.reviewedBy.id == \"$sc_target\""
   mn56_sc_audit content.catalog.events "$content" "$filter" >/dev/null
+  mn56_sc_versions content.catalog.events "$content" contentId '1 2'
   mn56_sc_content_api "$sc_work/reader.header" GET "contents/$content" 200 |
     jq -e --arg id "$content" --arg title "$title" '
       .contentId == $id and .title == $title and .reviewStatus == "APPROVED" and .version == 2' >/dev/null
