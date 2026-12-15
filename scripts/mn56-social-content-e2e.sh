@@ -269,7 +269,7 @@ mn56_sc_relationships() {
   echo 'PASS BFF Social: follow, unfollow, refollow, block, queries, repeated writes and causally linked v2 Kafka events'
   echo 'PASS Social v2 data.version: relationshipId 1 -> 2 -> 3 -> 4 and blockId 1, one partition per key, offset order'
   echo 'PASS Social v2 events match the ai-team JSON Schemas (follow-created, follow-deleted, block-created)'
-  echo 'INFO social.relationship follow-requested.v2 and block-deleted.v2: outside this Kafka audit (unblock occurs later in the review scenario)'
+  echo 'INFO social.relationship follow-requested.v2 and block-deleted.v2: not observed in this Kafka audit (unblock occurs later in the review scenario)'
   mn56_sc_lease_republish social_db relationship_outbox "$prefix.events" "$follow" "$follow_event"
 }
 
