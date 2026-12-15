@@ -49,3 +49,28 @@ PROPERTIES
 done
 # The PostgreSQL container reads this through a bind mount. The host state root is 0700.
 chmod 0444 social-content.sql
+
+# Only Content holds the private key. Auth fetches the public half over the fixture network.
+node <<'JS'
+const { generateKeyPairSync } = require('node:crypto');
+const fs = require('node:fs');
+const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwk = key => ({ ...key.export({ format: 'jwk' }), kid: 'svc-content', alg: 'RS256', use: 'sig' });
+fs.writeFileSync('oauth-client/content.json', JSON.stringify({ keys: [jwk(publicKey)] }));
+fs.appendFileSync('content-service/application.properties',
+  'content.social.client-secret=' + JSON.stringify(jwk(privateKey)) + '\n');
+JS
+chmod 0644 oauth-client/content.json
+cat >>auth-service/application.properties <<'PROPERTIES'
+auth.oauth.clients[2].id=svc-content
+auth.oauth.clients[2].jwks-uri=http://oauth-client-jwks/content.json
+auth.oauth.clients[2].service-scopes=social.relationship.internal:read
+PROPERTIES
+cat >>content-service/application.properties <<'PROPERTIES'
+content.social.base-url=http://social-service:8080
+content.social.token-url=https://auth-service:8443/oauth2/token
+content.social.client-id=svc-content
+content.social.budget-ms=500
+content.social.max-concurrent=32
+content.review.padding-ms=750
+PROPERTIES
