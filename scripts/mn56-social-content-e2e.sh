@@ -219,6 +219,7 @@ mn56_sc_relationships() {
     jq -e --arg id "$follow" '.relationshipId == $id and .state == "ACTIVE"' >/dev/null
   mn56_sc_bff_api GET "me/relationships/$account" 200 |
     jq -e --arg target "$account" '.userId == $target and .outgoing == "ACTIVE" and .blocking == false' >/dev/null
+  echo 'PASS second follow PUT: HTTP 200, same relationship'
   # Unfollow, then follow again: the pair keeps its relationshipId, so the
   # entity version goes created 1 -> deleted 2 -> created 3 (block deletes it: 4).
   mn56_sc_bff_api DELETE "me/following/$account" 204 >/dev/null
@@ -268,7 +269,7 @@ mn56_sc_relationships() {
   echo 'PASS BFF Social: follow, unfollow, refollow, block, queries, repeated writes and causally linked v2 Kafka events'
   echo 'PASS Social v2 data.version: relationshipId 1 -> 2 -> 3 -> 4 and blockId 1, one partition per key, offset order'
   echo 'PASS Social v2 events match the ai-team JSON Schemas (follow-created, follow-deleted, block-created)'
-  echo 'INFO social.relationship follow-requested.v2 and block-deleted.v2: not observed (not produced by this flow)'
+  echo 'INFO social.relationship follow-requested.v2 and block-deleted.v2: outside this Kafka audit (unblock occurs later in the review scenario)'
   mn56_sc_lease_republish social_db relationship_outbox "$prefix.events" "$follow" "$follow_event"
 }
 
@@ -325,7 +326,7 @@ mn56_sc_admin_token() {
   verifier=$(openssl rand -hex 32)
   challenge=$(printf '%s' "$verifier" | openssl dgst -sha256 -binary | openssl base64 -A | tr '/+' '_-' | tr -d '=')
   authorize=(-G "$issuer/oauth2/authorize" --data response_type=code --data client_id=web-bff
-    --data-urlencode "redirect_uri=$redirect" --data-urlencode 'scope=openid content.review:manage content.category:manage'
+    --data-urlencode "redirect_uri=$redirect" --data-urlencode 'scope=openid content.review:manage content.category:manage content.catalog:read content.catalog:write social.relationship:read social.relationship:write'
     --data "code_challenge=$challenge" --data code_challenge_method=S256 --data state=mn56-content-review)
   [[ $(auth_call -c "$sc_work/admin.cookies" -o /dev/null -w '%{http_code}' "${authorize[@]}") == 302 ]]
   mn56_sc_password_login "$sc_work/admin.cookies" "$sc_email" "$sc_work/target.password"
@@ -379,6 +380,77 @@ mn56_sc_content_api() {
   cat "$sc_work/content-body.json"
 }
 
+mn56_sc_social_api() {
+  local header=$1 method=$2 path=$3 expected=$4 status
+  status=$(curl "${curl_args[@]}" -H "@$header" -X "$method" -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:${MN56_PORT_18087:?missing guarded Social port}/api/v1/me/$path") || return
+  if [[ $status != "$expected" ]]; then
+    printf 'Social %s %s: HTTP %s, expected %s\n' "$method" "$path" "$status" "$expected" >&2
+    return 1
+  fi
+}
+
+mn56_sc_review_visible() {
+  local header=$1 id=$2 expected=$3 detail
+  detail=$(mn56_sc_content_api "$header" GET "$reviews/$id" "$expected") || return
+  if [[ $expected == 200 ]]; then
+    jq -e --arg id "$id" '.reviewId == $id' <<<"$detail" >/dev/null || return
+  fi
+  mn56_sc_content_api "$header" GET "$reviews" 200 |
+    jq -e --arg id "$id" --arg status "$expected" '
+      (.items | type == "array") and (any(.items[]; .reviewId == $id) == ($status == "200"))' >/dev/null
+}
+
+mn56_sc_reviews() {
+  local reviews="contents/$1/reviews" alice="$sc_work/reader.header" bob="$sc_work/admin.header"
+  local restricted public blocker target
+  local -a json=(-H 'Content-Type: application/json')
+  # Bob blocked Alice in the earlier BFF flow. Unblocking does not restore a follow.
+  mn56_sc_social_api "$bob" DELETE "blocks/$account" 204
+  restricted=$(mn56_sc_content_api "$alice" POST "$reviews" 201 "${json[@]}" \
+    --data '{"body":"MN56 followers","visibility":"FOLLOWERS"}' |
+    jq -er --arg id "$account" 'select(.author.id == $id and .visibility == "FOLLOWERS").reviewId')
+  public=$(mn56_sc_content_api "$bob" POST "$reviews" 201 "${json[@]}" \
+    --data '{"body":"MN56 public","visibility":"PUBLIC"}' |
+    jq -er --arg id "$sc_target" 'select(.author.id == $id and .visibility == "PUBLIC").reviewId')
+  [[ $restricted =~ $sc_uuid7 && $public =~ $sc_uuid7 ]]
+  mn56_sc_review_visible "$alice" "$public" 200
+  mn56_sc_review_visible "$bob" "$restricted" 404
+  mn56_sc_content_api /dev/null GET "$reviews/$restricted" 401 >/dev/null
+  mn56_sc_content_api /dev/null GET "$reviews" 401 >/dev/null
+  mn56_sc_social_api "$bob" PUT "following/$account" 200
+  mn56_sc_review_visible "$bob" "$restricted" 200
+  mn56_sc_social_api "$bob" DELETE "following/$account" 204
+  mn56_sc_review_visible "$bob" "$restricted" 404
+  echo 'PASS FOLLOWERS detail and list: anonymous, non-follower, follower, unfollow'
+
+  for blocker in "$alice" "$bob"; do
+    target=$sc_target
+    if [[ $blocker == "$bob" ]]; then target=$account; fi
+    mn56_sc_social_api "$bob" PUT "following/$account" 200
+    mn56_sc_review_visible "$bob" "$restricted" 200
+    mn56_sc_social_api "$blocker" PUT "blocks/$target" 200
+    mn56_sc_review_visible "$bob" "$restricted" 404
+    mn56_sc_review_visible "$alice" "$public" 404
+    mn56_sc_social_api "$blocker" DELETE "blocks/$target" 204
+    mn56_sc_review_visible "$alice" "$public" 200
+    mn56_sc_review_visible "$bob" "$restricted" 404
+  done
+  echo 'PASS both block directions and unblock without restoring follow'
+
+  mn56_sc_social_api "$bob" PUT "following/$account" 200
+  mn56_sc_review_visible "$bob" "$restricted" 200
+  timeout 45 "${compose[@]}" stop social-service
+  mn56_sc_review_visible "$bob" "$restricted" 404
+  mn56_sc_review_visible "$alice" "$public" 404
+  mn56_sc_review_visible "$alice" "$restricted" 200
+  timeout 45 "${compose[@]}" start social-service
+  e2e_wait 'Social recovery' mn56_sc_social_api "$bob" GET following 200
+  mn56_sc_review_visible "$bob" "$restricted" 200
+  mn56_sc_review_visible "$alice" "$public" 200
+  echo 'PASS Social outage: fail closed for others, author retained, recovery'
+}
+
 mn56_sc_content() {
   local content response event key title body filter
   local -a json=(-H 'Content-Type: application/json') search
@@ -398,7 +470,7 @@ mn56_sc_content() {
   mn56_sc_bff_api POST auth/logout 200 >/dev/null
   jq -er '"Authorization: Bearer " + .access_token' "$work/rotated.json" >"$sc_work/reader.header"
   mn56_sc_content_api "$sc_work/reader.header" GET "contents/$content" 404 >/dev/null
-  # BFF #5 relays catalog writes and detail reads. Search uses the user's
+  # BFF #7 relays catalog writes and detail reads. Search uses the user's
   # delegated catalog scope against the Content collection endpoint.
   search=(-G --data-urlencode "query=$title" --data-urlencode 'categoryKey=movie')
   mn56_sc_content_api "$sc_work/reader.header" GET contents 200 "${search[@]}" |
@@ -442,6 +514,7 @@ mn56_sc_content() {
     jq -e --arg id "$content" --arg title "$title" '
       any(.items[]; .contentId == $id and .title == $title and .reviewStatus == "APPROVED")' >/dev/null
   echo 'PASS Content: real Auth ADMIN+MFA approval, idempotent API retry, Kafka approval event, public search and detail read'
+  mn56_sc_reviews "$content"
 }
 
 mn56_social_content_e2e() {
