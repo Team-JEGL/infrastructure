@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:team-jegl:contracts:social-service:event:social.relationship.follow-requested.v2",
+  "title": "social.relationship.follow-requested.v2 — 팔로우 요청됨",
+  "description": "대상의 팔로우 승인 설정(Q-07)에 따라 요청(REQUESTED)이 생겼다. 같은 팔로워→대상 쌍은 다시 팔로우해도 같은 relationshipId를 쓴다. 한 쌍의 이벤트는 같은 파티션 키를 쓰며 최초 발행 순서를 보장한다. 같은 id의 중복은 늦게 도착할 수 있다(D-V41-25).",
+  "x-topic": "social.relationship.events",
+  "x-producer": "social-service",
+  "x-consumers": [
+    "notification-service (E2, 계획)"
+  ],
+  "x-partition-key": "/data/relationshipId",
+  "x-pending-decision": [
+    "Q-07"
+  ],
+  "x-envelope-note": "cloudevent-envelope 1.1.0은 platform-common 변경 요청(PLATFORM_COMMON_CHANGES.md). 1.0.0은 source /social-service·/content-service를 거부한다",
+  "allOf": [
+    {
+      "$ref": "urn:team-jegl:contracts:platform-common:schema:cloudevent-envelope:1.1.0"
+    }
+  ],
+  "properties": {
+    "type": {
+      "const": "social.relationship.follow-requested.v2"
+    },
+    "source": {
+      "const": "/social-service"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^relationship/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "dataschema": {
+      "const": "urn:team-jegl:contracts:social-service:event:social.relationship.follow-requested.v2"
+    },
+    "data": {
+      "$ref": "#/$defs/data"
+    }
+  },
+  "$defs": {
+    "data": {
+      "type": "object",
+      "required": [
+        "relationshipId",
+        "followerId",
+        "followeeId",
+        "requestedAt",
+        "version"
+      ],
+      "properties": {
+        "relationshipId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "followerId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "followeeId": {
+          "$ref": "#/$defs/uuidV7"
+        },
+        "requestedAt": {
+          "$ref": "#/$defs/instant"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "relationshipId별로 상태가 변경될 때마다 단조 증가하는 버전(E1-D09)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "uuidV7": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "instant": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    }
+  }
+}
