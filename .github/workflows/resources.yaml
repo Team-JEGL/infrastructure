@@ -12,6 +12,12 @@ on:
       - 'scripts/postgres-init.sh'
       - 'scripts/resource-*'
       - 'scripts/backend-smoke*'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/resources.yaml'
+      - 'scripts/resource-*'
+      - 'scripts/backend-smoke*'
   workflow_dispatch:
 
 permissions:
@@ -29,6 +35,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
       - name: Lint
         run: shellcheck scripts/resource-*.sh
       - name: Build pinned D1 revisions
@@ -53,6 +62,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
       - name: Lint
         run: shellcheck -x scripts/backend-smoke.sh scripts/resource-{build,fixtures,stack}.sh scripts/mn56-test-*.sh
       - name: Check the test environment guard offline
