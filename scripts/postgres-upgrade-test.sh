@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set +x
 set -euo pipefail
 umask 077
 
@@ -21,8 +22,14 @@ trap 'exit 130' INT TERM
 
 start() {
   local id
+  # Generate the bootstrap password inside the container.
+  # shellcheck disable=SC2016
   id=$(timeout 180 docker create --network none --name "pg-${work##*/}-${#containers[@]}" \
-    -e POSTGRES_HOST_AUTH_METHOD=trust "$1")
+    -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 "$1" bash -ec '
+      POSTGRES_PASSWORD=$(cat /proc/sys/kernel/random/uuid)
+      export POSTGRES_PASSWORD
+      exec docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1
+    ')
   containers+=("$id")
   docker start "$id" >/dev/null
 }
@@ -42,6 +49,35 @@ ready() {
   done
   echo "Startup failed for $2" >&2
   exit 1
+}
+
+# Send secrets only over stdin. psql encrypts the password before ALTER ROLE.
+set_login() {
+  printf '%s\n' "$2" "$2" | run "$1" psql -Xq -v ON_ERROR_STOP=1 -U postgres \
+    -d fixture -c '\password app_login' 2>/dev/null ||
+    { echo 'Failed to set disposable password' >&2; exit 1; }
+}
+
+tcp_login() {
+  printf '%s\n' "$2" | run "$1" sh -ec '
+    read -r PGPASSWORD
+    export PGPASSWORD LC_ALL=C
+    exec psql -XqAtw "host=127.0.0.1 user=app_login dbname=fixture require_auth=scram-sha-256 connect_timeout=5" \
+      -c "SELECT current_user"
+  '
+}
+
+verify_auth() {
+  local login
+  login=$(tcp_login "$1" "$2")
+  [[ $login == app_login ]] || exit 1
+  if tcp_login "$1" "$3" > /dev/null 2>rejection; then
+    echo 'Unexpected login with wrong password' >&2
+    exit 1
+  fi
+  grep -Fq 'password authentication failed for user "app_login"' rejection ||
+    { echo 'Expected password rejection' >&2; exit 1; }
+  echo "Verified TCP SCRAM login and password rejection on ${1:0:12}"
 }
 
 verify() {
@@ -96,6 +132,10 @@ INSERT INTO app.items VALUES (2,'sample'), (1,'한글');
 GRANT USAGE ON SCHEMA app TO app_reader;
 GRANT SELECT ON app.items TO app_reader;
 SQL
+old_password=$(cat /proc/sys/kernel/random/uuid)
+new_password=$(cat /proc/sys/kernel/random/uuid)
+set_login "$old" "$old_password"
+verify_auth "$old" "$old_password" "$new_password"
 verify "$old"
 run "$old" pg_dumpall -U postgres --roles-only --no-role-passwords >roles.sql
 run "$old" pg_dump -U postgres -Fc fixture >fixture.dump
@@ -110,11 +150,15 @@ sha256sum -c SHA256SUMS
 grep -Fxq "CREATE ROLE postgres;" roles.sql
 sed '/^CREATE ROLE postgres;$/d' roles.sql | sql "$new" postgres postgres
 run "$new" pg_restore -U postgres --exit-on-error --create -d postgres <fixture.dump
+sql "$new" postgres fixture -c "SELECT rolpassword IS NULL FROM pg_authid WHERE rolname='app_login'" | grep -qx t
+set_login "$new" "$new_password"
+verify_auth "$new" "$new_password" "$old_password"
 verify "$new"
 
 docker stop "$new" >/dev/null
 docker start "$old" >/dev/null
 ready "$old" 180007
+verify_auth "$old" "$old_password" "$new_password"
 verify "$old"
 sql "$old" postgres fixture -c "SET ROLE app_owner; INSERT INTO app.items VALUES (3,'resumed')"
 echo 'PostgreSQL 18.7 -> 19.0 restore and 18.7 rollback passed.'
