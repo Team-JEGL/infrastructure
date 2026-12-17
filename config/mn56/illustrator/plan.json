@@ -1,0 +1,12 @@
+{
+  "provider": "fal.ai",
+  "base": "FLUX.2 [dev]",
+  "adapter": "LoRA",
+  "version": "styles/first/v0001",
+  "dataset_sha256": null,
+  "weights_sha256": null,
+  "training_endpoint": null,
+  "queue_enabled": false,
+  "budget_cents": 0,
+  "approved": false
+}

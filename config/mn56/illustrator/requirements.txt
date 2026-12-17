@@ -1,0 +1,5 @@
+botocore==1.45.2
+jmespath==1.1.0
+python-dateutil==4.0.0
+tzdata==2026.6
+urllib3==2.8.1

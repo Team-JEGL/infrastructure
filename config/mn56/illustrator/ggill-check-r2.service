@@ -1,0 +1,27 @@
+[Unit]
+Description=Manual Illustrator r2 connectivity check
+
+[Service]
+Type=oneshot
+User=ggill
+Group=ggill
+EnvironmentFile=/etc/ggyaal-illustrator/env
+UnsetEnvironment=FAL_KEY
+ExecStart=/opt/ggill-check/venv/bin/python -IB /opt/ggill-check/verify.py r2
+TimeoutStartSec=75
+Restart=no
+StandardError=null
+StandardOutput=journal
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SocketBindDeny=any
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
