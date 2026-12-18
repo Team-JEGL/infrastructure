@@ -1,0 +1,151 @@
+"""All paths, identities, privileged operations and system commands are simulated."""
+import contextlib
+import os
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import admin
+
+
+class AdminTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.base = root / "ggill-check"
+        self.system = root / "system"
+        self.system.mkdir()
+        self.run = root / "run"
+        self.enterContext(patch.multiple(admin, BASE=self.base, SYSTEM=self.system, RUN=self.run))
+        self.user = SimpleNamespace(pw_uid=987, pw_gid=986, pw_name="ggill",
+                                    pw_shell="/usr/sbin/nologin")
+        self.accounts = [self.user]
+        self.enterContext(patch("pwd.getpwnam", return_value=self.user))
+        self.enterContext(patch("pwd.getpwuid", return_value=self.user))
+        self.enterContext(patch("pwd.getpwall", return_value=self.accounts))
+        self.enterContext(patch("grp.getgrnam", return_value=SimpleNamespace(gr_gid=986)))
+        self.enterContext(patch("os.getgrouplist", return_value=[986]))
+        self.enterContext(patch("os.chown"))
+        self.enterContext(patch.object(Path, "chmod"))
+        self.enterContext(patch.object(admin, "run", side_effect=self.fake_command))
+        self.fault = None
+
+    def fake_command(self, *args):
+        if args[:2] == ("systemctl", "show"):
+            unit = args[-1]
+            return {"LoadState": "loaded" if (self.system / unit).exists() else "not-found",
+                    "ActiveState": "inactive", "FragmentPath": str(self.base / unit),
+                    "UnitFileState": "linked", "DropInPaths": ""}[args[3]]
+        if self.fault and self.fault in args:
+            raise RuntimeError
+        return ""
+
+    def test_identity_before_changes(self):
+        self.assertEqual(admin.identity(), (987, 986))
+        for field, value in (("pw_uid", 0), ("pw_gid", 0), ("pw_shell", "/bin/sh")):
+            with patch.object(self.user, field, value), self.assertRaises(RuntimeError):
+                admin.install()
+        with patch("os.getgrouplist", return_value=[986, 0]), self.assertRaises(RuntimeError):
+            admin.install()
+        self.accounts.append(SimpleNamespace(pw_uid=987, pw_name="alias"))
+        with self.assertRaises(RuntimeError):
+            admin.install()
+        self.assertFalse(self.base.exists())
+
+    def test_failures_and_retry(self):
+        for fault in ("venv", "install", "check", "verify", "daemon-reload"):
+            self.fault = fault
+            with self.assertRaises(RuntimeError):
+                admin.install()
+            stage = self.base.resolve()
+            with self.assertRaises(RuntimeError):
+                admin.install()
+            self.fault = None
+            admin.rollback()
+            self.assertTrue(stage.is_dir())
+            self.assertFalse(os.path.lexists(self.base))
+            self.assertFalse(list(self.system.iterdir()))
+        admin.install()
+        with self.assertRaises(RuntimeError):
+            admin.rollback()
+
+    def test_copy_state_and_validation_failures(self):
+        for target in ("shutil.copyfile", "os.chown", "admin.validate"):
+            with patch(target, side_effect=OSError), self.assertRaises(OSError):
+                admin.install()
+            admin.rollback()
+            self.assertFalse(os.path.lexists(self.base))
+            self.assertFalse(list(self.system.iterdir()))
+
+    def test_partial_links_and_existing_assets(self):
+        original = admin.link
+        for name in admin.UNITS.values():
+            def fail(source, dest):
+                if dest.name == name:
+                    raise OSError
+                original(source, dest)
+            with patch.object(admin, "link", side_effect=fail), self.assertRaises(OSError):
+                admin.install()
+            admin.rollback()
+        foreign = self.system / name
+        foreign.write_text("existing")
+        with self.assertRaises(RuntimeError):
+            admin.install()
+        self.assertEqual(foreign.read_text(), "existing")
+        self.base.mkdir()
+        with self.assertRaises(OSError):
+            admin.rollback()
+        self.assertTrue(self.base.is_dir())
+
+    def test_rollback_refuses_replaced_link(self):
+        self.fault = "daemon-reload"
+        with self.assertRaises(RuntimeError):
+            admin.install()
+        dest = self.system / admin.UNITS["recover"]
+        dest.unlink()
+        dest.write_text("foreign")
+        with self.assertRaises(RuntimeError):
+            admin.rollback()
+        self.assertEqual(dest.read_text(), "foreign")
+        self.assertEqual(len(list(self.system.iterdir())), 3)
+
+    def test_allowlist_and_cleanup(self):
+        admin.install()
+        expected = {"fal": {"FAL_KEY"}, "r2": {"R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID",
+                                               "R2_SECRET_ACCESS_KEY", "R2_BUCKET"}}
+        original = self.fake_command
+        for command, unit in admin.UNITS.items():
+            kind = "fal" if command == "fal" else "r2"
+            text = (self.system / unit).read_text()
+            self.assertEqual([s for s in text.splitlines() if s.startswith("EnvironmentFile=")],
+                             [f"EnvironmentFile=/run/ggill-check/{kind}.env"])
+            observed = []
+
+            def start(*args):
+                if args[:2] == ("systemctl", "start"):
+                    self.assertEqual(args[-1], unit)
+                    fields = (self.run / (kind + ".env")).read_text().splitlines()
+                    observed.append({field.split("=")[0] for field in fields})
+                    raise RuntimeError
+                return original(*args)
+
+            with (patch.object(admin, "run", side_effect=start),
+                  patch.object(admin, "identity", return_value=(os.getuid(), os.getgid())),
+                  patch("sys.stdin.isatty", return_value=True),
+                  patch("getpass.getpass", return_value="synthetic"),
+                  patch("sys.argv", ["admin.py", command, "--free-confirmed"])):
+                if kind == "r2":
+                    with patch("sys.argv", ["admin.py", command]), self.assertRaises(RuntimeError):
+                        admin.check(command)
+                with self.assertRaises(RuntimeError):
+                    admin.check(command)
+                self.assertEqual(observed, [expected[kind]])
+                self.assertFalse(self.run.exists())
+            for bad in ("", "a\nOTHER=b", "a\r", "a\\", "a b"):
+                with self.assertRaises(RuntimeError):
+                    admin.environment(kind, lambda _: bad)
+
+
+if __name__ == "__main__":
+    unittest.main()
