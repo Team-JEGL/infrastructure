@@ -2,10 +2,14 @@
 
 관리자 본인만 MN56에서 실행한다. 에이전트에 sudo나 키를 제공하지 않는다.
 PR #35의 검토한 최신 커밋을 관리자 전용 깨끗한 체크아웃에 준비한다.
-저장소 루트에서 아래 순서로 Bash 블록을 하나씩 실행한다. 첫 블록의 SHA는 PR의 전체 HEAD로 교체한다.
+저장소 루트에서 아래 1~3단계의 조건에 따라 Bash 블록을 하나씩 실행한다. 첫 블록의 SHA는 PR의 전체 HEAD로 교체한다.
 실패하면 중단하고 기존 계정·권한·파일을 수정하거나 부분 설치를 덮어쓰지 않는다.
 
 ## 1. 사전 점검 및 최초 설치
+
+requirements.txt는 Python 3.14에서 검증한 wheel 5개의 버전과 SHA-256을 고정한다.
+각 해시는 공식 PyPI의 해당 버전 배포 메타데이터와 실제 wheel을 대조했다.
+해시 불일치 시 설치를 중단한다. 검사를 해제하거나 다른 배포 파일로 대체하지 않는다.
 
 환경 파일은 stat으로 메타데이터만 검사한다. 기존 ggill 계정과 설정은 그대로 둔다.
 
@@ -33,7 +37,7 @@ for unit in "${units[@]}"; do
 done
 sudo mkdir -m 755 "$base"
 sudo python3 -I -m venv "$base/venv"
-sudo "$base/venv/bin/python" -I -m pip --isolated install --only-binary=:all: --no-deps -r requirements.txt
+sudo "$base/venv/bin/python" -I -m pip --isolated install --require-hashes --only-binary=:all: --no-deps -r requirements.txt
 sudo "$base/venv/bin/python" -I -m pip check
 sudo install -m 644 verify.py plan.json "$base/"
 sudo mkdir -p "$base/styles/first/v0001"/{dataset,manifest,adapter}
@@ -96,7 +100,18 @@ oneshot 종료까지 기다리는 위 명령의 결과만 전달한다. 설치�
 plan.json은 비활성 계획이다. 향후 권리 확인한 데이터셋과 해시, 호환 학습 엔드포인트,
 승인과 예산을 확정하기 전 제출하지 않는다. 버전마다 새 디렉터리를 사용하고 manifest에
 기반 모델, 데이터 해시, 설정, 산출물 해시를 기록한다. 원본과 가중치는 Git에 넣지 않는다.
-테스트는 일반 사용자 임시 venv에서 requirements.txt 설치 후 `python -B test_checks.py`로 실행한다.
+
+## 개발자용 오프라인 검사 (관리자 설치 절차와 별도)
+
+일반 사용자 오프라인 검사는 이 디렉터리에서 새 임시 venv를 활성화하고
+`WHEELHOUSE`에 검증한 wheel 5개가 있는 디렉터리 경로를 지정한 뒤 실행한다.
+
+```bash
+python -I -m pip --isolated install --no-index --find-links="$WHEELHOUSE" --require-hashes --only-binary=:all: --no-deps -r requirements.txt
+python -I -m pip check
+python -B test_checks.py
+```
+
 기본값 검사는 큐 비활성, 예산 0, 미승인, 학습 엔드포인트 미지정만 확인한다.
 verify.py는 plan.json을 읽지 않는다. 별도 오프라인 검사는 합성 환경과 HTTPS 전송 대역으로
 실제 CLI 진입점을 실행한다. fal 조회와 R2 점검의 요청 대상·순서를 검사하고 train과 generate는
