@@ -1,0 +1,278 @@
+"""Administrator-only installer and manual checks. No common environment file."""
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import hashlib
+import json
+import secrets
+import socket
+import stat
+import struct
+import getpass
+import grp
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import warnings
+
+BASE = Path("/opt/ggill-check")
+SYSTEM = Path("/etc/systemd/system")
+RUN = Path("/run/ggill-check")
+SOURCE = Path(__file__).resolve().parent
+FIELDS = {
+    "fal": ("FAL_KEY",),
+    "r2": ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"),
+}
+UNITS = {name: f"ggill-check-{name}.service" for name in ("fal", "r2", "recover")}
+
+
+def require(condition):
+    if not condition:
+        raise RuntimeError
+
+
+def identity():
+    user = pwd.getpwnam("ggill")
+    uid, gid = user.pw_uid, user.pw_gid
+    require(uid > 0 and gid > 0 and user.pw_shell == "/usr/sbin/nologin")
+    require(grp.getgrnam("ggill").gr_gid == gid and os.getgrouplist("ggill", gid) == [gid])
+    require(pwd.getpwuid(uid).pw_name == "ggill")
+    require([p.pw_name for p in pwd.getpwall() if p.pw_uid == uid] == ["ggill"])
+    return uid, gid
+
+
+def run(*args):
+    return subprocess.run(args, check=True, timeout=180, stderr=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def prop(unit, name):
+    return run("systemctl", "show", "-p", name, "--value", unit)
+
+
+def validate(unit):
+    require(prop(unit, "FragmentPath") in (str(BASE / unit), str((BASE / unit).resolve())))
+    require(not prop(unit, "DropInPaths") and prop(unit, "UnitFileState") == "linked")
+    require(prop(unit, "LoadState") == "loaded")
+
+
+def link(source, dest):
+    dest.symlink_to(source)
+
+
+def install():
+    identity()
+    require(not os.path.lexists(BASE))
+    for unit in UNITS.values():
+        require(not os.path.lexists(SYSTEM / unit) and prop(unit, "LoadState") == "not-found")
+    # A private staging directory is never reused, even after a power loss.
+    stage = Path(tempfile.mkdtemp(prefix=".ggill-stage-", dir=BASE.parent))
+    (stage / ".installing").touch(exist_ok=False)
+    link(stage, BASE)
+    python = stage / "venv/bin/python"
+    run("/usr/bin/python3", "-I", "-m", "venv", stage / "venv")
+    run(python, "-I", "-m", "pip", "--isolated", "install", "--require-hashes",
+        "--only-binary=:all:", "--no-deps", "-r", SOURCE / "requirements.txt")
+    run(python, "-I", "-m", "pip", "check")
+    for name in ("verify.py", "plan.json", *UNITS.values()):
+        shutil.copyfile(SOURCE / name, stage / name)
+    for name in ("dataset", "manifest", "adapter"):
+        (stage / "styles/first/v0001" / name).mkdir(parents=True)
+    state = stage / "state"
+    state.mkdir(mode=0o700)
+    (state / "ledger").mkdir(mode=0o700)
+    stage.chmod(0o755)
+    run("systemd-analyze", "verify", *(stage / unit for unit in UNITS.values()))
+    for unit in UNITS.values():
+        link(stage / unit, SYSTEM / unit)
+    run("systemctl", "daemon-reload")
+    for unit in UNITS.values():
+        validate(unit)
+    (stage / ".installing").unlink()
+
+
+def rollback():
+    # Only detach links into this incomplete release. Never remove a release tree.
+    stage = BASE.readlink()
+    require(stage.parent == BASE.parent and re.fullmatch(r"\.ggill-stage-[a-z0-9_]{8}", stage.name))
+    require(not stage.is_symlink() and stage.is_dir() and stage.stat().st_uid == os.geteuid())
+    marker = stage / ".installing"
+    require(marker.is_file() and not marker.is_symlink() and marker.stat().st_uid == os.geteuid())
+    links = []
+    for unit in UNITS.values():
+        dest = SYSTEM / unit
+        if os.path.lexists(dest):
+            require(dest.is_symlink() and dest.readlink() == stage / unit)
+            require(prop(unit, "ActiveState") in ("inactive", "failed"))
+            links.append(dest)
+    for dest in links:
+        dest.unlink()
+    run("systemctl", "daemon-reload")
+    BASE.unlink()
+
+
+def environment(kind, read):
+    values = {}
+    for name in FIELDS[kind]:
+        value = read(name + ": ")
+        require(re.fullmatch(r"[A-Za-z0-9._:/+=-]+", value))
+        values[name] = value
+    return values
+
+
+ROOT = (0, 0)
+
+
+def trusted(info, mode):
+    require((info.st_uid, info.st_gid) == ROOT and info.st_mode == mode)
+
+
+def read_record(path):
+    info = path.lstat()
+    trusted(info, stat.S_IFREG | 0o600)
+    require(info.st_nlink == 1 and 0 < info.st_size <= 512)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        current = os.fstat(f.fileno())
+        require(current == info)
+        return f.read(513)
+
+
+def save(path, data):
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def state_directory():
+    stage = BASE.readlink()
+    require(stage.parent == BASE.parent and re.fullmatch(r"\.ggill-stage-[a-z0-9_]{8}", stage.name))
+    link_info = BASE.lstat()
+    require(stat.S_ISLNK(link_info.st_mode) and (link_info.st_uid, link_info.st_gid) == ROOT)
+    require(link_info.st_nlink == 1)
+    trusted(stage.lstat(), stat.S_IFDIR | 0o755)
+    state = stage / "state"
+    ledger = state / "ledger"
+    for directory in (state, ledger):
+        trusted(directory.lstat(), stat.S_IFDIR | 0o700)
+    return state
+
+
+def issue(command, scope):
+    # An intent is not proof of remote creation or continued ownership.
+    state = state_directory()
+    ledger = state / "ledger"
+    pending = state / "pending.json"
+    if command == "r2":
+        require(not os.path.lexists(pending))
+        token, payload = secrets.token_hex(24), secrets.token_bytes(32)
+        ticket = dict(scope=scope, id=token, sha256=hashlib.sha256(payload).hexdigest())
+        data = json.dumps(ticket, sort_keys=True).encode()
+        save(ledger / token, hashlib.sha256(data).digest())
+        save(pending, data)
+        return dict(ticket, payload=payload.hex())
+    require(command == "recover")
+    data = read_record(pending)
+    ticket = json.loads(data)
+    require(set(ticket) == {"id", "scope", "sha256"} and ticket["scope"] == scope)
+    token = ticket["id"]
+    require(re.fullmatch("[a-f0-9]{48}", token) and re.fullmatch("[a-f0-9]{64}", ticket["sha256"]))
+    require(not os.path.lexists(ledger / (token + ".closed")))
+    require(read_record(ledger / token) == hashlib.sha256(data).digest())
+    # Consume before authorizing even one GET. No replay after an ambiguous failure.
+    save(ledger / (token + ".used"), b"used")
+    return ticket
+
+
+def serve(peer, command, unit, uid, gid, scope):
+    peer.settimeout(15)
+    pid, user, group = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require((user, group) == (uid, gid) and pid > 0)
+    require(peer.recv(256) == f"{command} {scope}".encode())
+    require(prop(unit, "MainPID") == str(pid))
+    ticket = issue(command, scope)
+    peer.sendall(json.dumps(ticket).encode())
+    steps = [b"GET signed"] if command == "recover" else [
+        b"PUT signed", b"GET signed", b"GET query", b"GET anonymous"]
+    for index, step in enumerate(steps):
+        require(peer.recv(256) == step)
+        if command == "r2" and index == 1:
+            # The pinned client advances only after PUT 200. This is local evidence only.
+            save(state_directory() / "ledger" / (ticket["id"] + ".ack"), b"put-200")
+        peer.sendall(b"allow " + step)
+
+
+def authorize(command, unit, uid, gid, nonce, scope):
+    # Abstract sockets disappear with the administrator. Never persist a grant.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            listener.settimeout(15)
+            listener.bind("\0ggill-" + nonce)
+            listener.listen(1)
+            started = pool.submit(run, "systemctl", "start", unit)
+            peer, _ = listener.accept()
+            with peer:
+                serve(peer, command, unit, uid, gid, scope)
+        started.result()
+
+
+def check(command):
+    uid, gid = identity()
+    require(BASE.is_symlink() and not os.path.lexists(BASE / ".installing"))
+    unit = UNITS[command]
+    validate(unit)
+    kind = "fal" if command == "fal" else "r2"
+    if kind == "r2":
+        require(sys.argv[2:] == ["--free-confirmed"])
+        state_directory()
+    require(prop(unit, "ActiveState") in ("inactive", "failed"))
+    require(sys.stdin.isatty())
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    values = environment(kind, getpass.getpass)
+    if kind == "r2":
+        challenge = secrets.token_hex(4)
+        require(input(f"Free quota and exclusive writer confirmed for {command}? {challenge}: ") == challenge)
+        nonce = secrets.token_hex(32)
+        scope = hashlib.sha256(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode()).hexdigest()
+        values["GGILL_SESSION"] = nonce
+    RUN.mkdir(mode=0o700)
+    target = RUN / (kind + ".env")
+    try:
+        with target.open("x") as out:
+            for name, value in values.items():
+                out.write(f"{name}={value}\n")
+        if kind == "fal":
+            run("systemctl", "start", unit)
+        else:
+            authorize(command, unit, uid, gid, nonce, scope)
+    finally:
+        target.unlink(missing_ok=True)
+        RUN.rmdir()
+
+
+if __name__ == "__main__":
+    try:
+        require(os.geteuid() == 0 and Path("/sys/class/dmi/id/product_name").read_text().strip() == "MN56")
+        lock = os.open(BASE.parent, os.O_DIRECTORY)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        command = sys.argv[1]
+        os.umask(0o022 if command == "install" else 0o077)
+        if command == "install":
+            install()
+        elif command == "rollback":
+            rollback()
+        else:
+            check(command)
+    except BaseException:
+        print("FAIL")
+        sys.exit(1)
+    print("PASS")
