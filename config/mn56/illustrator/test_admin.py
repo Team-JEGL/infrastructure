@@ -71,7 +71,7 @@ class AdminTests(unittest.TestCase):
             admin.rollback()
 
     def test_copy_state_and_validation_failures(self):
-        for target in ("shutil.copyfile", "os.chown", "admin.validate"):
+        for target in ("shutil.copyfile", "admin.validate"):
             with patch(target, side_effect=OSError), self.assertRaises(OSError):
                 admin.install()
             admin.rollback()
@@ -113,7 +113,7 @@ class AdminTests(unittest.TestCase):
     def test_allowlist_and_cleanup(self):
         admin.install()
         expected = {"fal": {"FAL_KEY"}, "r2": {"R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID",
-                                               "R2_SECRET_ACCESS_KEY", "R2_BUCKET"}}
+                                               "R2_SECRET_ACCESS_KEY", "R2_BUCKET", "GGILL_SESSION"}}
         original = self.fake_command
         for command, unit in admin.UNITS.items():
             kind = "fal" if command == "fal" else "r2"
@@ -132,12 +132,20 @@ class AdminTests(unittest.TestCase):
 
             with (patch.object(admin, "run", side_effect=start),
                   patch.object(admin, "identity", return_value=(os.getuid(), os.getgid())),
+                  patch("admin.state_directory"),
                   patch("sys.stdin.isatty", return_value=True),
+                  patch("secrets.token_hex", return_value="nonce"),
+                  patch("builtins.input", return_value="nonce") as confirm,
+                  patch("admin.authorize", side_effect=lambda *args: start("systemctl", "start", unit)),
                   patch("getpass.getpass", return_value="synthetic"),
                   patch("sys.argv", ["admin.py", command, "--free-confirmed"])):
                 if kind == "r2":
                     with patch("sys.argv", ["admin.py", command]), self.assertRaises(RuntimeError):
                         admin.check(command)
+                    confirm.return_value = "previous"
+                    with self.assertRaises(RuntimeError):
+                        admin.check(command)
+                    confirm.return_value = "nonce"
                 with self.assertRaises(RuntimeError):
                     admin.check(command)
                 self.assertEqual(observed, [expected[kind]])

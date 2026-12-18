@@ -1,13 +1,12 @@
 """Manual connectivity checks only. Never log request data."""
-import fcntl
+import socket
+import struct
 import hashlib
 import json
-from pathlib import Path
 import http.client
 import logging
 import os
 import re
-import secrets
 import sys
 from urllib.parse import urlsplit
 
@@ -30,14 +29,6 @@ def fal():
     return get_status(host, path, {"Authorization": "Key " + key}) == 200
 
 
-def sync_directory(directory):
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def r2(recover=False):
     from botocore.credentials import Credentials
 
@@ -51,43 +42,34 @@ def r2(recover=False):
         return False
     creds = Credentials(os.environ["R2_ACCESS_KEY_ID"], os.environ["R2_SECRET_ACCESS_KEY"])
     host = account + ".r2.cloudflarestorage.com"
-    # The R2 units share a private, persistent working directory.
-    lock = os.open(".", os.O_DIRECTORY)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return probe(recover, account, bucket, creds, host)
-    finally:
-        os.close(lock)
+    nonce = os.environ["GGILL_SESSION"]
+    if not re.fullmatch("[0-9a-f]{64}", nonce):
+        return False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as gate:
+        gate.settimeout(10)
+        gate.connect("\0ggill-" + nonce)
+        peer = struct.unpack("3i", gate.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if peer[1] != 0:
+            return False
+        scope = hashlib.sha256(f"{account}/{bucket}".encode()).hexdigest()
+        mode = "recover" if recover else "r2"
+        gate.sendall(f"{mode} {scope}".encode())
+        ticket = json.loads(gate.recv(1024))
+        return probe(gate, ticket, recover, bucket, creds, host)
 
 
-def probe(recover, account, bucket, creds, host):
+def probe(gate, ticket, recover, bucket, creds, host):
     from botocore.auth import S3SigV4Auth, S3SigV4QueryAuth
     from botocore.awsrequest import AWSRequest
 
-    record = Path("pending.json")
-    scope = hashlib.sha256(f"{account}/{bucket}".encode()).hexdigest()
-    if recover:
-        if record.is_symlink() or not record.is_file():
+    token, digest = ticket["id"], ticket["sha256"]
+    if not re.fullmatch("[0-9a-f]{48}", token) or not re.fullmatch("[0-9a-f]{64}", digest):
+        return False
+    if not recover:
+        payload = bytes.fromhex(ticket["payload"])
+        if len(payload) != 32 or hashlib.sha256(payload).hexdigest() != digest:
             return False
-        saved = json.loads(record.read_bytes())
-        token, digest = saved["id"], saved["sha256"]
-        if (saved["scope"] != scope or not re.fullmatch("[0-9a-f]{48}", token)
-                or not re.fullmatch("[0-9a-f]{64}", digest)):
-            return False
-    else:
-        token = secrets.token_hex(24)
-        payload = secrets.token_bytes(32)
-        digest = hashlib.sha256(payload).hexdigest()
-        with record.open("x") as out:
-            json.dump(dict(scope=scope, id=token, sha256=digest), out)
-            out.flush()
-            os.fsync(out.fileno())
-        sync_directory(record.parent)
     path = f"/{bucket}/ggyaal-illustrator/probes/{token}"
-
-    def clear():
-        record.unlink()
-        sync_directory(record.parent)
 
     def request(method, mode="signed"):
         put = method == "PUT"
@@ -101,6 +83,11 @@ def probe(recover, account, bucket, creds, host):
         query = urlsplit(req.url).query
         conn = http.client.HTTPSConnection(host, timeout=5)
         try:
+            # A fresh response from the live administrator is required for every send.
+            step = f"{method} {mode}".encode()
+            gate.sendall(step)
+            if gate.recv(64) != b"allow " + step:
+                raise RuntimeError
             conn.request(method, path + ("?" + query if query else ""),
                          body=req.body, headers=dict(req.headers))
             resp = conn.getresponse()
@@ -112,28 +99,13 @@ def probe(recover, account, bucket, creds, host):
         finally:
             conn.close()
 
-    def cleanup():
-        if request("GET") != (200, True) or request("DELETE")[0] != 204:
-            raise RuntimeError
-        clear()
-
     if recover:
-        cleanup()
-        return True
-    status = request("PUT")[0]
-    if status == 412:
-        clear()
+        return request("GET") == (200, True)
+    if request("PUT")[0] != 200:
         return False
-    if status != 200:
-        return False
-    try:
-        read = request("GET")
-        signed = request("GET", "query")
-        denied = request("GET", "anonymous")[0] in (401, 403)
-    finally:
-        # Never delete an object whose current bytes cannot be confirmed.
-        cleanup()
-    return read == signed == (200, True) and denied
+    return (request("GET") == (200, True)
+            and request("GET", "query") == (200, True)
+            and request("GET", "anonymous")[0] in (401, 403))
 
 
 if __name__ == "__main__":
