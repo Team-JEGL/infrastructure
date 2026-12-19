@@ -105,3 +105,18 @@ class Starlit(unittest.TestCase):
             z.writestr("x", b"x"*200000)
         with self.assertRaises(ValueError):
             s.archive(buf.getvalue(), {"x"})
+
+    def test_forged_deflate_size(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("x", b"a" * 65536)
+        blob = bytearray(buf.getvalue())
+        central = blob.index(b"PK\x01\x02")
+        # Both headers and the prefix CRC agree, but the stream expands to 64 KiB.
+        for offset in (14, central + 16):
+            struct.pack_into("<I", blob, offset, zlib.crc32(b"a"))
+        for offset in (22, central + 24):
+            struct.pack_into("<I", blob, offset, 1)
+        with s.archive(blob, {"x"}) as z:
+            with self.assertRaises(ValueError):
+                s.read_member(z, blob, "x")

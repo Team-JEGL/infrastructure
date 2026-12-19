@@ -47,6 +47,26 @@ def archive(data, expected):
     return z
 
 
+def read_member(z, data, name):
+    info = z.getinfo(name)
+    # Let zipfile check the local name and overlapping entries without reading
+    # the payload. ZipExtFile.read() can inflate before trimming to file_size.
+    with z.open(info):
+        name_len, extra_len = struct.unpack_from("<HH", data, info.header_offset + 26)
+        start = info.header_offset + 30 + name_len + extra_len
+    packed = memoryview(data)[start:start + info.compress_size]
+    require(len(packed) == info.compress_size)
+    if info.compress_type == zipfile.ZIP_STORED:
+        require(len(packed) == info.file_size)
+        raw = bytes(packed)
+    else:
+        dec = zlib.decompressobj(-zlib.MAX_WBITS)
+        raw = dec.decompress(packed, info.file_size + 1)
+        require(dec.eof and not dec.unused_data and not dec.unconsumed_tail)
+    require(len(raw) == info.file_size and zlib.crc32(raw) == info.CRC)
+    return raw
+
+
 def pixels(data):
     # Restricted to the delivered 8-bit RGB, non-interlaced PNG layout.
     require(data[:8] == b"\x89PNG\r\n\x1a\n")
@@ -73,13 +93,13 @@ def pixels(data):
 
 def inventory(starter, data):
     with archive(starter, STARTER) as s, archive(data, PAIRS) as z:
-        meta = json.loads(s.read("Ggyaal_Illustrator/manifest.json").decode())
+        meta = json.loads(read_member(s, starter, "Ggyaal_Illustrator/manifest.json").decode())
         require(meta["sha256"] == digest(data) and len(meta["images"]) == len(IDS))
         trigger = meta["trigger"]
         require(re.fullmatch(r"[\w-]{1,64}", trigger, re.ASCII))
         rows, seen, captions = [], set(), set()
         for i, item in zip(IDS, meta["images"]):
-            png, txt = z.read(i+".png"), z.read(i+".txt")
+            png, txt = read_member(z, data, i+".png"), read_member(z, data, i+".txt")
             size, fingerprint = pixels(png)
             caption = txt.decode().strip()
             require(item["id"] == i and item["size"] == size and item["sha256"] == digest(png))
