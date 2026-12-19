@@ -55,7 +55,18 @@ def prop(unit, name):
 
 
 def validate(unit):
-    require(prop(unit, "FragmentPath") in (str(BASE / unit), str((BASE / unit).resolve())))
+    # systemd may report the link itself. Bind all spellings to this release.
+    require(unit in UNITS.values() and BASE.is_symlink())
+    stage = BASE.readlink()
+    require(stage.parent == BASE.parent and re.fullmatch(r"\.ggill-stage-[a-z0-9_]{8}", stage.name))
+    target, dest = stage / unit, SYSTEM / unit
+    for path, kind in ((stage, stat.S_ISDIR), (target, stat.S_ISREG)):
+        info = path.lstat()
+        require(kind(info.st_mode) and info.st_uid == ROOT[0] and not info.st_mode & 0o022)
+    require(dest.is_symlink() and dest.readlink() == target)
+    fragment = prop(unit, "FragmentPath")
+    require(fragment in (str(BASE / unit), str(target), str(dest)))
+    require(dest.samefile(target) and Path(fragment).samefile(target))
     require(not prop(unit, "DropInPaths") and prop(unit, "UnitFileState") == "linked")
     require(prop(unit, "LoadState") == "loaded")
 
