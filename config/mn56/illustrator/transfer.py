@@ -1,11 +1,8 @@
-"""Uninstalled worker primitives. No CLI, environment lookup or automatic retries."""
+"""Manual worker primitives. No CLI, environment lookup or automatic retries."""
 import http.client
 import json
 import re
 from urllib.parse import urlsplit
-
-from botocore.auth import S3SigV4Auth, S3SigV4QueryAuth
-from botocore.awsrequest import AWSRequest
 
 from starlit import digest, require
 
@@ -41,6 +38,8 @@ class Storage:
         self.permit = permit
 
     def signed(self, name, data=None, share=False):
+        from botocore.auth import S3SigV4Auth, S3SigV4QueryAuth
+        from botocore.awsrequest import AWSRequest
         require(re.fullmatch(r"dataset/24\.zip|adapter/model\.safetensors|manifest/result\.json|preview/first\.png", name))
         put = data is not None
         require(not (share and put))
@@ -58,6 +57,10 @@ class Storage:
                               1024 if body is not None else len(data))
         require(digest(result) == digest(data))
         return digest(data)
+
+
+class Pending(ValueError):
+    """The provider accepted the request but has no result yet."""
 
 
 class Queue:
@@ -80,8 +83,10 @@ class Queue:
         # fal queue lookups use owner/app only, even for /lora.
         path = "/".join(endpoint.split("/")[:2]) + "/requests/" + request_id
         status = self.call(path + "/status")
-        require(status["request_id"] == request_id and status["status"] == "COMPLETED"
-                and not status.get("error"))
+        require(status["request_id"] == request_id and not status.get("error"))
+        if status["status"] in ("IN_QUEUE", "IN_PROGRESS"):
+            raise Pending
+        require(status["status"] == "COMPLETED")
         return self.call(path)
 
     def download(self, file, limit):

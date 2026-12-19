@@ -66,7 +66,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(payload["steps"], 1000)
         self.assertIn(DATA + "?X-Amz-", payload["image_data_url"])
         self.assertIn("X-Amz-Expires=900", payload["image_data_url"])
-        self.runbook.archive(self.starter, self.data)
+        self.runbook.archive()
         with self.assertRaises(ValueError):
             self.runbook.submit(True)
         self.assertEqual(len(self.posts), 1)

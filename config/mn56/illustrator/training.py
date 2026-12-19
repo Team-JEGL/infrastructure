@@ -1,4 +1,4 @@
-"""Single-version coordinator contracts. No installed entry point or live grants."""
+"""Single-version operations shared by the administrator and isolated worker."""
 import json
 import re
 import struct
@@ -11,9 +11,9 @@ from transfer import GENERATE, MAX_MODEL, TRAIN
 
 DATA = "dataset/24.zip"
 MODEL = "adapter/model.safetensors"
-CHECKS = {"install", "fal", "r2", "rights", "visual_review", "metadata",
+CHECKS = {"install", "fal", "r2", "visual_review", "metadata",
           "private_bucket", "exclusive_writer", "free_storage_and_requests",
-          "reviewed_and_merged", "provider_transfer"}
+          "reviewed_and_merged"}
 
 
 class Ledger:
@@ -88,7 +88,7 @@ class Run:
         hashes = [meta["starter_sha256"], meta["dataset_sha256"]]
         require(hashes == reviewed_hashes and set(checks) == CHECKS
                 and all(value is True for value in checks.values()))
-        scope = dict(hashes=hashes, target=self.storage.scope)
+        scope = dict(hashes=hashes, target=self.storage.scope, trigger=meta["trigger"])
         require(self.confirm("upload", scope.copy()) is True)
         self.ledger.record("upload.intent", scope)
         require(self.storage.store(DATA, dataset) == hashes[1])
@@ -101,6 +101,7 @@ class Run:
 
     def submit(self, generation=False):
         scope = self.scope()
+        del scope["trigger"]
         if generation:
             operation, endpoint, name = "generate", GENERATE, MODEL
             receipt = self.ledger.read("archive.receipt")
@@ -129,10 +130,9 @@ class Run:
         require(re.fullmatch("[a-zA-Z0-9_-]{1,128}", request_id))
         self.ledger.record(operation + ".receipt", request_id)
 
-    def archive(self, starter, dataset):
+    def archive(self):
         scope = self.scope()
-        require(scope["hashes"] == [digest(starter), digest(dataset)])
-        trigger = inventory(starter, dataset)["trigger"]
+        trigger = scope["trigger"]
         request_id = self.ledger.read("train.receipt")
         result = self.queue.result(TRAIN, request_id)
         weights = self.queue.download(result["diffusers_lora_file"], MAX_MODEL)
