@@ -29,6 +29,8 @@ class AdminTests(unittest.TestCase):
         self.enterContext(patch("os.chown"))
         self.enterContext(patch.object(Path, "chmod"))
         self.enterContext(patch.object(admin, "run", side_effect=self.fake_command))
+        self.enterContext(patch.object(admin, "ROOT", (os.getuid(), os.getgid())))
+        self.addCleanup(os.umask, os.umask(0o022))  # Match the install entry point.
         self.fault = None
 
     def fake_command(self, *args):
@@ -40,6 +42,70 @@ class AdminTests(unittest.TestCase):
         if self.fault and self.fault in args:
             raise RuntimeError
         return ""
+
+    def test_system_fragment_and_retry(self):
+        original = admin.prop
+
+        def show(unit, key):
+            return str(self.system / unit) if key == "FragmentPath" else original(unit, key)
+
+        with patch.object(admin, "prop", side_effect=show):
+            self.fault = "daemon-reload"
+            with self.assertRaises(RuntimeError):
+                admin.install()
+            stage = self.base.readlink()
+            with patch.object(admin, "prop", return_value="active"), self.assertRaises(RuntimeError):
+                admin.rollback()
+            self.assertEqual(len(list(self.system.iterdir())), 3)
+            with self.assertRaises(RuntimeError):
+                admin.rollback()
+            self.assertTrue(self.base.is_symlink())
+            self.fault = None
+            admin.rollback()
+            self.assertTrue((stage / "state/ledger").is_dir())
+            self.assertTrue((stage / ".installing").exists())
+            admin.install()
+            self.assertNotEqual(stage, self.base.readlink())
+            self.assertFalse((self.base / ".installing").exists())
+
+    def test_fragment_bound_to_direct_stage_link(self):
+        admin.install()
+        unit = admin.UNITS["fal"]
+        dest = self.system / unit
+        target = dest.readlink()
+        alias = self.system / "alias"
+        alias.symlink_to(target)
+        original = admin.prop
+        values = {"FragmentPath": str(target)}
+
+        def show(name, key):
+            return values[key] if key in values else original(name, key)
+
+        with patch.object(admin, "prop", side_effect=show):
+            admin.validate(unit)
+            os.chmod(target, 0o666)
+            with self.assertRaises(RuntimeError):
+                admin.validate(unit)
+            os.chmod(target, 0o644)
+            for key, bad in (("FragmentPath", str(alias)), ("DropInPaths", "override"),
+                             ("UnitFileState", "enabled"), ("LoadState", "error")):
+                with patch.dict(values, {key: bad}), self.assertRaises(RuntimeError):
+                    admin.validate(unit)
+            values["FragmentPath"] = str(dest)
+            dest.unlink()
+            dest.symlink_to(alias)
+            with self.assertRaises(RuntimeError):
+                admin.validate(unit)
+            dest.unlink()
+            dest.write_bytes(target.read_bytes())
+            with self.assertRaises(RuntimeError):
+                admin.validate(unit)
+            dest.unlink()
+            dest.symlink_to(target)
+            target.unlink()
+            target.symlink_to(target.parent / admin.UNITS["r2"])
+            with self.assertRaises(RuntimeError):
+                admin.validate(unit)
 
     def test_identity_before_changes(self):
         self.assertEqual(admin.identity(), (987, 986))

@@ -1,6 +1,6 @@
 # MN56 Illustrator 관리자 수동 점검
 
-독립 리뷰에서 승인한 PR #35 전체 HEAD를 관리자 전용 깨끗한 체크아웃에 준비한다.
+경로 검증 수정이 병합된 뒤 해당 PR의 독립 리뷰 승인 전체 HEAD를 관리자 전용 깨끗한 체크아웃에 준비한다.
 관리자만 MN56에서 실행한다. 에이전트에 권한이나 키를 주지 않는다. 각 단계의 FAIL 또는
 종료 중단 시 다음 단계로 넘어가지 않는다. 자동 실행, 부팅 활성화, 운영 배포는 하지 않는다.
 
@@ -28,6 +28,37 @@ SHA-256은 공식 PyPI 배포 메타데이터와 대조했다. pip는 --require-
 PASS는 설치 검사를 의미하며 실제 인증을 보장하지 않는다.
 
 ### 설치 실패와 재실행
+
+MN56에서 systemd가 FragmentPath로 /etc/systemd/system 아래의 링크 자체를 보고하면
+기존 #35 검증이 실패할 수 있다. 수정 전 코드로 재시도하거나 .installing을 직접 지우지 않는다.
+관리자는 수정본의 전체 SHA와 깨끗한 상태를 위와 같이 확인하고 **설치 명령은 건너뛴 뒤**
+아래 읽기 전용 확인부터 진행한다.
+
+```bash
+(
+set -eu
+base=/opt/ggill-check
+stage=$(readlink "$base")
+[[ $stage =~ ^/opt/\.ggill-stage-[a-z0-9_]{8}$ ]]
+stat -c '%F %u %a %N' "$base" "$stage" "$stage/.installing"
+for unit in ggill-check-{fal,r2,recover}.service; do
+  systemctl show "$unit" -p FragmentPath -p UnitFileState -p LoadState -p DropInPaths -p ActiveState
+  stat -c '%F %u %a %N' "/etc/systemd/system/$unit" "$stage/$unit"
+  stat -Lc '%d:%i %n' "/etc/systemd/system/$unit" "$base/$unit" "$stage/$unit"
+done
+)
+```
+
+세 링크가 모두 생성된 이번 유형에서는 첫 번째와 루프 내 `stat -c` 출력으로 링크를
+따라가지 않고 확인한다. base와 세 시스템 링크는 root 소유 심볼릭 링크여야 한다.
+stage 자체는 디렉터리, .installing과 stage의 각 유닛 자체는 일반 파일이어야 하며
+모두 UID 0이고 그룹·기타 쓰기 권한이 없어야 한다. 각 시스템 링크는 해당
+`$stage/$unit`을 직접 가리키고 `stat -L`의 장치 번호와 inode 세 쌍이 일치해야 한다.
+FragmentPath는 해당 유닛의 `/etc/systemd/system/$unit`, `$base/$unit`, `$stage/$unit`
+중 하나만 허용한다. linked, loaded, 빈 DropInPaths, inactive 또는 failed를 확인한다.
+명령 실패나 불일치가 하나라도 있으면 중단한다. rollback 자체는 유닛 파일 유형을 검사하지 않는다.
+아래 rollback PASS 후 기본 링크와 세 유닛 링크가 사라지고 세 LoadState가 모두 not-found인지
+확인한 뒤 수정본으로 1단계를 진행한다. 이전 스테이징과 원장은 보존한다.
 
 이후 명령은 같은 체크아웃의 config/mn56/illustrator에서 실행한다. 동시 작업을 금지한다.
 
@@ -181,7 +212,7 @@ manifest.json(0600)을 만든다. 번호는 같은 이름의 PNG/TXT 쌍을 가�
 관리자가 대조한다. PASS 증적이 불명확하면 중단한다. 신규 R2 점검을 반복하지 않는다.
 기존 설치·유닛·계정·권한을 교체하지 않는다. 별도 상주 서비스나 자동 실행은 없다.
 
-관리자 전용 신뢰 경로의 깨끗한 체크아웃에서 사본 검증 후속 PR에서 리뷰한 전체 HEAD와 대조한다. 사용자 쓰기
+관리자 전용 신뢰 경로의 깨끗한 체크아웃에서 사본 및 경로 검증 수정을 모두 포함한 리뷰 승인 전체 HEAD와 대조한다. 사용자 쓰기
 가능 경로에서 sudo로 코드를 실행하지 않는다. 아래 검사가 모두 성공한 뒤에만 같은 터미널에서
 진행한다. SHA는 squash 커밋 대신 실제 리뷰한 PR HEAD를 쓴다.
 
