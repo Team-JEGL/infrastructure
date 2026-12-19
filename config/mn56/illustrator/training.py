@@ -1,0 +1,156 @@
+"""Single-version coordinator contracts. No installed entry point or live grants."""
+import json
+import re
+import struct
+import zlib
+from decimal import Decimal
+
+import admin
+from starlit import digest, inventory, pixels, require
+from transfer import GENERATE, MAX_MODEL, TRAIN
+
+DATA = "dataset/24.zip"
+MODEL = "adapter/model.safetensors"
+CHECKS = {"install", "fal", "r2", "rights", "visual_review", "metadata",
+          "private_bucket", "exclusive_writer", "free_storage_and_requests",
+          "reviewed_and_merged", "provider_transfer"}
+
+
+class Ledger:
+    """Administrator side only. Keep the existing exclusive admin lock throughout."""
+    @staticmethod
+    def path(name):
+        require(re.fullmatch(r"(upload|train|generate|archive|preview)\.(intent|receipt)", name))
+        return admin.state_directory() / "ledger" / ("starlit-v0001-" + name)
+
+    def record(self, name, value):
+        data = json.dumps(value, sort_keys=True).encode()
+        require(len(data) <= 512)
+        admin.save(self.path(name), data)
+
+    def read(self, name):
+        return json.loads(admin.read_record(self.path(name)))
+
+
+def check_preview(data):
+    # Encoders commonly split PNG scanlines across multiple IDAT chunks.
+    require(data[:8] == b"\x89PNG\r\n\x1a\n")
+    pos, blocks = 8, []
+    while pos < len(data):
+        length, kind = struct.unpack_from(">I4s", data, pos)
+        end = pos + 8 + length
+        require(end + 4 <= len(data) and len(blocks) < 4096)
+        require(zlib.crc32(data[pos+4:end]) == struct.unpack_from(">I", data, end)[0])
+        if kind == b"IHDR":
+            require(pos == 8 and data[pos+8:end] == struct.pack(">II5B", 1024, 1024, 8, 2, 0, 0, 0))
+            header = data[:end+4]
+        elif kind == b"IDAT":
+            require(pos >= 33)
+            blocks.append(data[pos+8:end])
+        else:
+            require(kind == b"IEND" and not length and blocks and end+4 == len(data))
+            body = b"IDAT" + b"".join(blocks)
+            merged = struct.pack(">I", len(body)-4) + body + struct.pack(">I", zlib.crc32(body))
+            pixels(header + merged + data[pos:])
+            return
+        pos = end + 4
+    raise ValueError("missing PNG end")
+
+
+def check_weights(data):
+    # Reject truncated files, HTML and pickle before retaining opaque weights.
+    size, = struct.unpack("<Q", data[:8])
+    require(2 <= size <= 10_000_000 and 8 + size < len(data))
+    header = json.loads(data[8:8+size].decode())
+    spans = []
+    for key, tensor in header.items():
+        if key == "__metadata__":
+            continue
+        start, end = tensor["data_offsets"]
+        require(type(start) is type(end) is int and start < end)
+        spans.append((start, end))
+    cursor = 0
+    for start, end in sorted(spans):
+        require(start == cursor)
+        cursor = end
+    require(cursor == len(data) - 8 - size)
+
+
+class Run:
+    def __init__(self, storage, queue, ledger, confirm):
+        self.storage = storage
+        self.queue = queue
+        self.ledger = ledger
+        self.confirm = confirm
+
+    def upload(self, starter, dataset, reviewed_hashes, checks):
+        meta = inventory(starter, dataset)
+        hashes = [meta["starter_sha256"], meta["dataset_sha256"]]
+        require(hashes == reviewed_hashes and set(checks) == CHECKS
+                and all(value is True for value in checks.values()))
+        scope = dict(hashes=hashes, target=self.storage.scope)
+        require(self.confirm("upload", scope.copy()) is True)
+        self.ledger.record("upload.intent", scope)
+        require(self.storage.store(DATA, dataset) == hashes[1])
+        self.ledger.record("upload.receipt", scope)
+
+    def scope(self):
+        scope = self.ledger.read("upload.receipt")
+        require(scope["target"] == self.storage.scope)
+        return scope
+
+    def submit(self, generation=False):
+        scope = self.scope()
+        if generation:
+            operation, endpoint, name = "generate", GENERATE, MODEL
+            receipt = self.ledger.read("archive.receipt")
+            scope["weights"] = receipt["weights"]
+            payload = dict(prompt=receipt["trigger"] + ", a moonlit library with an open book",
+                           num_images=1, image_size={"width": 1024, "height": 1024},
+                           output_format="png", enable_safety_checker=True)
+            # No generation grant exists in the current order.
+            require(self.confirm("separate_generation_approval", scope.copy()) is True)
+        else:
+            operation, endpoint, name = "train", TRAIN, DATA
+            payload = dict(steps=1000, output_lora_format="fal", enable_safety_checker=True)
+            scope.update(endpoint=TRAIN, steps=1000, attempts=1)
+            quote = self.confirm("official_usd_now", scope.copy())
+            require(isinstance(quote, Decimal) and quote.is_finite()
+                    and 0 < quote <= Decimal("6.40"))
+            scope["usd"] = str(quote)
+            require(self.confirm("admin_train_once", scope.copy()) is True)
+        self.ledger.record(operation + ".intent", scope)
+        url = self.storage.signed(name, share=True).url
+        if generation:
+            payload["loras"] = [{"path": url, "scale": 1.0}]
+        else:
+            payload["image_data_url"] = url
+        request_id = self.queue.call(endpoint, payload)["request_id"]
+        require(re.fullmatch("[a-zA-Z0-9_-]{1,128}", request_id))
+        self.ledger.record(operation + ".receipt", request_id)
+
+    def archive(self, starter, dataset):
+        scope = self.scope()
+        require(scope["hashes"] == [digest(starter), digest(dataset)])
+        trigger = inventory(starter, dataset)["trigger"]
+        request_id = self.ledger.read("train.receipt")
+        result = self.queue.result(TRAIN, request_id)
+        weights = self.queue.download(result["diffusers_lora_file"], MAX_MODEL)
+        check_weights(weights)
+        receipt = dict(weights=digest(weights), trigger=trigger)
+        self.ledger.record("archive.intent", receipt)
+        self.storage.store(MODEL, weights)
+        manifest = dict(dataset=scope["hashes"][1], weights=receipt["weights"],
+                        endpoint=TRAIN, steps=1000, request_id=request_id)
+        self.storage.store("manifest/result.json", json.dumps(manifest).encode())
+        self.ledger.record("archive.receipt", receipt)
+
+    def preview(self):
+        self.scope()
+        result = self.queue.result(GENERATE, self.ledger.read("generate.receipt"))
+        require(len(result["images"]) == 1 and result["has_nsfw_concepts"] == [False])
+        image = self.queue.download(result["images"][0], 12_000_000)
+        check_preview(image)
+        self.ledger.record("preview.intent", digest(image))
+        self.storage.store("preview/first.png", image)
+        self.ledger.record("preview.receipt", digest(image))
