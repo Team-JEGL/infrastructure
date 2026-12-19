@@ -66,7 +66,7 @@ class Manual(unittest.TestCase):
 
     def files(self, stack):
         result = []
-        for data in (self.starter, self.data):
+        for data in (self.starter, self.data, self.copy):
             file = stack.enter_context(tempfile.TemporaryFile())
             file.write(data)
             file.seek(0)

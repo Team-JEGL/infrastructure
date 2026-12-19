@@ -181,13 +181,13 @@ manifest.json(0600)을 만든다. 번호는 같은 이름의 PNG/TXT 쌍을 가�
 관리자가 대조한다. PASS 증적이 불명확하면 중단한다. 신규 R2 점검을 반복하지 않는다.
 기존 설치·유닛·계정·권한을 교체하지 않는다. 별도 상주 서비스나 자동 실행은 없다.
 
-관리자 전용 신뢰 경로의 깨끗한 체크아웃에서 리뷰한 #37 전체 HEAD와 대조한다. 사용자 쓰기
+관리자 전용 신뢰 경로의 깨끗한 체크아웃에서 사본 검증 후속 PR에서 리뷰한 전체 HEAD와 대조한다. 사용자 쓰기
 가능 경로에서 sudo로 코드를 실행하지 않는다. 아래 검사가 모두 성공한 뒤에만 같은 터미널에서
 진행한다. SHA는 squash 커밋 대신 실제 리뷰한 PR HEAD를 쓴다.
 
 ```bash
 head_sha=$(git rev-parse HEAD) &&
-  test "$head_sha" = '<REVIEWED_PR_37_HEAD_SHA>' &&
+  test "$head_sha" = '<REVIEWED_COPY_PR_HEAD_SHA>' &&
   changes=$(git status --porcelain --untracked-files=all) &&
   test -z "$changes" &&
   cd config/mn56/illustrator
@@ -204,17 +204,21 @@ FAL_KEY도 입력한다. 공통 env 파일을 읽거나 복사·source하지 않
 
 일반 사용자 ggyaal이 위 오프라인 검사와 로컬 육안 검수를 끝낸 뒤 진행한다. 24쌍 전체를
 원본 크기로 보고 구도 중복·깨짐·손·문자·워터마크·캡션 일치와 caBX 내 개인정보를 점검한다.
-원본 변경이나 메타데이터 삭제는 하지 않는다. 관리자는 독립적으로 확인한 Starter와
-데이터 ZIP SHA-256을 순서대로 숨김 입력한다. 해시와 트리거는 공유하지 않는다.
+원본 두 ZIP과 검수한 비공개 사본은 그대로 보존한다. ggyaal이 사본 ZIP만 재압축 없이
+기존 incoming 디렉터리에 `Ggyaal_Starlit_24_clean.zip`으로 복사한다. 기존 파일을 덮어쓰지
+않고 ggyaal 소유의 일반 파일(0600)로 준비한다. 링크는 허용하지 않는다. 관리자는 독립적으로
+확인한 Starter, 원본 데이터, 학습용 사본 순으로 SHA-256을 숨김 입력한다. 해시와 트리거는 공유하지 않는다.
 
 ```bash
 sudo /usr/bin/python3 -IB manual.py upload
 ```
 
-/home/ggyaal/ggyaal-illustrator/incoming 아래 고정된 두 ZIP만 읽기 전용으로 전달한다.
-ggill 작업자가 메모리에서 동일 바이트를 해시 대조하고 24쌍을 재검사한 후 데이터 ZIP만
+ggill 작업자가 읽기 전용으로 받은 세 ZIP을 메모리에서 해시 대조한다. Starter로 원본
+24쌍을 검증한 뒤 PNG의 caBX만 제거하고 캡션 바이트를 유지해 001부터 024까지 PNG, TXT
+순으로 ZIP을 재구성한다. 사본과 ZIP 전체가 다르면 전송 전에 중단한다. 재압축이나 추가
+파일도 허용하지 않는다. 검증한 메모리 내 사본만
 ggyaal-illustrator/styles/first/v0001/dataset/24.zip에 조건부 PUT하고 인증 GET으로
-대조한다. 원본 Starter는 전송하지 않는다. 원장에는 R2 대상 지문과 해시 및 트리거를 남긴다.
+대조한다. Starter와 원본 데이터는 전송하지 않는다. 원장에는 R2 대상 지문과 해시 및 트리거를 남긴다.
 
 ### 2. 학습 1회
 

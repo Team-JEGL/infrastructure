@@ -6,7 +6,7 @@ import zlib
 from decimal import Decimal
 
 import admin
-from starlit import digest, inventory, pixels, require
+from starlit import digest, inventory, pixels, require, verify_copy
 from transfer import GENERATE, MAX_MODEL, TRAIN
 
 DATA = "dataset/24.zip"
@@ -91,20 +91,21 @@ class Run:
         self.ledger = ledger
         self.confirm = confirm
 
-    def upload(self, starter, dataset, reviewed_hashes, checks):
+    def upload(self, starter, dataset, copy, reviewed_hashes, checks):
         meta = inventory(starter, dataset)
-        hashes = [meta["starter_sha256"], meta["dataset_sha256"]]
+        hashes = [meta["starter_sha256"], meta["dataset_sha256"], digest(copy)]
         require(hashes == reviewed_hashes and set(checks) == CHECKS
                 and all(value is True for value in checks.values()))
+        verify_copy(dataset, copy)
         scope = dict(hashes=hashes, target=self.storage.scope, trigger=meta["trigger"])
         require(self.confirm("upload", scope.copy()) is True)
         self.ledger.record("upload.intent", scope)
-        require(self.storage.store(DATA, dataset) == hashes[1])
+        require(self.storage.store(DATA, copy) == hashes[2])
         self.ledger.record("upload.receipt", scope)
 
     def scope(self):
         scope = self.ledger.read("upload.receipt")
-        require(scope["target"] == self.storage.scope)
+        require(len(scope["hashes"]) == 3 and scope["target"] == self.storage.scope)
         return scope
 
     def submit(self, generation=False):
@@ -148,7 +149,7 @@ class Run:
         receipt = dict(weights=digest(weights), trigger=trigger)
         self.ledger.record("archive.intent", receipt)
         self.storage.store(MODEL, weights)
-        manifest = dict(dataset=scope["hashes"][1], weights=receipt["weights"],
+        manifest = dict(dataset=scope["hashes"][2], weights=receipt["weights"],
                         endpoint=TRAIN, steps=1000, request_id=request_id)
         self.storage.store("manifest/result.json", json.dumps(manifest).encode())
         self.ledger.record("archive.receipt", receipt)

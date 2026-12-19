@@ -29,7 +29,8 @@ from training import CHECKS, DATA, MODEL, Ledger, Run
 from transfer import GENERATE, TRAIN, Pending, Queue, Storage
 
 ACTIONS = ("upload", "train", "archive", "generate", "preview")
-FILES = ("Ggyaal_Illustrator_Starter.zip", "Ggyaal_Starlit_24.zip")
+FILES = ("Ggyaal_Illustrator_Starter.zip", "Ggyaal_Starlit_24.zip",
+         "Ggyaal_Starlit_24_clean.zip")
 SOURCES = ("manual.py", "admin.py", "training.py", "transfer.py", "starlit.py")
 PROPERTIES = (
     "User=ggill", "Group=ggill", "UMask=0077", "NoNewPrivileges=yes",
@@ -215,10 +216,10 @@ def work(peer):
 
     run = Run(storage, queue, ledger, confirm)
     if action == "upload":
-        message, fds, flags, _ = socket.recv_fds(peer, 8, 2)
+        message, fds, flags, _ = socket.recv_fds(peer, 8, len(FILES))
         with ExitStack() as stack:
             files = [stack.enter_context(os.fdopen(fd, "rb")) for fd in fds]
-            require(message == b"zip" and len(files) == 2 and not flags & socket.MSG_CTRUNC)
+            require(message == b"zip" and len(files) == len(FILES) and not flags & socket.MSG_CTRUNC)
             blobs = [file.read(LIMIT + 1) for file in files]
             require(all(len(blob) <= LIMIT for blob in blobs))
             require([digest(blob) for blob in blobs] == options["hashes"])
