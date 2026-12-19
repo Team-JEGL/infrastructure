@@ -21,7 +21,12 @@ def exchange(method, url, headers, body, limit):
                      body=body, headers=headers)
         response = conn.getresponse()
         require(response.status in ((200, 201, 202) if method == "POST" else (200,)))
+        lengths = response.headers.get_all("Content-Length", [])
+        if lengths:
+            require(len(lengths) == 1 and not response.headers.get("Transfer-Encoding"))
+            require(re.fullmatch("[0-9]+", lengths[0]) and int(lengths[0]) <= limit)
         data = response.read(limit + 1)
+        require(not lengths or len(data) == int(lengths[0]))
         require(len(data) <= limit)
         return data
     finally:

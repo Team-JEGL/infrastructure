@@ -142,3 +142,43 @@ class Integration(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.runbook.submit()
         self.assertFalse(self.posts)
+
+
+class ReviewRegressions(unittest.TestCase):
+    def test_operator_checkout_stops_on_git_error(self):
+        import subprocess
+        readme = Path(__file__).with_name("README.md").read_text()
+        script = readme.split("## 별빛 서고 v0001 관리자")[1].split("```bash")[1].split("```")[0]
+        for status in ("return 1", "echo dirty", "return 0"):
+            stub = """git() {
+                if [[ $1 == rev-parse ]]; then echo '<REVIEWED_PR_37_HEAD_SHA>'
+                else %s
+                fi
+            }
+            cd() { echo entered; }
+            """ % status
+            result = subprocess.run(["bash", "-c", stub + script], capture_output=True, timeout=5)
+            self.assertEqual(b"entered" in result.stdout, status == "return 0")
+
+    def test_invalid_dimensions_and_types(self):
+        from training import check_weights
+        for dtype, shape in (("F32", [1024]), ("F16", [True]), ("BF16", [-1]),
+                             ("F16", [0]), ("F16", "1"), ("unknown", [1])):
+            header = json.dumps({"lora": dict(dtype=dtype, shape=shape,
+                                               data_offsets=[0, 2])}).encode()
+            with self.subTest(dtype=dtype, shape=shape), self.assertRaises(ValueError):
+                check_weights(struct.pack("<Q", len(header)) + header + b"xx")
+
+    def test_truncated_response_without_file_size(self):
+        from io import BytesIO
+        from http.client import HTTPResponse
+        from unittest.mock import Mock
+        sock = Mock()
+        sock.makefile.return_value = BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nxx")
+        response = HTTPResponse(sock)
+        response.begin()
+        self.addCleanup(response.close)
+        with patch("http.client.HTTPSConnection") as connection:
+            connection.return_value.getresponse.return_value = response
+            with self.assertRaises(ValueError):
+                Queue("dummy", lambda *_: True).download({"url": "https://fal.media/x"}, 1000)

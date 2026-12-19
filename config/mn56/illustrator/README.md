@@ -186,8 +186,10 @@ manifest.json(0600)을 만든다. 번호는 같은 이름의 PNG/TXT 쌍을 가�
 진행한다. SHA는 squash 커밋 대신 실제 리뷰한 PR HEAD를 쓴다.
 
 ```bash
-test "$(git rev-parse HEAD)" = '<REVIEWED_PR_37_HEAD_SHA>' &&
-  test -z "$(git status --porcelain --untracked-files=all)" &&
+head_sha=$(git rev-parse HEAD) &&
+  test "$head_sha" = '<REVIEWED_PR_37_HEAD_SHA>' &&
+  changes=$(git status --porcelain --untracked-files=all) &&
+  test -z "$changes" &&
   cd config/mn56/illustrator
 ```
 
@@ -236,7 +238,7 @@ sudo /usr/bin/python3 -IB manual.py archive
 
 [큐 결과 보관 시간](https://fal.ai/docs/api-reference/inference-api)이 짧다. 관리자 화면에서 완료를
 확인하면 즉시 실행한다. 기존 ID만 조회하고 fal.media에서 최대 1 GB의 가중치를 받아
-safetensors 헤더와 데이터 범위를 확인한다. adapter/model.safetensors와 manifest/result.json을
+safetensors 헤더, F16·BF16·F32 텐서의 형상과 실제 바이트 수 및 범위를 확인한다. 다른 자료형은 거부한다. adapter/model.safetensors와 manifest/result.json을
 동일 버전 아래 조건부 저장하고 다시 읽어 대조한다. 형식 검사로 모델 호환성을 보증하지 않는다.
 
 ### 4. 별도 유료 생성 승인 후에만

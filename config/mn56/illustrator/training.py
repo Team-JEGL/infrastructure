@@ -62,12 +62,20 @@ def check_weights(data):
     size, = struct.unpack("<Q", data[:8])
     require(2 <= size <= 10_000_000 and 8 + size < len(data))
     header = json.loads(data[8:8+size].decode())
+    require(isinstance(header, dict))
     spans = []
     for key, tensor in header.items():
         if key == "__metadata__":
             continue
+        require(isinstance(tensor, dict))
+        width = {"F16": 2, "BF16": 2, "F32": 4}.get(tensor.get("dtype"))
+        shape = tensor.get("shape")
+        require(width is not None and isinstance(shape, list))
+        for dimension in shape:
+            require(type(dimension) is int and 0 < dimension <= MAX_MODEL // width)
+            width *= dimension
         start, end = tensor["data_offsets"]
-        require(type(start) is type(end) is int and start < end)
+        require(type(start) is type(end) is int and end - start == width)
         spans.append((start, end))
     cursor = 0
     for start, end in sorted(spans):
