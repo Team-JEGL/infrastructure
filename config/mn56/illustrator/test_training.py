@@ -1,3 +1,5 @@
+import io
+import zipfile
 import json
 from pathlib import Path
 import struct
@@ -7,9 +9,18 @@ from unittest.mock import patch
 import zlib
 
 from botocore.credentials import Credentials
-from test_starlit import fixture, chunk
+from test_starlit import fixture, chunk, sample
+from starlit import IDS
 from training import CHECKS, DATA, Decimal, Ledger, Run, digest
 from transfer import Queue, Storage, TRAIN, GENERATE
+
+
+def clean_zip(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, data in files.items():
+            z.writestr(zipfile.ZipInfo(name), data)
+    return buf.getvalue()
 
 
 class Integration(unittest.TestCase):
@@ -24,8 +35,13 @@ class Integration(unittest.TestCase):
         store = Storage("a"*32, "test", Credentials("fake", "fake"), lambda *_: True)
         self.runbook = Run(store, Queue("dummy", lambda *_: True), Ledger(),
                            lambda action, scope: self.grants.get(action))
-        self.starter, self.data = fixture()
-        self.hashes = [digest(self.starter), digest(self.data)]
+        self.starter, self.data = fixture(metadata=True)
+        self.pairs = {}
+        for i in IDS:
+            self.pairs[i+".png"] = sample(int(i))
+            self.pairs[i+".txt"] = ("style, " + i).encode()
+        self.copy = clean_zip(self.pairs)
+        self.hashes = [digest(self.starter), digest(self.data), digest(self.copy)]
         self.checks = dict.fromkeys(CHECKS, True)
         self.posts = []
 
@@ -55,8 +71,27 @@ class Integration(unittest.TestCase):
         return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">II5B",1024,1024,8,2,0,0,0))
                 + chunk(b"IDAT", zlib.compress(bytes(3073*1024))) + chunk(b"IEND", b""))
 
+    def test_only_verified_copy_sent(self):
+        self.upload()
+        self.assertEqual(list(self.objects.values()), [self.copy])
+        self.assertEqual(self.runbook.scope()["hashes"], self.hashes)
+
+    def test_matching_copy_hash_cannot_authorize_changes(self):
+        missing = self.pairs.copy()
+        del missing["024.txt"]
+        for bad in (self.data, self.copy + b"hidden", clean_zip(missing),
+                    clean_zip(self.pairs | {"extra": b"x"}),
+                    clean_zip(self.pairs | {"024.txt": b"style, 024 "}),
+                    clean_zip(self.pairs | {"024.png": sample(25)})):
+            self.copy = bad
+            self.hashes[2] = digest(bad)
+            with self.assertRaises(ValueError):
+                self.upload()
+            self.send.assert_not_called()
+            self.assertFalse((self.runbook.ledger.path("upload.intent")).exists())
+
     def upload(self):
-        self.runbook.upload(self.starter, self.data, self.hashes, self.checks)
+        self.runbook.upload(self.starter, self.data, self.copy, self.hashes, self.checks)
 
     def test_flow(self):
         self.upload()
@@ -67,6 +102,8 @@ class Integration(unittest.TestCase):
         self.assertIn(DATA + "?X-Amz-", payload["image_data_url"])
         self.assertIn("X-Amz-Expires=900", payload["image_data_url"])
         self.runbook.archive()
+        manifest = next(v for k, v in self.objects.items() if "manifest/result.json" in k)
+        self.assertEqual(json.loads(manifest)["dataset"], digest(self.copy))
         with self.assertRaises(ValueError):
             self.runbook.submit(True)
         self.assertEqual(len(self.posts), 1)
@@ -151,7 +188,7 @@ class ReviewRegressions(unittest.TestCase):
         script = readme.split("## 별빛 서고 v0001 관리자")[1].split("```bash")[1].split("```")[0]
         for status in ("return 1", "echo dirty", "return 0"):
             stub = """git() {
-                if [[ $1 == rev-parse ]]; then echo '<REVIEWED_PR_37_HEAD_SHA>'
+                if [[ $1 == rev-parse ]]; then echo '<REVIEWED_COPY_PR_HEAD_SHA>'
                 else %s
                 fi
             }

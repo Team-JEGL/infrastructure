@@ -30,10 +30,12 @@ def sample(n):
             + chunk(b"IDAT", zlib.compress(bytes([0, n, 0, 0]))) + chunk(b"IEND", b""))
 
 
-def fixture(duplicate=False, bad_trigger=False):
+def fixture(duplicate=False, bad_trigger=False, metadata=False):
     files, images = {}, []
     for i in s.IDS:
         png = sample(1 if duplicate else int(i))
+        if metadata:
+            png = png[:33] + chunk(b"caBX", b"private") + png[33:]
         caption = "style, " + i
         files[i+".png"], files[i+".txt"] = png, caption
         images.append(dict(id=i, size=[1, 1], caption=caption, sha256=s.digest(png)))

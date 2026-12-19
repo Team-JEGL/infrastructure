@@ -91,6 +91,23 @@ def pixels(data):
     return [w, h], digest(chunks[b'IHDR'] + raw)
 
 
+def verify_copy(dataset, copy):
+    # Called only after inventory validates the exact same immutable original.
+    out = io.BytesIO()
+    removed = False
+    with archive(dataset, PAIRS) as source, zipfile.ZipFile(out, "w") as clean:
+        for i in IDS:
+            png = read_member(source, dataset, i+".png")
+            # Validated layout starts with the signature and a 13-byte IHDR.
+            length, kind = struct.unpack_from(">I4s", png, 33)
+            if kind == b"caBX":
+                png = png[:33] + png[45+length:]
+                removed = True
+            clean.writestr(zipfile.ZipInfo(i+".png"), png)
+            clean.writestr(zipfile.ZipInfo(i+".txt"), read_member(source, dataset, i+".txt"))
+    require(removed and out.getvalue() == copy)
+
+
 def inventory(starter, data):
     with archive(starter, STARTER) as s, archive(data, PAIRS) as z:
         meta = json.loads(read_member(s, starter, "Ggyaal_Illustrator/manifest.json").decode())
