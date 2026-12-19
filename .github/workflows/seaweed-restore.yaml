@@ -1,0 +1,17 @@
+name: SeaweedFS offline restore
+on:
+  pull_request:
+    paths:
+      - .github/workflows/seaweed-restore.yaml
+      - scripts/seaweed-restore.py
+permissions:
+  contents: read
+jobs:
+  restore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: timeout -k 45 480 python3 -u scripts/seaweed-restore.py
