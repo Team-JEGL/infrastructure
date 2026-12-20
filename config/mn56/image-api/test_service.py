@@ -314,3 +314,13 @@ class Tests(unittest.TestCase):
             server.task_dispatcher.shutdown()
             server.close()
             thread.join(2)
+
+    def test_no_public_diagnostics(self):
+        for path in ("/health", "/status", "/preflight", "/v1/status"):
+            start = Mock()
+            self.assertEqual(
+                self.app({"PATH_INFO": path, "REQUEST_METHOD": "GET"}, start), [b"{}"]
+            )
+            self.assertEqual(start.call_args.args[0], "404 Not Found")
+        self.assertFalse(self.fal.method_calls)
+        self.assertFalse(self.r2.method_calls)
