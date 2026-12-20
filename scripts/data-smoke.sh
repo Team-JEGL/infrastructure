@@ -4,6 +4,17 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 [[ -f compose.data.yaml && -x scripts/postgres-backup.sh && -x scripts/postgres-restore.sh ]]
 
+upgrade=scripts/postgres-upgrade-test.sh
+# Pinned from PR 34 at 330ce9f64f2b89a8a8c0f90d7672157ec27eaea8.
+expected=8eed7f807d6031813fa231119e478e96c6b3be14a2f363aeb29fe13bc19dad2e
+actual=$(sha256sum "$upgrade")
+echo "PostgreSQL upgrade expected=$expected actual=${actual%% *}"
+[[ ${actual%% *} == "$expected" ]] || exit 1
+upgrade_status=0
+timeout 480 bash "$upgrade" || upgrade_status=$?
+echo "PostgreSQL upgrade exit=$upgrade_status"
+(( upgrade_status == 0 )) || exit "$upgrade_status"
+
 project="phase02-$(cat /proc/sys/kernel/random/uuid)"
 scratch=$(mktemp -d)
 source=(docker compose --env-file .env.example -p "$project" -f compose.data.yaml)
