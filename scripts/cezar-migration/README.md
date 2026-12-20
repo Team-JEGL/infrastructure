@@ -2,7 +2,21 @@
 
 독립 검토와 격리 리허설을 통과한 커밋만 사용한다. 실제 전환과 재부팅은 별도 승인 대상이다. cezar는 모든 명령을 비밀번호 없이 root로 실행할 수 있다. 원격 요청, 에이전트, 저장소 코드, 홈과 인증 자료를 root 신뢰 경계로 취급한다. 기존 관리자 SSH/콘솔 세션을 유지한다. Cezar 터미널과 봇에서 실행하지 않는다.
 
-## 1. 관리자 셸에서 준비
+## 한 번에 실행
+
+아래 수동 절차의 1단계처럼 요청을 동결하고 작업을 모두 종료한다. 관리자 ggyaal SSH에서 두 SHA 자리에 같은 승인된 전체 커밋을 넣는다. 실행 시 실제 전환이 시작된다.
+
+```bash
+cd ~/AI/projects/infrastructure && git fetch origin && git show <SHA>:scripts/cezar-migration/cutover.sh | sudo bash -s -- <SHA>
+```
+
+sudo 인증 후 새 이전에서는 gh(42jeelee), Claude, Codex, AGY 순서로 브라우저 승인과 코드 입력을 진행한다. 로그인 대기에서 재개하면 누락된 CLI를 실행한 뒤 대화형 셸을 연다. 실패한 인증이나 추가 GitHub 계정은 3단계를 따라 재로그인하고 exit를 입력한다. 파일 저장 위험과 Codex 설정도 3단계에서 먼저 확인한다.
+
+드라이버는 여섯 파일을 커밋과 대조한다. 롤백 완료 시 기존 상태를 보관하고 초기화한다. 이전 실패 시 자동 복구 결과를 확인하고 로그인 이후에는 자동 롤백하지 않는다. 원인을 해결한 뒤 같은 명령으로 재개한다. complete는 검증만 반복한다. inspect는 중간 상태로 재실행을 차단하므로 아래 복구 절차를 검토한다. 공개 진단은 /var/tmp/cezar-cutover-status.txt(0644)에 이번 실행 단계와 로그별 마지막 30줄을 남긴다. 허용 목록 밖의 문구는 가리며 로그인 화면은 수집하지 않는다. 성공 후에도 4단계 외부 점검을 마친다.
+
+## 수동 절차
+
+### 1. 관리자 셸에서 준비
 
 작업·자동화·봇 요청·CLI·Git 쓰기를 동결하고 실행 중인 작업을 종료한다. 예약과 대기 ID, 외부 접속, 봇 상태를 기록한다. cezar 세션과 linger가 없어야 한다. MN56 janitor가 공유 Docker 리소스를 정리할 수 있고 docker 그룹은 root에 준하므로 자동 변경하지 않는다. 공유 사용량 파일은 복사 시점의 사본이다. 봇은 기존 계정에 남으므로 이후 사용량 갱신을 별도로 대조한다.
 
@@ -19,7 +33,11 @@ sudo -v
   [[ $SHA =~ ^[0-9a-f]{40}$ ]]
   sudo install -d -m700 -o root -g root "$D"
   for f in common.sh state.py migrate-to-cezar.sh rollback-to-ggyaal.sh verify-cezar.sh; do
-    git show "$SHA:scripts/cezar-migration/$f" | sudo install -m700 -o root -g root /dev/stdin "$D/$f"
+    tmp=$(sudo mktemp "$D/.install.XXXXXXXX")
+    git show "$SHA:scripts/cezar-migration/$f" | sudo tee "$tmp" >/dev/null
+    sudo chown root:root "$tmp"
+    sudo chmod 700 "$tmp"
+    sudo mv -fT "$tmp" "$D/$f"
   done
   sudo sh -c 'cd /root/cezar-cutover && sha256sum common.sh state.py migrate-to-cezar.sh rollback-to-ggyaal.sh verify-cezar.sh'
 )
@@ -33,7 +51,7 @@ sudo env SOURCE_USER=ggyaal "$D/migrate-to-cezar.sh" --dry-run
 
 dry-run은 파일을 쓰지 않는다. 계정·홈·규칙·유닛·봇·공간·작업 상태를 확인한다. 0만 통과이며 3은 점검 차단이다. 비관리자는 정책을 확인할 수 없다. 기존 cezar는 일반 UID, 동일 이름 기본 그룹, 본인 소유 홈(0700 또는 0750), root 소유 단일 링크 99-cezar의 정확한 한 줄을 요구한다. 추가 규칙이 있으면 중단한다. 실전에서 0440으로 교정하고 visudo 계열로 파일과 전체 정책을 검사한다. 계정과 관련 자원이 모두 없으면 전용 계정을 만든다.
 
-## 2. 데이터 이전
+### 2. 데이터 이전
 
 ```bash
 sudo systemd-run --unit=cezar-cutover --collect --wait --pipe -p TimeoutStopSec=10min --setenv=SOURCE_USER=ggyaal "$D/migrate-to-cezar.sh"
@@ -46,7 +64,7 @@ OK를 확인한 뒤에만 로그인 단계로 넘어간다. 원본 중지 후 �
 
 Claude 프로젝트 디렉터리와 설정, 매니저, Git 포인터, 절대 링크, runs.json과 dispatch/*.json을 포함한 JSON 상태, .gemini/antigravity-cli/bin/* 실행 스크립트를 변환한다. 명시된 설정 파일이나 실행 권한이 있는 텍스트 파일에 원본 경로가 남으면 중단한다. 대화·로그·산출물·runs/ 이력 등은 원문을 유지하고 잔여 경로가 있는 텍스트 파일 이름만 로그에 기록한다. 바이너리·SQLite 내부 경로는 별도 검토한다. 원본 서비스는 disable 후 조건 파일로 재기동을 막고 대상 유닛은 .pending 상태로 둔다. 이때부터 인증 완료까지 서비스 중단이 계속된다.
 
-## 3. cezar 셸에서 직접 로그인
+### 3. cezar 셸에서 직접 로그인
 
 2단계에서 linger와 user@UID.service를 시작하고 버스 소켓과 사용자 매니저 실행을 확인한다. 로그인 셸, 검사 임시 유닛과 cezar.service는 같은 매니저 및 ~/.config/cezar-auth.env를 사용한다. 기존 환경 파일이나 99-cutover-auth.conf와 충돌하면 덮어쓰지 않는다. 서비스 고유의 다른 설정까지 복제하지는 않는다.
 
@@ -79,7 +97,7 @@ exit
 
 OK가 없으면 중단한다. gh와 세 CLI 모두 새 로그인이 필수다. 기존 봇과 토큰 갱신 상태를 공유하지 않는다. 다음 단계 실행은 사용자가 재로그인을 마쳤다는 확인이다. 상태 검사는 로그인 시각이나 토큰 독립성을 증명하지 않는다.
 
-## 4. 관리자 셸에서 인증 검사 및 기동
+### 4. 관리자 셸에서 인증 검사 및 기동
 
 ```bash
 D=/root/cezar-cutover
