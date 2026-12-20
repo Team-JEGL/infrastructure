@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 source "$(dirname "$0")/common.sh"
 log '1. Check host, service, free space and idle state'
-for c in rsync python3 loginctl systemctl useradd runuser flock curl ss pgrep gh; do command -v "$c" >/dev/null; done
+for c in rsync python3 loginctl systemd-run systemctl useradd runuser flock curl ss pgrep gh; do command -v "$c" >/dev/null; done
 units=.config/systemd/user
 files=(AI/ai-team AI/projects AI/tools .cezar .agents .nvm .claude .claude.json .codex
        .gemini .config/antigravity .local/bin .local/share/claude
@@ -32,11 +32,9 @@ if $activate && ! $dry; then
     check_auth
     [[ $(ctl "$old" show -p ActiveState --value "$unit") == inactive ]]
     as_user cezar python3 -I - idle "$dest" < "$here/state.py" | cmp -s "$state/before" -
-    log '6. Enable new user manager and unit'
-    touch "$state/activation-attempted" "$state/linger"
+    log '6. Enable new unit'
+    touch "$state/activation-attempted"
     as_user cezar mv -T "$dest/$units/$unit.pending" "$dest/$units/$unit"
-    timeout 30 loginctl enable-linger cezar
-    timeout 60 systemctl start "user@$(id -u cezar).service"
     ctl cezar daemon-reload
     # Never replay automatically after activation.
     ctl cezar enable --now "$unit" >/dev/null
@@ -213,5 +211,27 @@ as_user "$old" sh -ec 'set -C; printf "%s\n" "[Unit]" "ConditionPathExists=!%h/.
 touch "$state/source-blocked"
 ctl "$old" daemon-reload
 [[ $(ctl "$old" show -p ActiveState --value "$unit") == inactive ]]
+# Keep the service pending while preparing the same environment for all three stages.
+auth_env="$dest/.config/cezar-auth.env"
+as_user cezar mkdir -p "$dest/$units/$unit.d"
+# shellcheck disable=SC2016
+as_user cezar sh -ec 'set -C; umask 077; cat > "$1"' sh "$auth_env" <<EOF
+AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true
+AI_TEAM_ROOT=$dest/AI
+PATH=$node_dir:$dest/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin
+EOF
+# shellcheck disable=SC2016
+as_user cezar sh -ec 'set -C; umask 077; cat > "$1"' sh "$dest/$units/$unit.d/99-cutover-auth.conf" <<EOF
+[Service]
+EnvironmentFile=$auth_env
+EOF
+touch "$state/linger"
+timeout 30 loginctl enable-linger cezar
+uid=$(id -u cezar)
+timeout 60 systemctl start "user@$uid.service"
+# shellcheck disable=SC2016
+timeout 15 bash -c 'until [[ -S $1 ]]; do sleep 0.2; done' bash "/run/user/$uid/bus" ||
+    fail 'cezar user bus unavailable'
+manager_cmd true || fail 'cezar user manager unavailable'
 touch "$state/awaiting-login"
 printf 'Data prepared. Complete manual logins before --activate-after-login.\n' >&8

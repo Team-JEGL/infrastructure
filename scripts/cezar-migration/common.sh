@@ -132,26 +132,38 @@ scan_rules() {
     return "$bad"
 }
 
+manager_cmd() {
+    as_user cezar systemd-run --user --quiet --wait --collect --pipe \
+        --property=RuntimeMaxSec=85s --property="EnvironmentFile=$dest/.config/cezar-auth.env" \
+        --working-directory="$PWD" /usr/bin/env "$@" </dev/null
+}
+
+auth_step() {
+    local label=$1
+    shift
+    manager_cmd "$@" >/dev/null 2>&1 || fail "Authentication failed: $label"
+}
+
 check_auth() (
     cd "$dest/AI/projects/infrastructure"
-    log 'Check Claude, Codex and Antigravity login'
-    as_user cezar claude auth status >/dev/null
-    as_user cezar codex login status >/dev/null
-    as_user cezar agy login --status >/dev/null
+    auth_step claude claude auth status
+    auth_step codex codex login status
+    auth_step agy agy login --status
+    auth_step 'agy (missing token file)' test -s "$dest/.gemini/antigravity-cli/antigravity-oauth-token"
     local repo author url verified=0
     for repo in "$dest"/AI/{ai-team,projects/*,tools/*}; do
         [[ -d $repo/.git ]] || continue
-        author=$(as_user cezar git -C "$repo" config user.name)
+        author=$(manager_cmd git -C "$repo" config user.name)
         case $author in 42jeelee|ggyaal) ;; *) fail 'Unknown repository identity' ;; esac
         verified=1
         log "Verify API and HTTPS read for ${repo##*/} ($author)"
         (
             cd "$repo"
-            as_user cezar env AI_TEAM_ROOT="$dest/AI" GH_PROMPT_DISABLED=1 node \
+            auth_step "gh API ($author)" env AI_TEAM_ROOT="$dest/AI" GH_PROMPT_DISABLED=1 node \
                 "$dest/AI/ai-team/scripts/invoke-github.mjs" repo view --json visibility >/dev/null
-            url=$(as_user cezar git remote get-url origin)
+            url=$(manager_cmd git remote get-url origin)
             [[ $url == https://github.com/* ]] || fail 'Expected GitHub HTTPS origin'
-            as_user cezar env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false GH_PROMPT_DISABLED=1 \
+            auth_step "gh HTTPS ($author)" env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false GH_PROMPT_DISABLED=1 \
                 git -c protocol.allow=never -c protocol.https.allow=always ls-remote --exit-code origin HEAD >/dev/null
         )
     done
@@ -160,7 +172,7 @@ check_auth() (
 
 configure_git() (
     cd "$dest"
-    as_user cezar gh auth setup-git --hostname github.com
+    auth_step "gh setup-git" gh auth setup-git --hostname github.com
     as_user cezar git config --global url."https://github.com/".insteadOf "git@github.com:"
     local repo author key=credential.https://github.com.helper
     for repo in "$dest"/AI/{ai-team,projects/*,tools/*}; do

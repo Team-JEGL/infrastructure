@@ -36,7 +36,7 @@ dry-run은 파일을 쓰지 않는다. 계정·홈·규칙·유닛·봇·공간�
 ## 2. 데이터 이전
 
 ```bash
-sudo systemd-run --unit=cezar-cutover --collect --wait -p TimeoutStopSec=10min --setenv=SOURCE_USER=ggyaal "$D/migrate-to-cezar.sh"
+sudo systemd-run --unit=cezar-cutover --collect --wait --pipe -p TimeoutStopSec=10min --setenv=SOURCE_USER=ggyaal "$D/migrate-to-cezar.sh"
 sudo journalctl -u cezar-cutover --no-pager -n 40
 sudo ls /var/lib/cezar-cutover/logs/
 sudo test -f /var/lib/cezar-cutover/awaiting-login && echo OK
@@ -48,32 +48,42 @@ Claude 프로젝트 디렉터리와 설정, 매니저, Git 포인터, 절대 링
 
 ## 3. cezar 셸에서 직접 로그인
 
+2단계에서 linger와 user@UID.service를 시작하고 버스 소켓과 사용자 매니저 실행을 확인한다. 로그인 셸, 검사 임시 유닛과 cezar.service는 같은 매니저 및 ~/.config/cezar-auth.env를 사용한다. 기존 환경 파일이나 99-cutover-auth.conf와 충돌하면 덮어쓰지 않는다. 서비스 고유의 다른 설정까지 복제하지는 않는다.
+
+설치된 agy 도움말에는 저장 옵션이 없지만 바이너리에 AGY_CLI_FORCE_FILE_TOKEN_STORAGE가 있다. [비공식 동작 자료](https://www.turboai.dev/docs/antigravity/env-vars/AGY_CLI_FORCE_FILE_TOKEN_STORAGE)에 따라 true를 적용한다. 버전 변경 시 다시 검증한다. 상태 검사와 ~/.gemini/antigravity-cli/antigravity-oauth-token의 존재·크기를 함께 확인한다. 파일만으로 유효성을 판단할 수 없다. 미지원 버전에서 키링만 작동하면 전환을 중단하고 파일 저장 지원 버전이나 별도 승인된 무인 비밀 저장소를 검토한다.
+
+Linux Claude는 ~/.claude/.credentials.json을 사용한다. Codex는 ~/.codex/config.toml 최상위 cli_auth_credentials_store가 없거나 "file"인지 확인하고 keyring/auto이면 "file"로 변경한 후 로그인한다. gh는 기본 키링 사용을 피하려고 --insecure-storage로 ~/.config/gh/hosts.yml에 평문 저장한다. 파일 저장은 홈·백업 유출 위험이 있으므로 소유자만 읽을 수 있게 유지한다.
+
 팀 래퍼는 Git 작성자에 따라 42jeelee(인프라·백엔드)와 ggyaal(프론트엔드)을 구분한다. 조사한 저장소 16개는 모두 42jeelee였다. ggyaal 저장소도 운용하면 두 번째 로그인도 실행한다. 각 브라우저에서 해당 계정을 확인한다. gh가 Git 인증 설정을 물으면 건너뛰어도 된다. 전역 활성 계정을 수동 전환하지 않는다.
 
 ```bash
-sudo -iu cezar
+uid=$(id -u cezar)
+sudo -u cezar env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+  systemd-run --user --pty --wait --collect --working-directory=/home/cezar \
+  -p EnvironmentFile=/home/cezar/.config/cezar-auth.env /bin/bash --noprofile --norc -i
 ```
 
 SSH에서 cezar 셸로 전환된 뒤 아래 명령을 한 줄씩 실행한다. Claude는 터미널의 URL을 로컬 브라우저에서 열어 승인하고 표시된 코드를 SSH 터미널에 입력한다. Codex는 기기 인증 URL과 코드를 사용하고 AGY는 브라우저 없는 로그인 안내를 따른다. 플러그인도 필요시 다시 인증한다. 코드와 토큰은 공유하지 않는다.
 
 ```bash
-export PATH="$HOME/.local/bin:$(sed -nE 's|^ExecStart=([^ ]+)/cezar( .*)?$|\1|p' ~/.config/systemd/user/cezar.service.pending):$PATH"
-gh auth login --hostname github.com --git-protocol https --web
+umask 077
+gh auth login --hostname github.com --git-protocol https --web --insecure-storage
 # 프론트엔드도 운용할 때만 ggyaal로 한 번 더 실행
-# gh auth login --hostname github.com --git-protocol https --web
+# gh auth login --hostname github.com --git-protocol https --web --insecure-storage
 claude auth login
-codex login --device-auth
+codex -c 'cli_auth_credentials_store="file"' login --device-auth
 agy login --no-browser
+test -s ~/.claude/.credentials.json && test -s ~/.codex/auth.json && test -s ~/.gemini/antigravity-cli/antigravity-oauth-token && test -s ~/.config/gh/hosts.yml && echo OK
 exit
 ```
 
-세 CLI 모두 새 로그인이 필수다. 기존 봇과 토큰 갱신 상태를 공유하지 않는다. 다음 단계 실행은 사용자가 재로그인을 마쳤다는 확인이다. 상태 검사는 로그인 시각이나 토큰 독립성을 증명하지 않는다.
+OK가 없으면 중단한다. gh와 세 CLI 모두 새 로그인이 필수다. 기존 봇과 토큰 갱신 상태를 공유하지 않는다. 다음 단계 실행은 사용자가 재로그인을 마쳤다는 확인이다. 상태 검사는 로그인 시각이나 토큰 독립성을 증명하지 않는다.
 
 ## 4. 관리자 셸에서 인증 검사 및 기동
 
 ```bash
 D=/root/cezar-cutover
-sudo systemd-run --unit=cezar-cutover --collect --wait -p TimeoutStopSec=10min --setenv=SOURCE_USER=ggyaal "$D/migrate-to-cezar.sh" --activate-after-login
+sudo systemd-run --unit=cezar-cutover --collect --wait --pipe -p TimeoutStopSec=10min --setenv=SOURCE_USER=ggyaal "$D/migrate-to-cezar.sh" --activate-after-login
 sudo "$D/verify-cezar.sh"
 ```
 
@@ -89,7 +99,7 @@ sudo /root/cezar-cutover/verify-cezar.sh --post-reboot
 
 ## 복구
 
-데이터 이전 중 실패하면 자동 복구를 시도한다. 로그인 대기 이후에는 자동으로 원본을 재기동하지 않는다. 인증 실패는 재로그인 후 기동 단계를 재시도한다. activation-attempted 이후에는 새 작업·푸시·댓글을 대조한 후 수동 복구 여부를 결정한다. cezar 셸을 먼저 종료한다.
+데이터 이전 중 실패하면 자동 복구를 시도한다. 로그인 대기 이후에는 자동으로 원본을 재기동하지 않는다. 인증 실패는 터미널의 Authentication failed 메시지에서 실패한 CLI를 확인하고 3단계 셸에서 해당 CLI 재로그인 후 기동 단계를 재시도한다. activation-attempted 이후에는 새 작업·푸시·댓글을 대조한 후 수동 복구 여부를 결정한다. cezar 셸을 먼저 종료한다.
 
 ```bash
 sudo /root/cezar-cutover/rollback-to-ggyaal.sh --dry-run
@@ -104,3 +114,5 @@ systemctl --user is-active cezar.service ai-team-discord-bot.service
 ```bash
 sudo /root/cezar-cutover/rollback-to-ggyaal.sh --reset
 ```
+
+기존 cezar 계정으로 --lock 롤백에 성공한 경우 위 --reset을 한 번 실행하고 1단계의 새 SHA 설치와 해시 비교부터 2 → 3 → 4단계까지 반복한다. 0640으로 복원된 99-cezar는 직접 수정하지 않는다. 이전 시도의 로그인 파일은 staging/migrated에 남을 수 있고 기존 홈으로 돌아온 키링도 재사용을 보장하지 않는다. 복사하거나 삭제하지 말고 필요한 GitHub 계정과 Claude·Codex·AGY를 모두 다시 인증한다. --reset은 원격 토큰을 폐기하지 않는다. 재부팅 후에는 cezar 로그인 전에 --post-reboot로 검증한다.

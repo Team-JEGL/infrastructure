@@ -262,6 +262,7 @@ class OfflineShell(unittest.TestCase):
         export HOME=$dest GIT_CONFIG_NOSYSTEM=1
         unset GIT_CONFIG_GLOBAL
         as_user() { shift; "$@"; }
+        manager_cmd() { "$@"; }
         gh() { [[ $* == 'auth setup-git --hostname github.com' ]]; }
         for name in 42jeelee ggyaal; do
             repo="$dest/AI/projects/$name"
@@ -280,14 +281,32 @@ class OfflineShell(unittest.TestCase):
         """)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_manager_environment(self):
+        result = self.run_fixture("""
+        dest=$state
+        as_user() {
+            [[ $1 == cezar && $2 == systemd-run && $3 == --user ]]
+            [[ $* == *"--property=EnvironmentFile=$dest/.config/cezar-auth.env"* ]]
+            [[ $* == *"--working-directory=$PWD /usr/bin/env agy login --status" ]]
+        }
+        manager_cmd agy login --status
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        script = Path(__file__).with_name("migrate-to-cezar.sh").read_text()
+        steps = ['"$dest/$units/$unit.pending"\n# A regular', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true',
+                 'touch "$state/linger"', 'loginctl enable-linger', 'systemctl start "user@',
+                 '/run/user/$uid/bus', 'manager_cmd true', 'touch "$state/awaiting-login"']
+        positions = [script.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+
     def test_auth_gate_stops_on_each_failure(self):
-        for failed in ("claude", "codex", "agy", "node", "ls-remote", "none"):
+        for failed in ("claude", "codex", "agy", "test", "node", "ls-remote", "none"):
             with self.subTest(failed=failed):
                 result = self.run_fixture("failed=" + failed + """
                 dest=$state
                 mkdir -p "$dest/AI/projects/infrastructure/.git"
-                as_user() {
-                    shift
+                fail() { echo "$*" >&2; exit 7; }
+                manager_cmd() {
                     if [[ $1 == "$failed" ]]; then return 7; fi
                     case "$*" in
                         *'config user.name') echo 42jeelee ;;
@@ -301,5 +320,8 @@ class OfflineShell(unittest.TestCase):
                 check_auth
                 echo ready
                 """)
+                if failed != "none":
+                    label = {"test": "agy (missing token file)", "node": "gh API", "ls-remote": "gh HTTPS"}.get(failed, failed)
+                    self.assertIn(("Authentication failed: " + label).encode(), result.stderr)
                 self.assertEqual(result.returncode, 0 if failed == "none" else 7)
                 self.assertEqual(result.stdout, b"ready\n" if failed == "none" else b"")
