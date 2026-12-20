@@ -1,6 +1,6 @@
 #!/bin/bash
 # shellcheck disable=SC2034,SC2119
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 here=$(dirname "$(realpath "$0")")
@@ -10,12 +10,15 @@ unit=cezar.service
 dest=/home/cezar
 old=${SOURCE_USER:-${SUDO_USER:-}}
 dry=false
+reset=false
+logging=false
 lock_user=false
 post=false
 activate=false
 for flag in "$@"; do
     case $flag in
         --dry-run) dry=true ;;
+        --reset) [[ ${0##*/} == rollback-to-ggyaal.sh ]] || exit 2; reset=true ;;
         --lock) lock_user=true ;;
         --activate-after-login) activate=true ;;
         --post-reboot) post=true ;;
@@ -23,7 +26,7 @@ for flag in "$@"; do
     esac
 done
 log() { printf '%s %s\n' "$(date -Is)" "$*" >&2; }
-fail() { log "$*"; exit 1; }
+fail() { log "$*"; if $logging; then log "$*" 2>&8; fi; exit 1; }
 if [[ $EUID == 0 && -f $state/source ]]; then read -r old < "$state/source"; fi
 [[ $old =~ ^[a-z][a-z0-9_-]*$ && $old != cezar && $old != root ]] || fail 'Set SOURCE_USER'
 src=$(getent passwd "$old" | cut -d: -f6)
@@ -68,6 +71,7 @@ start_log() {
     file=$(mktemp "$state/logs/${0##*/}.XXXXXXXX")
     log "Diagnostics: $file"
     exec 8>&2 2>>"$file"
+    logging=true
     trap 'rc=$?; printf "Failed at line %s (rc=%s), see %s\n" "$LINENO" "$rc" "$file" >&8' ERR
 }
 

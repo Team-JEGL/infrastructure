@@ -106,30 +106,30 @@ def convert(home, old):
                 continue
             path = rel / name
             key = str(path)
-            if (path.match(".cezar/managers/*/chat.ndjson")
-                    or (path.is_relative_to(".claude/projects") and name.endswith(".jsonl"))
-                    or key in {".claude/history.jsonl", ".codex/history.jsonl"}
-                    or (path.is_relative_to(".codex/sessions") and name.endswith(".jsonl"))
-                    or ("/.ai/cezar/" in key and name == "chat.ndjson")):
-                continue
+            unit = key == ".config/systemd/user/cezar.service" or (
+                rel == Path(".config/systemd/user/cezar.service.d") and name.endswith(".conf"))
+            repo = r"AI/(?:ai-team|(?:projects|tools)/[^/]+)"
+            runtime = (unit or key in targets
+                       or re.fullmatch(r"\.cezar/managers/[^/]+/state\.json", key)
+                       or re.fullmatch(repo + r"/\.git/(?:config|worktrees/[^/]+/gitdir)", key)
+                       or re.fullmatch(repo + r"/\.ai/cezar/worktrees/[^/]+/\.git", key)
+                       or re.fullmatch(r"\.local/state/[^/]+-e2e-[^/]+/pr[^/]*/\.git", key)
+                       or re.fullmatch(repo + r"/\.ai/cezar/(?:config|automations|queue)\.json", key)
+                       or re.fullmatch(repo + r"/\.ai/cezar/(?:workflows|automations|lifecycle|webhooks)/.+\.json", key))
             with p.open("rb") as stream:
                 if not os.fstat(stream.fileno()).st_size:
                     continue
                 with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                    unit = key == ".config/systemd/user/cezar.service" or path.is_relative_to(
-                        ".config/systemd/user/cezar.service.d")
-                    if data.find(b"\0") >= 0 or (not unit and (
-                            data.find(os.fsencode(old)) < 0 or not pattern.search(data))):
+                    found = data.find(os.fsencode(old)) >= 0 and pattern.search(data)
+                    if data.find(b"\0") >= 0:
+                        if runtime and found:
+                            leftovers.append(key)
                         continue
-                    sub = key.rpartition("/.ai/cezar/")[2]
-                    if not (key in targets or path.is_relative_to(".config/systemd/user")
-                            or path.match(".cezar/managers/*/state.json")
-                            or name == ".git" or path.match(".git/config")
-                            or path.match(".git/worktrees/*/gitdir")
-                            or sub in {"config.json", "runs.json", "automations.json", "queue.json"}
-                            or (sub.startswith(("workflows/", "dispatch/", "automations/",
-                                                "lifecycle/", "webhooks/")) and name.endswith(".json"))):
-                        leftovers.append(key)
+                    if not runtime:
+                        if found:
+                            print("Preserved path:", ascii(key), file=sys.stderr)
+                        continue
+                    if not unit and not found:
                         continue
                     updated = pattern.sub(lambda _: os.fsencode(home), data)
                     if unit:

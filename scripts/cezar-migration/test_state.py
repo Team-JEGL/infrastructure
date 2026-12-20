@@ -38,8 +38,7 @@ class Migration(unittest.TestCase):
             convert(self.new, str(self.old))
             self.assertEqual(before, inventory(self.new))
         repo = self.new / "AI/projects/demo"
-        for name in [".git/worktrees/w/gitdir", ".ai/cezar/worktrees/w/.git",
-                     ".ai/cezar/runs.json"]:
+        for name in [".git/worktrees/w/gitdir", ".ai/cezar/worktrees/w/.git"]:
             self.assertIn(str(self.new), (repo / name).read_text())
             self.assertIn(str(self.old), (self.old / repo.relative_to(self.new) / name).read_text())
         self.assertTrue((repo / "link").resolve().is_relative_to(self.new))
@@ -99,13 +98,34 @@ class Migration(unittest.TestCase):
         import contextlib
         import io
         output = io.StringIO()
-        (self.new / "unknown").write_text(f"private={self.old}/foo")
+        names = ["unknown", ".claude/projects/x/tool-results/a", "subagents/a.record",
+                 "memory/a.md", ".cezar/managers/m/workdir/files/config.json",
+                 ".cezar/config.json.bak", ".cezar/bridge-pointer.json",
+                 ".gemini/antigravity-cli/log/a", ".gemini/antigravity-cli/brain/a",
+                 ".config/systemd/user/cezar.service.d/x.conf.bak",
+                 "AI/projects/demo/.ai/cezar/dispatch/a.json",
+                 "AI/projects/demo/.ai/cezar/worktrees/other/.git/config",
+                 "AI/projects/demo/.ai/cezar/runs/a.json", "chat.jsonl"]
+        for name in names:
+            path = self.new / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"private={self.old}/foo")
+        runs = self.new / "AI/projects/demo/.ai/cezar/runs.json"
+        original = runs.read_bytes()
         (self.new / "binary").write_bytes(b"\0" + bytes(self.old))
-        with contextlib.redirect_stderr(output), self.assertRaisesRegex(ValueError, "unapproved"):
+        with contextlib.redirect_stderr(output):
             convert(self.new, str(self.old))
-        self.assertIn("unknown", output.getvalue())
+        self.assertEqual(runs.read_bytes(), original)
+        for name in names:
+            self.assertIn(name, output.getvalue())
+            self.assertEqual((self.new / name).read_text(), f"private={self.old}/foo")
         self.assertNotIn("private", output.getvalue())
         self.assertNotIn("binary", output.getvalue())
+
+    def test_binary_runtime_residual_blocks(self):
+        (self.new / ".claude.json").write_bytes(b"\0" + bytes(self.old))
+        with self.assertRaisesRegex(ValueError, "unapproved"):
+            convert(self.new, str(self.old))
 
     def test_agent_cleanup(self):
         unit = self.new / ".config/systemd/user/cezar.service"
@@ -150,6 +170,50 @@ class OfflineShell(unittest.TestCase):
         return subprocess.run(["bash", "-eu", "-c", 'state=$1\nlog() { :; }\n'
                                'check_policy() { return 0; }\n' + functions + "\n" + body,
                                "fixture", str(self.root)], capture_output=True, timeout=10)
+
+    def test_restore_and_reset(self):
+        import subprocess
+        script = Path(__file__).with_name("rollback-to-ggyaal.sh").read_text()
+        reset = script[script.index("if $reset"):script.index("log 'Stop target")]
+        restore = script[script.index("if [[ -f $state/policy-owned"):script.index("if $lock_user")]
+        state = self.root / "state"
+        state.mkdir()
+        rules = self.root / "rules"
+        rules.mkdir()
+        rule = rules / "99-cezar"
+        rule.write_text("changed")
+        for name in ("adopted", "policy-owned"):
+            (state / name).touch()
+        original = state / "original-policy"
+        original.write_text("cezar fixture")
+        original.chmod(0o640)
+        setup = ('state=$1; rule=$2; reset=true; shift 2; log() { :; }; fail() { exit 1; }; '
+                 'check_policy() { :; }; scan_rules() { [[ $1 == inspect ]]; }\n')
+
+        def run(body):
+            return subprocess.run(["bash", "-Eeu", "-c", setup + body, "fixture",
+                                   str(state), str(rule), "--reset"], timeout=10)
+
+        self.assertNotEqual(run(reset).returncode, 0)
+        self.assertEqual(run(restore.replace("/etc/sudoers.d/", str(rules) + "/")).returncode, 0)
+        self.assertEqual(rule.read_bytes(), original.read_bytes())
+        self.assertEqual(rule.stat().st_mode & 0o777, 0o640)
+        (state / "rolled-back").touch()
+        self.assertEqual(run(reset).returncode, 0)
+        self.assertFalse(state.exists())
+        self.assertEqual(next(self.root.glob("state.archive.*/state/original-policy")).read_text(),
+                         "cezar fixture")
+
+    def test_error_diagnostics(self):
+        import subprocess
+        functions = (self.common[self.common.index("log()"):self.common.index("if [[ $EUID")]
+                     + self.common[self.common.index("start_log()"):self.common.index("# Never print")])
+        for body, expected in [("fail example", "example"), ("broken() { false; }; broken", "Failed at line")]:
+            result = subprocess.run(["bash", "-Eeu", "-c", functions + "state=$1; start_log; " + body,
+                                     "fixture", str(self.root)], capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(expected, result.stderr)
+        self.assertTrue(any("example" in p.read_text() for p in (self.root / "logs").iterdir()))
 
     def test_rule_files(self):
         folder = self.root / "rules"

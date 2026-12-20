@@ -10,7 +10,7 @@
 
 ```bash
 cd ~/AI/projects/infrastructure
-read -rp 'Approved commit SHA: ' SHA
+SHA='승인된_40자리_커밋_SHA'
 git fetch origin
 D=/root/cezar-cutover
 sudo -v
@@ -23,7 +23,11 @@ sudo -v
   done
   sudo sh -c 'cd /root/cezar-cutover && sha256sum common.sh state.py migrate-to-cezar.sh rollback-to-ggyaal.sh verify-cezar.sh'
 )
-# 다섯 해시가 모두 일치할 때만 계속한다.
+```
+
+다섯 해시가 모두 일치할 때만 다음 블록을 실행한다.
+
+```bash
 sudo env SOURCE_USER=ggyaal "$D/migrate-to-cezar.sh" --dry-run
 ```
 
@@ -35,12 +39,12 @@ dry-run은 파일을 쓰지 않는다. 계정·홈·규칙·유닛·봇·공간�
 sudo systemd-run --unit=cezar-cutover --collect --wait -p TimeoutStopSec=10min --setenv=SOURCE_USER=ggyaal "$D/migrate-to-cezar.sh"
 sudo journalctl -u cezar-cutover --no-pager -n 40
 sudo ls /var/lib/cezar-cutover/logs/
-sudo test -f /var/lib/cezar-cutover/awaiting-login
+sudo test -f /var/lib/cezar-cutover/awaiting-login && echo OK
 ```
 
-원본 중지 후 최종 백업을 체크섬으로 비교한다. 기존 홈 전체는 root 전용 staging의 original에 보존한다. 위치는 /var/lib/cezar-cutover/original-location에 기록한다. 새 홈에는 기존 파일도 합치되 같은 이름이면 이전 데이터가 우선한다. SSH 키, gh 설정, 알려진 CLI 인증 파일과 Cezar 런타임은 원본에서 제외한다. 캐시와 다른 설정에 인증 정보가 남을 수 있다. 백업·로그·staging을 공개하지 않는다.
+OK를 확인한 뒤에만 로그인 단계로 넘어간다. 원본 중지 후 최종 백업을 체크섬으로 비교한다. 기존 홈 전체는 root 전용 staging의 original에 보존한다. 위치는 /var/lib/cezar-cutover/original-location에 기록한다. 새 홈에는 기존 파일도 합치되 같은 이름이면 이전 데이터가 우선한다. SSH 키, gh 설정, Antigravity plugin-secrets.json을 포함한 알려진 CLI 인증 파일과 Cezar 런타임은 원본에서 제외한다. 캐시와 다른 설정에 인증 정보가 남을 수 있다. 백업·로그·staging을 공개하지 않는다.
 
-Claude 프로젝트 디렉터리와 설정, 매니저, Git 포인터, 절대 링크, JSON 상태를 변환한다. 대화와 지정된 이력 외 텍스트에 원본 경로가 남으면 파일명만 기록하고 중단한다. 바이너리·SQLite 내부 경로는 별도 검토한다. 원본 서비스는 disable 후 조건 파일로 재기동을 막고 대상 유닛은 .pending 상태로 둔다. 이때부터 인증 완료까지 서비스 중단이 계속된다.
+Claude 프로젝트 디렉터리와 설정, 매니저, Git 포인터, 절대 링크, JSON 상태를 변환한다. 명시된 설정·실행 파일에서 원본 경로가 남으면 중단한다. 대화·로그·산출물·runs.json·dispatch 등은 원문을 유지하고 잔여 경로가 있는 텍스트 파일 이름만 로그에 기록한다. 바이너리·SQLite 내부 경로는 별도 검토한다. 원본 서비스는 disable 후 조건 파일로 재기동을 막고 대상 유닛은 .pending 상태로 둔다. 이때부터 인증 완료까지 서비스 중단이 계속된다.
 
 ## 3. cezar 셸에서 직접 로그인
 
@@ -48,13 +52,18 @@ Claude 프로젝트 디렉터리와 설정, 매니저, Git 포인터, 절대 링
 
 ```bash
 sudo -iu cezar
+```
+
+SSH에서 cezar 셸로 전환된 뒤 아래 명령을 한 줄씩 실행한다. Claude는 터미널의 URL을 로컬 브라우저에서 열어 승인하고 표시된 코드를 SSH 터미널에 입력한다. Codex는 기기 인증 URL과 코드를 사용하고 AGY는 브라우저 없는 로그인 안내를 따른다. 플러그인도 필요시 다시 인증한다. 코드와 토큰은 공유하지 않는다.
+
+```bash
 export PATH="$HOME/.local/bin:$(sed -nE 's|^ExecStart=([^ ]+)/cezar( .*)?$|\1|p' ~/.config/systemd/user/cezar.service.pending):$PATH"
 gh auth login --hostname github.com --git-protocol https --web
 # 프론트엔드도 운용할 때만 ggyaal로 한 번 더 실행
 # gh auth login --hostname github.com --git-protocol https --web
 claude auth login
-codex login
-agy login
+codex login --device-auth
+agy login --no-browser
 exit
 ```
 
@@ -66,7 +75,11 @@ exit
 D=/root/cezar-cutover
 sudo systemd-run --unit=cezar-cutover --collect --wait -p TimeoutStopSec=10min --setenv=SOURCE_USER=ggyaal "$D/migrate-to-cezar.sh" --activate-after-login
 sudo "$D/verify-cezar.sh"
-# 별도 승인한 재부팅 뒤
+```
+
+별도 승인한 재부팅 뒤 실행한다.
+
+```bash
 sudo /root/cezar-cutover/verify-cezar.sh --post-reboot
 ```
 
@@ -84,4 +97,10 @@ sudo /root/cezar-cutover/rollback-to-ggyaal.sh --lock
 systemctl --user is-active cezar.service ai-team-discord-bot.service
 ```
 
-롤백은 기존 99-cezar까지 포함해 sudoers.d의 모든 cezar 참조를 검사한다. 독립된 직접 규칙을 제거하고 다른 사용자의 규칙은 보존한다. 별칭·연속행 등 분리할 수 없는 파일은 오류로 보고하므로 관리자가 잔여 권한을 확인해야 한다. --lock은 새로 만든 계정에만 적용한다. 대상 관리자 정지와 4321 포트 해제를 확인하고 원본을 복구한다. 이전 이후 쓰기는 자동 역복사하지 않는다. 재시도 전 차이와 백업을 대조하고 별도 승인 후 staging·계정·복구 상태를 정리한다.
+롤백은 cezar 서비스를 중지하고 ggyaal 서비스를 복구한다. 기존 계정의 홈과 사용자가 만든 99-cezar의 내용·소유권·권한을 복원하므로 기존 비밀번호 없는 sudo 권한도 남는다. 새로 만든 계정은 --lock으로 잠그고 이전 중 만든 규칙을 회수한다. 새 쓰기는 역복사하지 않는다. staging의 migrated와 백업을 대조한다.
+
+롤백 성공 후 재시도할 때만 다음 명령을 별도로 실행한다. --reset은 백업·로그를 포함한 상태 전체를 /var/lib/cezar-cutover.archive.XXXXXXXX/state로 옮긴다. staging과 계정은 그대로 둔다. 자동 생성된 계정은 규칙이 사라져 기존 계정 사전 검사를 통과하지 못하므로 별도 승인 후 계정 상태를 정리한다. 기존 계정은 준비 단계부터 다시 진행한다.
+
+```bash
+sudo /root/cezar-cutover/rollback-to-ggyaal.sh --reset
+```

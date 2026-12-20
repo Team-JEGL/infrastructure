@@ -1,5 +1,5 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
 source "$(dirname "$0")/common.sh"
 log 'Check account, policy, units, API, history, agents, GitHub, bot and tunnel'
 if $dry; then exit 0; fi

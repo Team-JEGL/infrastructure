@@ -1,5 +1,5 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
 source "$(dirname "$0")/common.sh"
 log '1. Check host, service, free space and idle state'
 for c in rsync python3 loginctl systemctl useradd runuser flock curl ss pgrep gh; do command -v "$c" >/dev/null; done
@@ -145,6 +145,7 @@ trap 'exit 1' INT TERM
 sync_backup() {
     rsync -aHR "$@" --no-devices --no-specials --chown=root:root --delete --delete-delay \
         --exclude=.ssh --exclude=/.claude/.credentials.json --exclude=/.codex/auth.json \
+        --exclude=/.config/antigravity/plugin-secrets.json \
         --exclude=/.gemini/oauth_creds.json '--exclude=/.gemini/antigravity-cli/*auth*' \
         --exclude=/.cezar/instances --exclude=/.cezar/runtime --exclude=/.cezar/tmp \
         "${files[@]}" "$backup/"
@@ -162,11 +163,13 @@ id -u cezar > "$state/uid"
 printf '%s\n' "$grant" > "$state/policy"
 chmod 440 "$state/policy"
 check_policy -f "$state/policy"
-touch "$state/policy-owned"
 if [[ -f $state/adopted ]]; then
     cmp -s "$state/policy" "$rule"
+    cp -p -- "$rule" "$state/original-policy"
+    touch "$state/policy-owned"
     chmod 440 "$rule"
 else
+    touch "$state/policy-owned"
     install -o root -g root -m440 "$state/policy" "$rule"
 fi
 check_policy -f "$rule"

@@ -1,17 +1,21 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
 source "$(dirname "$0")/common.sh"
-log 'Revoke cezar grants, stop target, restore original service and retain both data sets'
+if $reset; then
+    [[ $# == 1 && -f $state/rolled-back ]] || fail 'Run --reset alone after successful rollback'
+    archive=$(mktemp -d "$state.archive.XXXXXXXX")
+    mv -T "$state" "$archive/state"
+    log "Recovery state and backups retained in $archive/state"
+    exit 0
+fi
+log 'Stop target, restore original policy and service, retain both data sets'
 if $dry; then scan_rules preview; exit 0; fi
 [[ -f $state/source ]] || fail 'No managed installation'
 cd /
 start_log
 bad=0
 warn() { log "$*"; bad=1; }
-if [[ -f $state/policy-owned ]]; then
-    scan_rules revoke || warn 'Policy cleanup incomplete'
-    check_policy || warn 'System policy failed validation'
-fi
+rm -f "$state/rolled-back"
 if [[ -f $state/linger ]]; then
     uid=$(id -u cezar) || fail 'Cannot identify target manager'
     if systemctl is-active --quiet "user@$uid.service"; then
@@ -24,6 +28,18 @@ if [[ -f $state/linger ]]; then
     fi
     [[ $(systemctl show "user@$uid.service" -p ActiveState --value) == inactive ]] ||
         fail 'Cannot prove target stopped'
+fi
+if [[ -f $state/policy-owned ]]; then
+    if [[ -f $state/adopted ]]; then
+        [[ -f $state/original-policy ]] || fail 'Original policy missing'
+        tmp=$(mktemp /etc/sudoers.d/.cutover.XXXXXXXX)
+        cp -p -- "$state/original-policy" "$tmp"
+        mv -T "$tmp" "$rule"
+        scan_rules inspect || warn 'Unexpected additional grants'
+    else
+        scan_rules revoke || warn 'Policy cleanup incomplete'
+    fi
+    check_policy || warn 'System policy failed validation'
 fi
 if $lock_user && [[ -f $state/account ]]; then usermod -L cezar || warn 'Lock failed'; fi
 if [[ -f $state/adopted && -f $state/original-location ]]; then
@@ -51,6 +67,6 @@ if [[ -f $state/switch ]]; then
     active "$old"
 fi
 rm -f "$state/complete"
-touch "$state/rolled-back"
 (( ! bad )) || fail 'Recovery incomplete. Inspect log'
+touch "$state/rolled-back"
 log 'Original service retained. Preserve new writes for manual reconciliation'
