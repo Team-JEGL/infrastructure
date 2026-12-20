@@ -315,6 +315,10 @@ def check(command):
         confirm_target(command, scope)
         nonce = secrets.token_hex(32)
         values["GGILL_SESSION"] = nonce
+    execute(command, kind, unit, values, (uid, gid, nonce, scope) if kind == "r2" else ())
+
+
+def execute(command, kind, unit, values, session):
     RUN.mkdir(mode=0o700)
     target = RUN / (kind + ".env")
     try:
@@ -324,10 +328,32 @@ def check(command):
         if kind == "fal":
             run("systemctl", "start", unit)
         else:
-            authorize(command, unit, uid, gid, nonce, scope)
+            authorize(command, unit, *session)
     finally:
         target.unlink(missing_ok=True)
         RUN.rmdir()
+
+
+def browser(command):
+    require(len(sys.argv) == 2 and command in ("fal-register", "fal-once"))
+    # -I omits the administrator's reviewed source directory.
+    sys.path.insert(0, str(SOURCE))
+    import approval
+    import signal
+
+    signal.alarm(300)
+    if command == "fal-register":
+        approval.exchange(True)
+        return
+    identity()
+    state_directory()
+    require(not os.path.lexists(BASE / ".installing"))
+    unit = UNITS["fal"]
+    validate(unit)
+    require(prop(unit, "ActiveState") in ("inactive", "failed"))
+    approval.exchange(False)
+    signal.alarm(0)
+    execute("fal", "fal", unit, existing("fal"), ())
 
 
 if __name__ == "__main__":
@@ -343,7 +369,10 @@ if __name__ == "__main__":
             rollback()
         else:
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-            check(command)
+            if command in ("fal-register", "fal-once"):
+                browser(command)
+            else:
+                check(command)
     except BaseException:
         print("FAIL")
         sys.exit(1)
