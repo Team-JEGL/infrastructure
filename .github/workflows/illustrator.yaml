@@ -1,0 +1,31 @@
+name: Illustrator offline checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  illustrator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: config/mn56/illustrator
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Prepare isolated test dependencies and Chromium
+        run: |
+          python -m venv "$RUNNER_TEMP/illustrator"
+          source "$RUNNER_TEMP/illustrator/bin/activate"
+          python -m pip install --require-hashes --only-binary=:all: -r requirements.txt -r requirements-approval.txt
+          python -m pip install --only-binary=:all: playwright==1.58.0
+          python -m pip check
+          python -m playwright install --with-deps --only-shell chromium
+      - name: Run offline suite with mandatory approval coverage
+        run: timeout 60 "$RUNNER_TEMP/illustrator/bin/python" -B check_offline.py
