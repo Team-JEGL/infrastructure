@@ -37,7 +37,7 @@ class Approval(unittest.TestCase):
             approval.Request()
 
     def test_browser(self):
-        from playwright.sync_api import sync_playwright
+        from playwright.sync_api import expect, sync_playwright
         driver = self.enterContext(sync_playwright())
         browser = driver.chromium.launch(executable_path=os.getenv("TEST_CHROMIUM"))
         self.addCleanup(browser.close)
@@ -55,7 +55,7 @@ class Approval(unittest.TestCase):
             page.goto(approval.ORIGIN)
             page.fill("#input", request.options())
             page.click("button")
-            page.wait_for_function("document.querySelector('#answer').value !== ''")
+            expect(page.locator('#answer')).not_to_have_value('')
             raw = page.input_value("#answer").encode()
             self.assertIn(hashlib.sha256(raw).hexdigest(), page.inner_text("#digest"))
             return raw
@@ -78,6 +78,9 @@ class Approval(unittest.TestCase):
                 with self.assertRaises(Exception):
                     request.accept(raw)
         with patch.object(approval, "now", return_value=request.issued + 300):
+            with self.assertRaises(RuntimeError):
+                request.accept(raw)
+        with patch.object(approval.time, "clock_gettime", return_value=request.started + 300):
             with self.assertRaises(RuntimeError):
                 request.accept(raw)
         forged = json.loads(raw)

@@ -357,6 +357,7 @@ sudo /usr/bin/python3 -IB manual.py preview
   동기화 계정 공유 금지. UV는 인증기 사용자 확인이며 실명이나 하드웨어 출처 증명은 아니다.
   최초 신원과 공개키의 결합은 관리자가 대면 확인한다. 서버는 발급 origin, RP ID 해시,
   등록된 credential ID와 공개키 서명, UP·UV, 요청 전체를 webauthn으로 검증한다.
+  서명 카운터는 등록 시점의 값과만 비교한다. 이후 카운터 역행에 따른 복제 탐지는 제공하지 않는다.
 - MN56 관리자 전용 검토본과 별도 관리자 Python 3.14 환경이 필요하다.
   requirements-approval.txt는 해당 환경만을 위한 해시 잠금이다. 기존 서비스 환경과
   분리하고 --require-hashes --only-binary=:all: 로 검증한다. root 전용 영속 로컬
