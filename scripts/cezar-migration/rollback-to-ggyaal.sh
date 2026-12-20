@@ -1,34 +1,56 @@
 #!/bin/bash
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
-log 'Stop target, revoke managed rule, restore original service and retain both data sets'
-if $dry; then exit 0; fi
+log 'Revoke cezar grants, stop target, restore original service and retain both data sets'
+if $dry; then scan_rules preview; exit 0; fi
 [[ -f $state/source ]] || fail 'No managed installation'
 cd /
+start_log
+bad=0
+warn() { log "$*"; bad=1; }
 if [[ -f $state/policy-owned ]]; then
-    rm -f "$rule"
-    # shellcheck disable=SC2119
-    check_policy || log 'WARNING: system policy failed validation'
+    scan_rules revoke || warn 'Policy cleanup incomplete'
+    check_policy || warn 'System policy failed validation'
 fi
 if [[ -f $state/linger ]]; then
-    log 'Disable target service and linger'
-    uid=$(id -u cezar)
+    uid=$(id -u cezar) || fail 'Cannot identify target manager'
     if systemctl is-active --quiet "user@$uid.service"; then
-        ctl cezar disable --now "$unit" >/dev/null 2>&1 || log 'Stopping dedicated manager'
+        ctl cezar disable --now "$unit" || log 'Stopping dedicated manager'
     fi
-    timeout 30 loginctl disable-linger cezar
-    timeout 90 systemctl stop "user@$uid.service"
+    timeout 30 loginctl disable-linger cezar || warn 'Linger cleanup failed'
+    timeout 90 systemctl stop "user@$uid.service" || warn 'Manager stop failed'
     if [[ -L $dest/.config/systemd/user/default.target.wants/$unit ]]; then
-        as_user cezar unlink "$dest/.config/systemd/user/default.target.wants/$unit"
+        as_user cezar unlink "$dest/.config/systemd/user/default.target.wants/$unit" || warn 'Disable failed'
     fi
-    [[ $(systemctl show "user@$uid.service" -p ActiveState --value) == inactive ]]
+    [[ $(systemctl show "user@$uid.service" -p ActiveState --value) == inactive ]] ||
+        fail 'Cannot prove target stopped'
 fi
-if $lock_user && [[ -f $state/account ]]; then usermod -L cezar; fi
+if $lock_user && [[ -f $state/account ]]; then usermod -L cezar || warn 'Lock failed'; fi
+if [[ -f $state/adopted && -f $state/original-location ]]; then
+    read -r stage < "$state/original-location"
+    if [[ -d $stage/original ]]; then
+        if pgrep -u "$(id -u cezar)" >/dev/null; then
+            warn 'Target busy, original home retained in staging'
+        elif [[ ! -e $dest ]] || mv -T "$dest" "$stage/migrated"; then
+            mv -T "$stage/original" "$dest" || warn 'Original home restore failed'
+        else
+            warn 'Target home archive failed'
+        fi
+    fi
+fi
 if [[ -f $state/switch ]]; then
-    log 'Re-enable unchanged source'
-    ctl "$old" enable --now "$unit" >/dev/null 2>&1
+    if ! active "$old"; then
+        listeners=$(ss -H -ltn 'sport = :4321') || fail 'Cannot check port'
+        [[ -z $listeners ]] || fail 'Port 4321 busy'
+    fi
+    if [[ -f $state/source-blocked ]]; then
+        as_user "$old" rm -f "$src/.config/systemd/user/$unit.d/99-cutover-block.conf"
+        ctl "$old" daemon-reload
+    fi
+    ctl "$old" enable --now "$unit"
     active "$old"
 fi
 rm -f "$state/complete"
 touch "$state/rolled-back"
+(( ! bad )) || fail 'Recovery incomplete. Inspect log'
 log 'Original service retained. Preserve new writes for manual reconciliation'

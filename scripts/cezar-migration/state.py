@@ -1,6 +1,9 @@
 """Offline path conversion and aggregate-only continuity checks."""
 import json
 import os
+import mmap
+import re
+import tempfile
 from pathlib import Path
 import sys
 
@@ -34,6 +37,7 @@ def inventory(home, idle=False):
         if idle and any(r["status"] in ("running", "starting", "stopping") for r in rows):
             raise ValueError("busy")
         result[str(root.relative_to(home))] = {
+            "advanced": sorted(r["id"] for r in rows if r["status"] in ("running", "done")),
             "ids": sorted(r["id"] for r in rows),
             "pending": sorted(r["id"] for r in rows if r["status"] in
                               ("waiting", "pending", "queued", "scheduled", "parked")),
@@ -45,47 +49,104 @@ def inventory(home, idle=False):
     return {"chats": chats, "runs": result, "worktrees": sorted(trees)}
 
 
-def convert(home, old):
-    # Run as the new user. Never follow links into the source tree.
-    def rewrite(p):
-        if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(home):
-            data = p.read_bytes()
-            if old.encode() in data:
-                p.write_bytes(data.replace(old.encode(), str(home).encode()))
+def walk_error(error):
+    raise error
 
-    units = home / ".config/systemd/user"
-    for p in [home / ".cezar/config.json", home / ".cezar/managers.json",
-              home / ".codex/config.toml", home / ".claude/settings.json",
-              home / ".ssh/config", home / ".gitconfig", home / ".config/git/config",
-              *units.rglob("*"), *(home / ".cezar/managers").glob("*/state.json")]:
-        rewrite(p)
-    for base, dirs, files in os.walk(home):
+
+def clean_unit(data):
+    lines = []
+    for line in data.splitlines(keepends=True):
+        key, _, value = line.partition(b"=")
+        if key.strip() in (b"Requires", b"Wants", b"After") and b"ssh-agent." in value:
+            rest = [v for v in value.split() if v not in (b"ssh-agent.service", b"ssh-agent.socket")]
+            if rest:
+                lines.append(key + b"=" + b" ".join(rest) + b"\n")
+        elif key.strip() in (b"Environment", b"UnsetEnvironment") and b"SSH_AUTH_SOCK" in value:
+            if len(value.split()) != 1:
+                raise ValueError("mixed SSH environment directive")
+        else:
+            lines.append(line)
+    return b"".join(lines)
+
+
+def convert(home, old):
+    pattern = re.compile(re.escape(os.fsencode(old)) + rb"""(?=[/"'\s:;,)]|$)""")
+    targets = {
+        ".cezar/config.json", ".cezar/managers.json", ".cezar/managers/bin/cez-manager",
+        ".cezar/usage-windows.json", ".codex/config.toml", ".claude/settings.json",
+        ".claude.json", ".claude/plugins/known_marketplaces.json",
+        ".gemini/antigravity-cli/settings.json", ".ssh/config", ".gitconfig",
+        ".config/git/config", ".bashrc", ".profile",
+    }
+    prefix = "-home-" + Path(old).name
+    leftovers = []
+    for base, dirs, files in os.walk(home, onerror=walk_error):
         parent = Path(base)
+        rel = parent.relative_to(home)
+        if rel == Path(".claude/projects"):
+            for i, name in enumerate(dirs):
+                if name.startswith(prefix + "-") or name == prefix:
+                    new = "-home-" + home.name + name[len(prefix):]
+                    if new == name or (parent / name).is_symlink():
+                        continue
+                    if os.path.lexists(parent / new):
+                        raise ValueError("Claude project collision")
+                    (parent / name).rename(parent / new)
+                    dirs[i] = new
+        file_names = set(files)
         for name in dirs + files:
             p = parent / name
             if p.is_symlink():
                 link = os.readlink(p)
-                if link.startswith(old + "/"):
+                if link == old or link.startswith(old + "/"):
                     p.unlink()
                     p.symlink_to(str(home) + link[len(old):])
-        if ".git" in files:
-            rewrite(parent / ".git")
-        if parent.name == ".git":
-            rewrite(parent / "config")
-            for p in parent.glob("worktrees/*/gitdir"):
-                rewrite(p)
-            dirs.clear()
-        if parent.parts[-2:] == (".ai", "cezar"):
-            for name in ("config.json", "runs.json", "automations.json", "queue.json"):
-                rewrite(parent / name)
-            for sub in ("workflows", "dispatch", "automations"):
-                for p in (parent / sub).rglob("*.json"):
-                    rewrite(p)
-    # File-based SSH identities are used instead of the source agent socket.
-    drop = units / "cezar.service.d"
-    if drop.is_dir() and drop.resolve().is_relative_to(home):
-        (drop / "99-cutover.conf").write_text(
-            "[Service]\nUnsetEnvironment=SSH_AUTH_SOCK\n")
+                continue
+            if name not in file_names or not p.is_file():
+                continue
+            path = rel / name
+            key = str(path)
+            if (path.match(".cezar/managers/*/chat.ndjson")
+                    or (path.is_relative_to(".claude/projects") and name.endswith(".jsonl"))
+                    or key in {".claude/history.jsonl", ".codex/history.jsonl"}
+                    or (path.is_relative_to(".codex/sessions") and name.endswith(".jsonl"))
+                    or ("/.ai/cezar/" in key and name == "chat.ndjson")):
+                continue
+            with p.open("rb") as stream:
+                if not os.fstat(stream.fileno()).st_size:
+                    continue
+                with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    unit = key == ".config/systemd/user/cezar.service" or path.is_relative_to(
+                        ".config/systemd/user/cezar.service.d")
+                    if data.find(b"\0") >= 0 or (not unit and (
+                            data.find(os.fsencode(old)) < 0 or not pattern.search(data))):
+                        continue
+                    sub = key.rpartition("/.ai/cezar/")[2]
+                    if not (key in targets or path.is_relative_to(".config/systemd/user")
+                            or path.match(".cezar/managers/*/state.json")
+                            or name == ".git" or path.match(".git/config")
+                            or path.match(".git/worktrees/*/gitdir")
+                            or sub in {"config.json", "runs.json", "automations.json", "queue.json"}
+                            or (sub.startswith(("workflows/", "dispatch/", "automations/",
+                                                "lifecycle/", "webhooks/")) and name.endswith(".json"))):
+                        leftovers.append(key)
+                        continue
+                    updated = pattern.sub(lambda _: os.fsencode(home), data)
+                    if unit:
+                        updated = clean_unit(updated)
+                    if updated == data[:]:
+                        continue
+            with tempfile.TemporaryDirectory(dir=parent) as temp:
+                tmp = Path(temp) / "converted"
+                tmp.write_bytes(updated)
+                tmp.chmod(p.stat().st_mode & 0o777)
+                tmp.replace(p)
+            if pattern.search(updated):
+                leftovers.append(key)
+    if leftovers:
+        for key in leftovers:
+            print("Residual path:", ascii(key), file=sys.stderr)
+        raise ValueError("unapproved source references")
     inventory(home, True)
 
 
@@ -96,6 +157,9 @@ def verify(before, after, strict):
         if after["chats"].get(k, -1) < n:
             raise ValueError("chat loss")
     for root, data in before["runs"].items():
+        current = after["runs"][root]
+        if not set(data["pending"]) <= set(current["pending"]) | set(current["advanced"]):
+            raise ValueError("pending run lost or failed")
         for key in ("ids", "pending") if strict else ("ids",):
             if not set(data[key]).issubset(after["runs"][root][key]):
                 raise ValueError("run loss")

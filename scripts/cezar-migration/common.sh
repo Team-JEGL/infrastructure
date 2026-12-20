@@ -5,17 +5,19 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 here=$(dirname "$(realpath "$0")")
 state=/var/lib/cezar-cutover
-rule=/etc/sudoers.d/90-cezar
+rule=/etc/sudoers.d/99-cezar
 unit=cezar.service
 dest=/home/cezar
 old=${SOURCE_USER:-${SUDO_USER:-}}
 dry=false
 lock_user=false
 post=false
+activate=false
 for flag in "$@"; do
     case $flag in
         --dry-run) dry=true ;;
         --lock) lock_user=true ;;
+        --activate-after-login) activate=true ;;
         --post-reboot) post=true ;;
         *) echo "Unknown flag" >&2; exit 2 ;;
     esac
@@ -44,11 +46,12 @@ as_user() {
 }
 ctl() { local user=$1; shift; as_user "$user" systemctl --user "$@"; }
 active() { ctl "$1" is-active --quiet "$unit"; }
+# shellcheck disable=SC2120
 check_policy() {
     local checker
     for checker in visudo visudo.ws visudo-rs; do
         if command -v "$checker" >/dev/null && "$checker" --help 2>&1 | grep -q -- '--check'; then
-            "$checker" -c "$@" >/dev/null 2>&1
+            "$checker" -c "$@" >/dev/null
             return $?
         fi
     done
@@ -59,3 +62,110 @@ old_policy() {
     if msg=$(as_user "$old" env LC_ALL=C sudo -n -k whoami 2>&1); then return 1; fi
     [[ $msg == *'authentication is required'* || $msg == *'password is required'* ]]
 }
+
+start_log() {
+    install -d -m700 "$state/logs"
+    file=$(mktemp "$state/logs/${0##*/}.XXXXXXXX")
+    log "Diagnostics: $file"
+    exec 8>&2 2>>"$file"
+    trap 'rc=$?; printf "Failed at line %s (rc=%s), see %s\n" "$LINENO" "$rc" "$file" >&8' ERR
+}
+
+# Never print rule contents. Archive originals outside the include directory.
+scan_rules() {
+    local action=$1 path rc bad=0 archive
+    [[ -r /etc/sudoers.d && -x /etc/sudoers.d ]] || { log 'Cannot inspect sudoers.d'; return 1; }
+    local -a entries
+    shopt -s nullglob dotglob
+    entries=(/etc/sudoers.d/*)
+    shopt -u nullglob dotglob
+    for path in "${entries[@]}"; do
+        if [[ ! -f $path || -L $path ]]; then
+            log "Inspect nonregular entry: $path"
+            bad=1
+            continue
+        fi
+        if grep -iw cezar "$path" >/dev/null; then
+            log "cezar reference: $path"
+            if [[ $action == preview ]]; then continue; fi
+            if [[ $action == inspect && $path == "$rule" ]]; then continue; fi
+        else
+            rc=$?
+            if (( rc != 1 )); then bad=1; fi
+            continue
+        fi
+        if [[ $action != revoke ]]; then bad=1; continue; fi
+        archive=$(mktemp -d "$state/revoked.XXXXXXXX") || { bad=1; continue; }
+        # Keep unrelated grants, reject ambiguous aliases and multiline rules.
+        if ! awk '
+            /\\[[:space:]]*$/ {bad=1}
+            /^[[:space:]]*cezar[[:space:]]+[^,[:space:]]+[[:space:]]*=/ {found=1; next}
+            {print}
+            END {exit (!found || bad)}' "$path" > "$archive/remaining" ||
+           grep -iw cezar "$archive/remaining" >/dev/null; then
+            log "Manual policy review required: $path"
+            bad=1
+            continue
+        fi
+        if ! cp -p -- "$path" "$archive/original"; then bad=1; continue; fi
+        if [[ -s $archive/remaining ]]; then
+            local tmp
+            tmp=$(mktemp /etc/sudoers.d/.cutover.XXXXXXXX) || { bad=1; continue; }
+            if ! install -m440 "$archive/remaining" "$tmp" || ! check_policy -f "$tmp" ||
+               ! mv -T "$tmp" "$path"; then
+                rm -f "$tmp"
+                bad=1
+                continue
+            fi
+        else
+            rm -- "$path" || { bad=1; continue; }
+        fi
+        if ! check_policy; then
+            cp -p -- "$archive/original" "$path" || log 'Policy restore failed'
+            bad=1
+        fi
+    done
+    return "$bad"
+}
+
+check_auth() (
+    cd "$dest/AI/projects/infrastructure"
+    log 'Check Claude, Codex and Antigravity login'
+    as_user cezar claude auth status >/dev/null
+    as_user cezar codex login status >/dev/null
+    as_user cezar agy login --status >/dev/null
+    local repo author url verified=0
+    for repo in "$dest"/AI/{ai-team,projects/*,tools/*}; do
+        [[ -d $repo/.git ]] || continue
+        author=$(as_user cezar git -C "$repo" config user.name)
+        case $author in 42jeelee|ggyaal) ;; *) fail 'Unknown repository identity' ;; esac
+        verified=1
+        log "Verify API and HTTPS read for ${repo##*/} ($author)"
+        (
+            cd "$repo"
+            as_user cezar env AI_TEAM_ROOT="$dest/AI" GH_PROMPT_DISABLED=1 node \
+                "$dest/AI/ai-team/scripts/invoke-github.mjs" repo view --json visibility >/dev/null
+            url=$(as_user cezar git remote get-url origin)
+            [[ $url == https://github.com/* ]] || fail 'Expected GitHub HTTPS origin'
+            as_user cezar env GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false GH_PROMPT_DISABLED=1 \
+                git -c protocol.allow=never -c protocol.https.allow=always ls-remote --exit-code origin HEAD >/dev/null
+        )
+    done
+    (( verified )) || fail 'No Git repositories verified'
+)
+
+configure_git() (
+    cd "$dest"
+    as_user cezar gh auth setup-git --hostname github.com
+    as_user cezar git config --global url."https://github.com/".insteadOf "git@github.com:"
+    local repo author key=credential.https://github.com.helper
+    for repo in "$dest"/AI/{ai-team,projects/*,tools/*}; do
+        [[ -d $repo/.git ]] || continue
+        author=$(as_user cezar git -C "$repo" config user.name)
+        case $author in 42jeelee|ggyaal) ;; *) fail 'Unknown repository identity' ;; esac
+        # Reset the global active-account helper for this clone. Never persist a token.
+        as_user cezar git -C "$repo" config --local --replace-all "$key" ''
+        as_user cezar git -C "$repo" config --local --add "$key" \
+            "!f() { [ \"\$1\" = get ] || return 0; token=\$(gh auth token --hostname github.com --user $author) || exit 1; printf 'username=%s\\npassword=%s\\n' '$author' \"\$token\"; }; f"
+    done
+)
