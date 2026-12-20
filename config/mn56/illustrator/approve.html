@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>MN56 · fal 승인</title>
+<style>
+body{max-width:42rem;margin:8vh auto;padding:1rem;font:17px/1.6 system-ui;color:#163342}
+textarea,button{box-sizing:border-box;width:100%;padding:1rem;border:1px solid #879ea5;border-radius:.5rem}
+button{background:#075e55;color:white;font:bold 1rem system-ui;cursor:pointer;margin:1rem 0}
+button:disabled{background:#61757b}pre{white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+<h1>MN56 · fal</h1>
+<label>관리자가 전달한 요청을 붙여넣으세요<textarea id="input" rows="4"></textarea></label>
+<pre id="details"></pre>
+<button disabled>요청 대기 중</button>
+<label>관리자에게 전달할 응답<textarea id="answer" rows="5" readonly></textarea></label>
+<pre id="digest"></pre>
+<script>
+const input = document.querySelector('#input'), button = document.querySelector('button')
+const details = document.querySelector('#details'), answer = document.querySelector('#answer')
+const digest = document.querySelector('#digest')
+const owner = 'mn56-fal-owner'
+input.oninput = () => {
+  button.disabled = true
+  button.textContent = '승인 불가'
+  details.textContent = '요청과 만료 시간을 확인하세요.'
+  try {
+    const options = JSON.parse(input.value)
+    const challenge = options.challenge
+    const fields = JSON.parse(atob(challenge.replaceAll('-', '+').replaceAll('_', '/')))
+    const [issuer, user, host, action, id, start, end] = fields
+    const register = action === 'register'
+    const now = Date.now() / 1000
+    if (window !== top || location.origin !== 'http://localhost:8765' || issuer !== location.origin ||
+        user !== owner || host !== 'MN56' || (!register && action !== 'fal-free-read-once') ||
+        fields.length !== 7 || !/^[a-f0-9]{64}$/.test(id) || !Number.isInteger(start) ||
+        end !== start + 300 || now < start || now >= end) return
+    // Construct fixed local options. Never accept extensions or policy from the relay.
+    const publicKey = register ? PublicKeyCredential.parseCreationOptionsFromJSON({
+      challenge, rp:{id:'localhost', name:'MN56 fal'}, user:{id:btoa(owner).replace(/=+$/, ''),
+      name:owner, displayName:owner}, pubKeyCredParams:[{type:'public-key', alg:-7}],
+      authenticatorSelection:{userVerification:'required'}, attestation:'none'
+    }) : PublicKeyCredential.parseRequestOptionsFromJSON({
+      challenge, rpId:'localhost', userVerification:'required',
+      allowCredentials:[{type:'public-key', id:options.allowCredentials[0].id}]
+    })
+    details.textContent = [issuer, user, host, id, '만료 ' + new Date(end*1000).toLocaleString(),
+      register ? '최초 등록 전용 · 키 조회 없음' : '기존 키로 무료 인증만 1회 · R2, 학습, 생성, 업로드 없음'].join('\n')
+    button.textContent = register ? '승인자 패스키 등록' : 'fal 무료 인증 1회 승인'
+    button.disabled = false
+    button.onclick = async () => {
+      button.disabled = input.disabled = true
+      try {
+        publicKey.timeout = end*1000 - Date.now()
+        if (publicKey.timeout <= 0) throw Error()
+        const result = register ? await navigator.credentials.create({publicKey}) :
+                                  await navigator.credentials.get({publicKey})
+        const raw = JSON.stringify(result.toJSON())
+        const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw))
+        digest.textContent = '응답 SHA-256\n' + Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2,'0')).join('')
+        answer.value = raw
+      } catch { details.textContent = '취소 또는 실패 · 새 요청이 필요합니다.' }
+    }
+  } catch {}
+}
+</script></html>
