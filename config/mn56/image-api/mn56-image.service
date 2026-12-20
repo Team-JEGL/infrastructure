@@ -1,0 +1,29 @@
+[Unit]
+Description=MN56 private illustration API
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=mn56-image
+StateDirectoryMode=0700
+WorkingDirectory=/opt/mn56-image
+EnvironmentFile=/etc/mn56-image/service.env
+EnvironmentFile=/run/ggill-check/fal.env
+EnvironmentFile=/run/ggill-check/r2.env
+ExecStart=/opt/mn56-image/.venv/bin/python -EsB service.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

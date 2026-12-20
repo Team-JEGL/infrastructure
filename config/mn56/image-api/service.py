@@ -1,0 +1,195 @@
+import fcntl
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import sqlite3
+import uuid
+from contextlib import closing
+from http import HTTPStatus
+from pathlib import Path
+
+from providers import R2, TTL, Fal
+
+IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
+
+
+class Service:
+    def __init__(self, root, fal, storage, tokens, budget=0, cost=0):
+        if (
+            not tokens
+            or len(set(tokens.values())) != len(tokens)
+            or any(
+                not IDENT.fullmatch(name) or not re.fullmatch(r"[!-~]{32,256}", token)
+                for name, token in tokens.items()
+            )
+        ):
+            raise ValueError
+        self.tokens = tokens
+        self.root = Path(root)
+        self.fal, self.storage = fal, storage
+        self.budget, self.cost = budget, cost
+        with closing(self.connect()) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS jobs(
+                caller TEXT, idem TEXT, digest TEXT, id TEXT UNIQUE, cost INTEGER,
+                state TEXT, fal_id TEXT UNIQUE, image BLOB,
+                PRIMARY KEY(caller, idem))""")
+
+    def connect(self):
+        db = sqlite3.connect(self.root / "jobs.db", isolation_level=None)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def generate(self, caller, key, prompt):
+        digest = hashlib.sha256(prompt.encode()).hexdigest()
+        with closing(self.connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT id,digest FROM jobs WHERE caller=? AND idem=?", (caller, key)
+            ).fetchone()
+            if row:
+                if row["digest"] != digest:
+                    return 409, {"error": "key_conflict"}
+                job = row["id"]
+            else:
+                if not self.fal.ready():
+                    return 503, {"error": "model_unavailable"}
+                used = db.execute("SELECT coalesce(sum(cost),0) FROM jobs").fetchone()[
+                    0
+                ]
+                if self.cost < 6 or used + self.cost > self.budget:
+                    return 403, {"error": "budget_denied"}
+                job = uuid.uuid4().hex
+                db.execute(
+                    "INSERT INTO jobs VALUES(?,?,?,?,?,'submission_unknown',NULL,NULL)",
+                    (caller, key, digest, job, self.cost),
+                )
+            # Local MN56 filesystem. Process death releases the lock automatically.
+            with (self.root / job).open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return 202, {"id": job, "state": "busy"}
+                db.commit()
+                return self.advance(db, job, None if row else prompt)
+
+    def advance(self, db, job, new_prompt):
+        path = f"illustrations/{job}.png"
+        state = "submission_unknown"
+        try:
+            if new_prompt is not None:
+                rid = self.fal.submit(new_prompt)
+                if not IDENT.fullmatch(rid) or rid in (".", ".."):
+                    raise ValueError
+                db.execute(
+                    "UPDATE jobs SET state='queued',fal_id=? WHERE id=?", (rid, job)
+                )
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
+            state, image = row["state"], row["image"]
+            if state == "queued":
+                image = self.fal.result(row["fal_id"])
+                if image is None:
+                    return 202, {"id": job, "state": state}
+                if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise ValueError
+                db.execute(
+                    "UPDATE jobs SET state='storage_pending',image=? WHERE id=?",
+                    (image, job),
+                )
+                state = "storage_pending"
+            if state == "storage_pending":
+                self.storage.store(path, image)
+                db.execute(
+                    "UPDATE jobs SET state='stored',image=NULL WHERE id=?", (job,)
+                )
+                state = "stored"
+            if state == "stored":
+                return 200, {
+                    "id": job,
+                    "state": state,
+                    "path": path,
+                    "url": self.storage.sign(path),
+                    "expires_in": TTL,
+                }
+        except Exception:  # noqa: BLE001 - redact all provider and config errors
+            # Never expose provider errors, bearer tokens, prompts or signed URLs.
+            print("operation_failed", job, state, flush=True)
+        return (409 if state == "submission_unknown" else 503), {
+            "id": job,
+            "state": state,
+        }
+
+    def route(self, env):
+        if env["PATH_INFO"] != "/v1/images" or env["REQUEST_METHOD"] != "POST":
+            return 404, {}
+        auth = env.get("HTTP_AUTHORIZATION", "").encode("latin1")
+        caller = next(
+            (
+                name
+                for name, token in self.tokens.items()
+                if hmac.compare_digest(auth, ("Bearer " + token).encode())
+            ),
+            None,
+        )
+        if not caller:
+            return 401, {}
+        key = env.get("HTTP_IDEMPOTENCY_KEY", "")
+        try:
+            length = int(env.get("CONTENT_LENGTH") or 0)
+            if (
+                not IDENT.fullmatch(key)
+                or not 0 < length <= 16384
+                or env.get("CONTENT_TYPE", "").split(";")[0] != "application/json"
+            ):
+                raise ValueError
+            body = json.loads(env["wsgi.input"].read(length))
+            prompt = body["prompt"]
+            if (
+                len(body) != 1
+                or not isinstance(prompt, str)
+                or not prompt.strip()
+                or len(prompt.encode()) > 8000
+            ):
+                raise ValueError
+        except (ValueError, TypeError, KeyError, RecursionError):
+            return 400, {}
+        return self.generate(caller, key, prompt)
+
+    def __call__(self, env, start):
+        try:
+            code, result = self.route(env)
+        except Exception:  # noqa: BLE001 - redact all provider and config errors
+            code, result = 503, {"error": "unavailable"}
+        print(code, result.get("id", "-"), result.get("state", "-"), flush=True)
+        start(
+            f"{code} {HTTPStatus(code).phrase}",
+            [("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+        )
+        return [json.dumps(result).encode()]
+
+
+if __name__ == "__main__":
+    from waitress import serve
+
+    logging.disable(logging.CRITICAL)
+    env = os.environ
+    try:
+        app = Service(
+            env["STATE_DIRECTORY"],
+            Fal(env),
+            R2(env),
+            json.loads(env["IMAGE_CALLERS"]),
+            int(env.get("IMAGE_BUDGET_CENTS", 0)),
+            int(env.get("IMAGE_COST_CENTS", 0)),
+        )
+    except Exception:  # noqa: BLE001 - redact all provider and config errors
+        raise SystemExit("Invalid service configuration")
+    serve(
+        app,
+        host="127.0.0.1",
+        port=8787,
+        max_request_body_size=16384,
+        expose_tracebacks=False,
+    )

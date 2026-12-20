@@ -1,0 +1,37 @@
+# MN56 이미지 생성 API
+
+단일 Linux 호스트용 서비스다. 이 폴더만 별도로 설치하며 illustrator의 관리자·학습 코드와 DB를 가져오지 않는다. Python 3.14에서 아래 명령으로 로컬 검증한다. 테스트는 임시 DB와 루프백 서버, 가짜 키만 사용한다.
+
+```sh
+uv venv .venv
+uv pip install --require-hashes -r requirements.txt
+timeout 60 .venv/bin/python -B -m unittest -v
+```
+
+## 호출 계약
+
+시스템 AI, AI 유저, 백엔드는 각각 다른 서비스 토큰을 사용한다. 외부에 포트를 공개하지 않는다. 원격 호출은 별도로 승인된 내부 TLS 경로에서만 허용한다. 프록시도 Authorization, 요청 본문, 응답 URL을 기록하지 않아야 한다.
+
+```http
+POST /v1/images HTTP/1.1
+Content-Type: application/json
+Authorization: Bearer <service-token>
+Idempotency-Key: <stable-operation-id>
+
+{"prompt":"봄날의 골목길"}
+```
+
+키는 영숫자와 _.:- 로 된 1~128자, 프롬프트는 UTF-8 8000바이트 이하다. 키는 호출자 단위로 영속 보관한다. 모델·가격·버킷 재정의는 거부한다. 200 응답은 id, state=stored, path=illustrations/<id>.png, url, expires_in=300을 담는다. 서명 URL은 소지자가 접근할 수 있어 공유와 로그 기록을 금한다.
+
+- 202 busy/queued는 수 초 후 같은 요청을 반복한다. 이 API는 호출이 진행을 구동하므로 완료까지 폴링해야 한다. URL 재발급도 같은 POST를 사용한다.
+- 503 queued는 저장된 fal ID로만 조회한다. 반복 실패나 만료 시 운영자가 해당 ID로 확인한다. 503 storage_pending은 SQLite에 보관한 PNG만 사용한다. HEAD에서 길이와 sha256 메타데이터가 맞으면 PUT을 생략한다. 불일치 시 덮어쓰지 않는다. 503 stored는 서명만 재시도한다.
+- 409 submission_unknown은 제출 전 예약 이후 ID 기록 전까지의 장애를 포함한다. 자동 재제출과 예약 해제는 없다. 운영자가 승인 내역, fal 요청 ID와 청구 기록을 대조할 때까지 중지한다. 새 키로 우회하지 않는다. 409 key_conflict는 같은 호출자·키에 다른 프롬프트를 사용한 경우다.
+- 400 입력 오류, 401 인증 실패, 403 예산 거부, 503 model_unavailable은 설정 누락 또는 미지원 모델이다. 전송 오류도 원래 키로만 복구한다.
+
+## 배포 전 확인 사항
+
+1. [fal FLUX.2 dev LoRA](https://fal.ai/models/fal-ai/flux-2/lora)와 [스키마](https://fal.ai/models/fal-ai/flux-2/lora/api)의 loras.path, scale=1, square_hd, PNG 1장을 사용한다. [Queue](https://docs.fal.ai/model-apis/model-endpoints/queue) 제출은 한 번만 한다. fal 내부 재시도는 별개다. 결과 다운로드는 HTTPS fal.media 하위 도메인까지 허용한다. 운영 전 실제 Ggyaal 가중치의 기반 모델, 해시, 크기, 접근 가능 기간과 학습 완료 상태를 확인한다.
+2. 기존 /run/ggill-check/fal.env의 FAL_KEY와 r2.env의 R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET을 systemd가 읽는다. 재부팅 시 파일 공급 여부와 전용 비공개 버킷의 GET/HEAD/PUT 범위를 확인한다. 공개 도메인은 사용하지 않는다. [R2 조건부 PUT](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)과 [SigV4 GET](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)을 사용한다.
+3. 보호된 /etc/mn56-image/service.env에 IMAGE_CALLERS(고정 호출자 이름에서 서로 다른 무작위 32자 이상 ASCII 토큰으로 매핑한 JSON), IMAGE_MODEL(정확히 fal-ai/flux-2/lora), IMAGE_LORA(검증된 HTTPS 가중치 URL)를 설정한다. 이름 변경은 멱등 범위를 바꾼다. 설정·학습·키 변경은 관리자만 수행한다.
+4. IMAGE_BUDGET_CENTS와 IMAGE_COST_CENTS는 기본 0이다. 각각 DB 전체 누적 승인 한도와 건별 보수적 예약액(USD 센트 정수)이다. 문서 조회 시 MP당 $0.021에 2GB 초과 LoRA 할증이 있어 최소 6센트로 제한했다. 실제 과금 단위·반올림·가중치 할증을 재확인하고 상한 이상으로 설정한다. 이 원장은 실제 청구 조회를 대체하지 않는다. 기존 승인·요청 ID를 대조하고 기존 작업을 신규 키로 재입력하지 않는다. 초과분은 별도 승인 전까지 차단한다.
+5. 배포 승인 후 /opt/mn56-image에 service.py, providers.py, requirements.txt 및 전용 .venv를 준비하고 mn56-image.service를 설치한다. 127.0.0.1:8787만 수신한다. /var/lib/mn56-image의 SQLite와 파일 잠금은 단일 로컬 디스크 전용이다. 디스크 용량과 접근을 보호하고 DB 삭제·과거 백업 복원·버킷 변경 시 중복 청구나 경로 유실 위험이 있으므로 먼저 중지하고 원장을 대조한다. 롤백은 서비스 중지 후 상태를 보존한다. 실검증은 별도 승인된 한 건으로 완료 및 URL 만료, 동일 키 재조회, 청구를 확인한다.
