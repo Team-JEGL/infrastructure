@@ -176,6 +176,82 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(dest.read_text(), "foreign")
         self.assertEqual(len(list(self.system.iterdir())), 3)
 
+    def test_existing_fields(self):
+        folder = self.run
+        folder.mkdir(mode=0o700)
+        path = folder / "env"
+        path.touch(mode=0o600)
+        self.enterContext(patch.object(admin, "CONFIG", folder))
+        data = b"# ignored\nOTHER=unused\nFAL_KEY=test:only\n"
+        path.write_bytes(data + b"".join(k.encode()+b"=test\n" for k in admin.FIELDS["r2"]))
+        self.assertEqual(admin.existing("fal"), {"FAL_KEY": "test:only"})
+        self.assertEqual(set(admin.existing("r2")), set(admin.FIELDS["r2"]))
+        for bad in (b"", b"FAL_KEY=", b"FAL_KEY=$(id)", b"FAL_KEY=x\x00", b"FAL_KEY=x\r",
+                    data+b"FAL_KEY=y", data+b"export FAL_KEY=y", data+b"X="+b"x"*4096,
+                    data+b"X=abc\\", data+b"X='unterminated"):
+            path.write_bytes(bad)
+            with self.assertRaises(RuntimeError):
+                admin.existing("fal")
+        path.write_bytes(data)
+        os.chmod(path, 0o644)
+        with self.assertRaises(RuntimeError):
+            admin.existing("fal")
+        os.chmod(path, 0o600)
+        os.link(path, folder / "alias")
+        with self.assertRaises(RuntimeError):
+            admin.existing("fal")
+        path.unlink()
+        path.symlink_to("alias")
+        with self.assertRaises(OSError):
+            admin.existing("fal")
+
+    def test_reuse_requires_confirmation(self):
+        admin.install()
+        with (patch("sys.stdin.isatty", return_value=True) as tty,
+              patch("admin.existing", return_value={"FAL_KEY": "synthetic"}) as read,
+              patch("getpass.getpass", side_effect=AssertionError),
+              patch("secrets.token_hex", return_value="code"),
+              patch("builtins.input", return_value="wrong") as answer,
+              patch("admin.state_directory"), patch("admin.authorize") as authorize):
+            for kind in ("fal", "r2"):
+                args = ["admin.py", kind, "--reuse-key"]
+                with patch("sys.argv", args):
+                    with self.assertRaises(RuntimeError):
+                        admin.check(kind)
+                    if kind == "r2":
+                        args.append("--free-confirmed")
+                    tty.return_value = False
+                    with self.assertRaises(RuntimeError):
+                        admin.check(kind)
+                    tty.return_value = True
+                    with self.assertRaises(RuntimeError):
+                        admin.check(kind)
+                    read.assert_not_called()
+            authorize.assert_not_called()
+            answer.return_value = "code"
+            with patch("sys.argv", ["admin.py", "fal", "--reuse-key"]):
+                admin.check("fal")
+            read.assert_called_once_with("fal")
+            self.assertFalse(self.run.exists())
+            read.return_value = dict.fromkeys(admin.FIELDS["r2"], "synthetic")
+
+            def inspect(*args):
+                target = self.run / "r2.env"
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                self.assertEqual({line.partition("=")[0] for line in target.read_text().splitlines()},
+                                 {*admin.FIELDS["r2"], "GGILL_SESSION"})
+                self.assertNotIn("synthetic", args)
+                raise RuntimeError
+
+            os.umask(0o077)
+            authorize.side_effect = inspect
+            with (patch("sys.argv", ["admin.py", "r2", "--reuse-key", "--free-confirmed"]),
+                  self.assertRaises(RuntimeError)):
+                admin.check("r2")
+            authorize.assert_called_once()
+            read.assert_called_with("r2")
+            self.assertFalse(self.run.exists())
+
     def test_allowlist_and_cleanup(self):
         admin.install()
         expected = {"fal": {"FAL_KEY"}, "r2": {"R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID",
@@ -204,7 +280,7 @@ class AdminTests(unittest.TestCase):
                   patch("builtins.input", return_value="nonce") as confirm,
                   patch("admin.authorize", side_effect=lambda *args: start("systemctl", "start", unit)),
                   patch("getpass.getpass", return_value="synthetic"),
-                  patch("sys.argv", ["admin.py", command, "--free-confirmed"])):
+                  patch("sys.argv", ["admin.py", command] + (["--free-confirmed"] if kind == "r2" else []))):
                 if kind == "r2":
                     with patch("sys.argv", ["admin.py", command]), self.assertRaises(RuntimeError):
                         admin.check(command)

@@ -1,8 +1,9 @@
-"""Administrator-only installer and manual checks. No common environment file."""
+"""Administrator-only installer and manual checks. Never source a common environment file."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
 import json
+import resource
 import secrets
 import socket
 import stat
@@ -142,6 +143,43 @@ def trusted(info, mode):
     require((info.st_uid, info.st_gid) == ROOT and info.st_mode == mode)
 
 
+CONFIG = Path("/etc/ggyaal-illustrator")
+
+
+def existing(kind):
+    # Only simple, single-line assignments. Never evaluate shell or dotenv syntax.
+    wanted = {name.encode(): name for name in FIELDS[kind]}
+    values = {}
+    directory = os.open(CONFIG, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        trusted(os.fstat(directory), stat.S_IFDIR | 0o700)
+        fd = os.open("env", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    finally:
+        os.close(directory)
+    with os.fdopen(fd, "rb") as source:
+        before = os.fstat(fd)
+        trusted(before, stat.S_IFREG | 0o600)
+        require(before.st_nlink == 1 and before.st_size <= 65536)
+        total = 0
+        while line := source.readline(4097):
+            total += len(line)
+            require(len(line) <= 4096 and total <= 65536)
+            line = line.removesuffix(b"\n")
+            require(b"\x00" not in line and b"\r" not in line)
+            if not line.strip() or line.startswith(b"#"):
+                continue
+            key, sep, raw = line.partition(b"=")
+            require(sep and re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_]*", key))
+            require(not any(ch in raw for ch in (b"'", b'"', b"\\")))
+            if key in wanted:
+                name = wanted[key]
+                require(name not in values and re.fullmatch(rb"[A-Za-z0-9._:/+=-]+", raw))
+                values[name] = raw.decode("ascii")
+        require(total == before.st_size and os.fstat(fd).st_ctime_ns == before.st_ctime_ns)
+    require(len(values) == len(wanted))
+    return values
+
+
 def read_record(path):
     info = path.lstat()
     trusted(info, stat.S_IFREG | 0o600)
@@ -242,16 +280,21 @@ def check(command):
     unit = UNITS[command]
     validate(unit)
     kind = "fal" if command == "fal" else "r2"
+    flags = ["--free-confirmed"] if kind == "r2" else []
+    reuse = sys.argv[2:] == ["--reuse-key", *flags]
+    require(reuse or sys.argv[2:] == flags)
     if kind == "r2":
-        require(sys.argv[2:] == ["--free-confirmed"])
         state_directory()
     require(prop(unit, "ActiveState") in ("inactive", "failed"))
     require(sys.stdin.isatty())
     warnings.simplefilter("error", getpass.GetPassWarning)
-    values = environment(kind, getpass.getpass)
-    if kind == "r2":
+    if reuse or kind == "r2":
         challenge = secrets.token_hex(4)
-        require(input(f"Free quota and exclusive writer confirmed for {command}? {challenge}: ") == challenge)
+        prompt = "Free quota and exclusive writer confirmed" if kind == "r2" else "Approve read-only check"
+        mode = "existing key" if reuse else "manual input"
+        require(input(f"{prompt} for {command} ({mode})? {challenge}: ") == challenge)
+    values = existing(kind) if reuse else environment(kind, getpass.getpass)
+    if kind == "r2":
         nonce = secrets.token_hex(32)
         scope = hashlib.sha256(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode()).hexdigest()
         values["GGILL_SESSION"] = nonce
@@ -282,6 +325,7 @@ if __name__ == "__main__":
         elif command == "rollback":
             rollback()
         else:
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             check(command)
     except BaseException:
         print("FAIL")
