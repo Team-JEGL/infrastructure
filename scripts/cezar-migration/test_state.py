@@ -84,6 +84,7 @@ class Migration(unittest.TestCase):
         paths = [".claude.json", ".claude/plugins/known_marketplaces.json",
                  ".gemini/antigravity-cli/settings.json", ".cezar/usage-windows.json",
                  "AI/projects/demo/.ai/cezar/lifecycle/x/y.json",
+                 "AI/projects/demo/.ai/cezar/dispatch/a.json",
                  "AI/projects/demo/.ai/cezar/webhooks/z.json"]
         for name in paths:
             path = self.new / name
@@ -103,7 +104,6 @@ class Migration(unittest.TestCase):
                  ".cezar/config.json.bak", ".cezar/bridge-pointer.json",
                  ".gemini/antigravity-cli/log/a", ".gemini/antigravity-cli/brain/a",
                  ".config/systemd/user/cezar.service.d/x.conf.bak",
-                 "AI/projects/demo/.ai/cezar/dispatch/a.json",
                  "AI/projects/demo/.ai/cezar/worktrees/other/.git/config",
                  "AI/projects/demo/.ai/cezar/runs/a.json", "chat.jsonl"]
         for name in names:
@@ -111,16 +111,40 @@ class Migration(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"private={self.old}/foo")
         runs = self.new / "AI/projects/demo/.ai/cezar/runs.json"
-        original = runs.read_bytes()
+        rows = json.loads(runs.read_bytes())
+        rows[0]["worktreePath"] = str(self.old / "AI/projects/demo/.ai/cezar/worktrees/w")
+        runs.write_text(json.dumps(rows))
         (self.new / "binary").write_bytes(b"\0" + bytes(self.old))
         with contextlib.redirect_stderr(output):
             convert(self.new, str(self.old))
-        self.assertEqual(runs.read_bytes(), original)
+        self.assertNotIn(bytes(self.old), runs.read_bytes())
+        self.assertEqual(json.loads(runs.read_bytes())[0]["worktreePath"],
+                         str(self.new / "AI/projects/demo/.ai/cezar/worktrees/w"))
         for name in names:
             self.assertIn(name, output.getvalue())
             self.assertEqual((self.new / name).read_text(), f"private={self.old}/foo")
         self.assertNotIn("private", output.getvalue())
         self.assertNotIn("binary", output.getvalue())
+
+    def test_agy_launcher(self):
+        launcher = self.new / ".gemini/antigravity-cli/bin/agentapi"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text(f'exec "{self.old}/.local/bin/agy"')
+        launcher.chmod(0o751)
+        convert(self.new, str(self.old))
+        self.assertEqual(launcher.read_text(), f'exec "{self.new}/.local/bin/agy"')
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o751)
+
+    def test_unknown_executable_residual_blocks(self):
+        script = self.new / "custom"
+        original = f"#!/bin/sh\nexec {self.old}/tool"
+        script.write_text(original)
+        script.chmod(0o650)
+        with self.assertRaisesRegex(ValueError, "unapproved"):
+            convert(self.new, str(self.old))
+        self.assertEqual(script.read_text(), original)
+        script.write_bytes(b"\0" + bytes(self.old))
+        convert(self.new, str(self.old))
 
     def test_binary_runtime_residual_blocks(self):
         (self.new / ".claude.json").write_bytes(b"\0" + bytes(self.old))

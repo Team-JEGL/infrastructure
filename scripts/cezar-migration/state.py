@@ -110,14 +110,16 @@ def convert(home, old):
                 rel == Path(".config/systemd/user/cezar.service.d") and name.endswith(".conf"))
             repo = r"AI/(?:ai-team|(?:projects|tools)/[^/]+)"
             runtime = (unit or key in targets
+                       or rel == Path(".gemini/antigravity-cli/bin")
                        or re.fullmatch(r"\.cezar/managers/[^/]+/state\.json", key)
                        or re.fullmatch(repo + r"/\.git/(?:config|worktrees/[^/]+/gitdir)", key)
                        or re.fullmatch(repo + r"/\.ai/cezar/worktrees/[^/]+/\.git", key)
                        or re.fullmatch(r"\.local/state/[^/]+-e2e-[^/]+/pr[^/]*/\.git", key)
-                       or re.fullmatch(repo + r"/\.ai/cezar/(?:config|automations|queue)\.json", key)
+                       or re.fullmatch(repo + r"/\.ai/cezar/(?:config|automations|queue|runs|dispatch/[^/]+)\.json", key)
                        or re.fullmatch(repo + r"/\.ai/cezar/(?:workflows|automations|lifecycle|webhooks)/.+\.json", key))
             with p.open("rb") as stream:
-                if not os.fstat(stream.fileno()).st_size:
+                info = os.fstat(stream.fileno())
+                if not info.st_size:
                     continue
                 with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
                     found = data.find(os.fsencode(old)) >= 0 and pattern.search(data)
@@ -126,7 +128,9 @@ def convert(home, old):
                             leftovers.append(key)
                         continue
                     if not runtime:
-                        if found:
+                        if found and info.st_mode & 0o111:
+                            leftovers.append(key)
+                        elif found:
                             print("Preserved path:", ascii(key), file=sys.stderr)
                         continue
                     if not unit and not found:

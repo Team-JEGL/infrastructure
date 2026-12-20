@@ -44,7 +44,7 @@ sudo test -f /var/lib/cezar-cutover/awaiting-login && echo OK
 
 OK를 확인한 뒤에만 로그인 단계로 넘어간다. 원본 중지 후 최종 백업을 체크섬으로 비교한다. 기존 홈 전체는 root 전용 staging의 original에 보존한다. 위치는 /var/lib/cezar-cutover/original-location에 기록한다. 새 홈에는 기존 파일도 합치되 같은 이름이면 이전 데이터가 우선한다. SSH 키, gh 설정, Antigravity plugin-secrets.json을 포함한 알려진 CLI 인증 파일과 Cezar 런타임은 원본에서 제외한다. 캐시와 다른 설정에 인증 정보가 남을 수 있다. 백업·로그·staging을 공개하지 않는다.
 
-Claude 프로젝트 디렉터리와 설정, 매니저, Git 포인터, 절대 링크, JSON 상태를 변환한다. 명시된 설정·실행 파일에서 원본 경로가 남으면 중단한다. 대화·로그·산출물·runs.json·dispatch 등은 원문을 유지하고 잔여 경로가 있는 텍스트 파일 이름만 로그에 기록한다. 바이너리·SQLite 내부 경로는 별도 검토한다. 원본 서비스는 disable 후 조건 파일로 재기동을 막고 대상 유닛은 .pending 상태로 둔다. 이때부터 인증 완료까지 서비스 중단이 계속된다.
+Claude 프로젝트 디렉터리와 설정, 매니저, Git 포인터, 절대 링크, runs.json과 dispatch/*.json을 포함한 JSON 상태, .gemini/antigravity-cli/bin/* 실행 스크립트를 변환한다. 명시된 설정 파일이나 실행 권한이 있는 텍스트 파일에 원본 경로가 남으면 중단한다. 대화·로그·산출물·runs/ 이력 등은 원문을 유지하고 잔여 경로가 있는 텍스트 파일 이름만 로그에 기록한다. 바이너리·SQLite 내부 경로는 별도 검토한다. 원본 서비스는 disable 후 조건 파일로 재기동을 막고 대상 유닛은 .pending 상태로 둔다. 이때부터 인증 완료까지 서비스 중단이 계속된다.
 
 ## 3. cezar 셸에서 직접 로그인
 
