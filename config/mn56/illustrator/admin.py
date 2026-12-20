@@ -274,6 +274,19 @@ def authorize(command, unit, uid, gid, nonce, scope):
         started.result()
 
 
+def confirm_target(command, scope):
+    # Do not send target fingerprints to redirected stdout/stderr.
+    with open("/dev/tty", "w", encoding="ascii") as out, open("/dev/tty", "r", encoding="ascii") as src:
+        require(out.isatty() and src.isatty())
+        challenge = secrets.token_hex(8)
+        out.write(f"R2 {command} account/bucket SHA-256: {scope}\n"
+                  "Confirm exact private target, free Standard storage (including residual 32 bytes), "
+                  "free Class A/B quota, exclusive probe writer, no events or retention locks, "
+                  f"and safe cleanup. Type {challenge} to approve: ")
+        out.flush()
+        require(src.readline(18) == challenge + "\n")
+
+
 def check(command):
     uid, gid = identity()
     require(BASE.is_symlink() and not os.path.lexists(BASE / ".installing"))
@@ -290,13 +303,17 @@ def check(command):
     warnings.simplefilter("error", getpass.GetPassWarning)
     if reuse or kind == "r2":
         challenge = secrets.token_hex(4)
-        prompt = "Free quota and exclusive writer confirmed" if kind == "r2" else "Approve read-only check"
+        prompt = "Approve reading R2 credentials only" if kind == "r2" else "Approve read-only check"
         mode = "existing key" if reuse else "manual input"
         require(input(f"{prompt} for {command} ({mode})? {challenge}: ") == challenge)
     values = existing(kind) if reuse else environment(kind, getpass.getpass)
     if kind == "r2":
+        account, bucket = values["R2_ACCOUNT_ID"], values["R2_BUCKET"]
+        require(re.fullmatch("[a-f0-9]{32}", account))
+        require(re.fullmatch("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", bucket))
+        scope = hashlib.sha256(f"{account}/{bucket}".encode()).hexdigest()
+        confirm_target(command, scope)
         nonce = secrets.token_hex(32)
-        scope = hashlib.sha256(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode()).hexdigest()
         values["GGILL_SESSION"] = nonce
     RUN.mkdir(mode=0o700)
     target = RUN / (kind + ".env")
