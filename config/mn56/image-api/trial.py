@@ -2,6 +2,7 @@
 
 import hashlib
 import secrets
+import xml.etree.ElementTree as ET
 from contextlib import closing
 from urllib.parse import parse_qs, urlsplit
 
@@ -50,7 +51,18 @@ def verify(result, storage, http):
         "preload_content": False,
     }
     with http.request("GET", url._replace(query="").geturl(), **opts) as public:
-        if public.status != 403:
+        if public.status == 400:
+            body = public.read(4097)
+            if len(body) > 4096 or b"<!" in body:
+                return False
+            error = ET.fromstring(body)
+            if (
+                error.tag != "Error"
+                or error.findtext("Code") != "InvalidArgument"
+                or error.findtext("ArgumentName") != "Authorization"
+            ):
+                return False
+        elif public.status not in (401, 403):
             return False
     with http.request("GET", result["url"], **opts) as signed:
         if signed.status != 200:

@@ -90,3 +90,41 @@ class PreflightTests(unittest.TestCase):
         self.assertNotIn("private", out.getvalue())
         self.assertNotIn("fake", out.getvalue())
         self.assertIn("unknown", out.getvalue())
+
+
+class SingleProbeTests(unittest.TestCase):
+    def test_one_get(self):
+        import fal_once
+
+        for code, verdict in [
+            (200, "authenticated"),
+            (401, "rejected"),
+            (403, "forbidden"),
+            (302, "unknown"),
+            (500, "unknown"),
+        ]:
+            with (
+                patch.object(fal_once, "read_key", return_value="dummy"),
+                patch("http.client.HTTPSConnection") as factory,
+            ):
+                conn = factory.return_value
+                conn.getresponse.return_value.status = code
+                self.assertEqual(fal_once.probe(), (code, verdict))
+                factory.assert_called_once_with("api.fal.ai", timeout=6)
+                conn.request.assert_called_once_with(
+                    "GET",
+                    "/v1/models/requests/by-endpoint?endpoint_id=fal-ai%2Fflux-2%2Flora&limit=1",
+                    headers={"Authorization": "Key dummy"},
+                )
+                conn.getresponse.return_value.read.assert_not_called()
+                conn.close.assert_called_once()
+
+    def test_unavailable(self):
+        import fal_once
+
+        with (
+            patch.object(fal_once, "read_key", side_effect=PermissionError),
+            patch("http.client.HTTPSConnection") as factory,
+        ):
+            self.assertEqual(fal_once.probe(), ("none", "configuration_unavailable"))
+            factory.assert_not_called()

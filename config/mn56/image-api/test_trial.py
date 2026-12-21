@@ -111,3 +111,19 @@ class TrialTests(unittest.TestCase):
                 [(100, "prior", "stored")],
             )
         self.fal.read.assert_called_once()
+
+    def test_unsigned_status(self):
+        path = "illustrations/example.png"
+        result = {"path": path, "url": self.storage.sign(path)}
+        for status in (401, 403, 400, 302, 404, 500):
+            self.public.status = status
+            self.public.read.return_value = b"<Error><Code>InvalidArgument</Code><ArgumentName>Authorization</ArgumentName></Error>"
+            self.fal.http.request.side_effect = [self.public, self.signed]
+            self.assertEqual(
+                trial.verify(result, self.storage, self.fal.http),
+                status in (401, 403, 400),
+            )
+        self.public.status = 400
+        self.public.read.return_value = b"<Error><Code>InvalidArgument</Code><ArgumentName>Other</ArgumentName></Error>"
+        self.fal.http.request.side_effect = [self.public]
+        self.assertFalse(trial.verify(result, self.storage, self.fal.http))
