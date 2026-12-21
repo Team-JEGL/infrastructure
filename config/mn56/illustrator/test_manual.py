@@ -344,6 +344,22 @@ class Manual(unittest.TestCase):
                     manual.main(args)
             self.assertEqual(self.send.call_count, 5)
 
+    def test_third_last_checks(self):
+        self.failed_twice()
+        third = ["train", "--third-attempt"]
+        prior = manual.train_slot(3)
+        with patch("admin.confirm_target"):
+            changed = [prior[0], prior[1] + b" "]
+            with patch("manual.train_slot", side_effect=[prior, changed]), self.assertRaises(ValueError):
+                manual.main(third)
+            self.assertFalse(manual.Ledger.path("train.third.intent").exists())
+            with patch("manual.monotonic", side_effect=[0, 120, 121]), self.assertRaises(ValueError):
+                manual.main(third)
+            self.assertTrue(manual.Ledger.path("train.third.intent").exists())
+            with self.assertRaises(ValueError):
+                manual.main(third)
+            self.assertEqual(self.send.call_count, 4)
+
     def test_third_ledger_states(self):
         for mask in range(32):
             names = (*manual.TRAIN_INTENTS, "train.receipt", "train.accepted")
@@ -425,12 +441,16 @@ class Diagnostics(unittest.TestCase):
                 (b'{"detail":[{"type":"validation_error","msg":"SECRET"}]}', "input"),
                 (b'{"SECRET":"invalid api key"}', "unknown_json"),
                 (b'<html>SECRET</html>', "unknown_text"),
+                (b'{"unrelated":"invalid key' + b'x'*4096, "unknown_limit"),
                 (b'x'*4096 + b'insufficient balance', "unknown_limit")]:
             with self.subTest(reason=reason):
                 resp = MagicMock(status=403, headers={})
                 resp.read.side_effect = lambda n: body[:n]
                 self.assertEqual(transfer.fal_rejection(resp), reason)
                 resp.read.assert_called_once_with(4096)
+        resp = MagicMock(status=422, headers={})
+        resp.read.return_value = b'{"detail":[{"msg":"invalid key in input"}]}'
+        self.assertEqual(transfer.fal_rejection(resp), "input")
         resp = MagicMock(status=403, headers={"X-Fal-Error-Type": "account_locked"})
         resp.read.return_value = b""
         self.assertEqual(transfer.fal_rejection(resp), "balance")

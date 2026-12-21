@@ -71,8 +71,12 @@ def fal_rejection(response):
         payload = json.loads(raw.decode("utf-8"))
         unknown = "unknown_json"
     except (ValueError, RecursionError):
-        payload = raw.decode("utf-8", errors="replace")
+        # A partial JSON document can contain unrelated fields or reflected input.
+        payload = "" if raw.lstrip().startswith((b"{", b"[")) else raw.decode("utf-8", errors="replace")
         unknown = "unknown_limit" if len(raw) == 4096 else "unknown_text"
+
+    if response.status == 422:
+        return "input"
 
     def fields(value):
         if isinstance(value, str):
@@ -92,7 +96,7 @@ def fal_rejection(response):
     for reason, hints in FAL_HINTS.items():
         if any(hint in msg for msg in messages for hint in hints):
             return reason
-    return {401: "auth", 422: "input"}.get(response.status, unknown)
+    return {401: "auth"}.get(response.status, unknown)
 
 
 def exchange(method, url, headers, body, limit):
