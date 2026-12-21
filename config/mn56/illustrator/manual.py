@@ -29,6 +29,7 @@ from training import CHECKS, DATA, MODEL, Ledger, Run
 from transfer import GENERATE, TRAIN, Pending, Queue, Storage
 
 ACTIONS = ("upload", "train", "archive", "generate", "preview")
+REUSABLE = ("upload", "train", "archive")
 FILES = ("Ggyaal_Illustrator_Starter.zip", "Ggyaal_Starlit_24.zip",
          "Ggyaal_Starlit_24_clean.zip")
 SOURCES = ("manual.py", "admin.py", "training.py", "transfer.py", "starlit.py")
@@ -76,7 +77,7 @@ def challenge(message):
     require(input(f"{message} [{token}] ") == token)
 
 
-def operator(action):
+def operator(action, *, reuse=False):
     require(action in ACTIONS and sys.stdin.isatty() and sys.stdout.isatty())
     warnings.simplefilter("error", getpass.GetPassWarning)
     require(not os.path.lexists(admin.BASE / ".installing") and not os.path.lexists(admin.RUN))
@@ -85,9 +86,15 @@ def operator(action):
         admin.validate(unit)
         require(admin.prop(unit, "ActiveState") in ("inactive", "failed"))
     require(not os.path.lexists(Ledger.path(action + ".intent")))
-    values = admin.environment("r2", getpass.getpass)
-    if action != "upload":
-        values.update(admin.environment("fal", getpass.getpass))
+    if reuse:
+        require(action in REUSABLE)
+        kinds = ("r2",) if action == "upload" else ("r2", "fal")
+        challenge(f"Approve reading stored {' and '.join(kinds)} credentials once for {action}?")
+        values = admin.existing(*kinds)
+    else:
+        values = admin.environment("r2", getpass.getpass)
+        if action != "upload":
+            values.update(admin.environment("fal", getpass.getpass))
     storage = Storage(values["R2_ACCOUNT_ID"], values["R2_BUCKET"], None, None)
     records = {}
     if action != "upload":
@@ -97,6 +104,9 @@ def operator(action):
     if previous:
         name = previous + ".receipt"
         records[name] = Ledger().read(name)
+    if reuse:
+        scope = digest(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode())
+        admin.confirm_target(action, scope, manual=True)
     challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
     options = dict(action=action, records=records, target=storage.scope)
     if action == "upload":
@@ -238,7 +248,7 @@ def host_check():
     require(os.geteuid() == 0 and Path("/sys/class/dmi/id/product_name").read_text().strip() == "MN56")
 
 
-def launch(action):
+def launch(action, *, reuse=False):
     host_check()
     os.umask(0o077)
     with ExitStack() as stack:
@@ -246,7 +256,7 @@ def launch(action):
         stack.callback(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         identity = admin.identity()
-        options, values = operator(action)
+        options, values = operator(action, reuse=reuse)
         files = inputs(stack) if action == "upload" else []
         nonce = secrets.token_hex(24)
         unit = "ggill-starlit-" + nonce + ".service"
@@ -285,6 +295,8 @@ def launch(action):
 
 
 def main(args):
+    if len(args) == 2 and args[0] in REUSABLE and args[1] == "--reuse-key":
+        return launch(args[0], reuse=True)
     if args == ["generate", "--generation-approved"]:
         return launch("generate")
     require(len(args) == 1 and args[0] != "generate")
