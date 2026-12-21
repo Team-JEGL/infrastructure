@@ -11,6 +11,7 @@ from transfer import GENERATE, MAX_MODEL, TRAIN, TRAIN_V2, progress
 
 DATA = "dataset/24.zip"
 MODEL = "adapter/model.safetensors"
+CONFIG_FILE = "adapter/config.json"
 CHECKS = {"install", "fal", "r2", "visual_review", "metadata",
           "private_bucket", "exclusive_writer", "free_storage_and_requests",
           "reviewed_and_merged"}
@@ -159,6 +160,19 @@ class Run:
         self.storage.store(MODEL, weights)
         manifest = dict(dataset=scope["hashes"][2], weights=receipt["weights"],
                         endpoint=endpoint, steps=1000, request_id=request_id)
+        self.storage.store("manifest/result.json", json.dumps(manifest).encode())
+        self.ledger.record("archive.receipt", receipt)
+
+    def archive_rescue(self, weights, config):
+        scope = self.scope()
+        check_weights(weights)
+        require(isinstance(json.loads(config), dict))
+        receipt = dict(weights=digest(weights), config=digest(config), trigger=scope["trigger"])
+        self.ledger.record("archive.intent", receipt)
+        self.storage.store(MODEL, weights)
+        self.storage.store(CONFIG_FILE, config)
+        manifest = dict(dataset=scope["hashes"][2], weights=receipt["weights"],
+                        config=receipt["config"], endpoint=TRAIN_V2, steps=1000)
         self.storage.store("manifest/result.json", json.dumps(manifest).encode())
         self.ledger.record("archive.receipt", receipt)
 

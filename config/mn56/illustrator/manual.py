@@ -25,8 +25,8 @@ if __name__ == "__main__":
 
 import admin
 from starlit import LIMIT, digest, require
-from training import CHECKS, DATA, MODEL, Ledger, Run
-from transfer import GENERATE, TRAIN, TRAIN_V2, Pending, Queue, Storage, Progress, progress, REASONS
+from training import CHECKS, CONFIG_FILE, DATA, MODEL, Ledger, Run
+from transfer import GENERATE, MAX_MODEL, TRAIN, TRAIN_V2, Pending, Queue, Storage, Progress, progress, REASONS
 
 ACTIONS = ("upload", "train", "train-v2", "archive", "generate", "preview")
 REUSABLE = ("upload", "train", "train-v2", "archive")
@@ -72,6 +72,29 @@ def inputs(stack):
     return files
 
 
+RESCUE = Path("/var/lib/ggyaal-illustrator/rescue")
+RESCUE_FILES = (("model.safetensors", MAX_MODEL), ("config.json", 10_000_000))
+
+
+def rescue_inputs(stack, options):
+    admin.trusted(RESCUE.parent.lstat(), stat.S_IFDIR | 0o700)
+    admin.trusted(RESCUE.lstat(), stat.S_IFDIR | 0o700)
+    record = json.loads(admin.read_record(RESCUE / "verified.json"))
+    require(record["receipt_sha256"] == options["receipt_sha256"])
+    files, hashes = [], []
+    for name, limit in RESCUE_FILES:
+        fd = os.open(RESCUE / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        admin.trusted(info, stat.S_IFREG | 0o600)
+        require(info.st_nlink == 1 and 0 < info.st_size == record[name]["size"] <= limit)
+        require(re.fullmatch("[0-9a-f]{64}", record[name]["sha256"]))
+        hashes.append(record[name]["sha256"])
+        files.append(fd)
+    options["rescue_hashes"] = hashes
+    return files
+
+
 def challenge(message):
     token = secrets.token_hex(4)
     require(input(f"{message} [{token}] ") == token)
@@ -100,7 +123,7 @@ def train_slot(attempt):
     return [admin.read_record(Ledger.path(name)) for name in TRAIN_INTENTS[:attempt-1]]
 
 
-def operator(action, *, reuse=False, attempt=1):
+def operator(action, *, reuse=False, attempt=1, rescue=False):
     require(action in ACTIONS and sys.stdin.isatty() and sys.stdout.isatty())
     warnings.simplefilter("error", getpass.GetPassWarning)
     require(not os.path.lexists(admin.BASE / ".installing") and not os.path.lexists(admin.RUN))
@@ -124,6 +147,8 @@ def operator(action, *, reuse=False, attempt=1):
             challenge("제공자 화면에서 요청 0건, 청구 0 확인 및 두 번째 시도 별도 승인?")
     else:
         require(not os.path.lexists(Ledger.path(action + ".intent")))
+    if rescue:
+        require(action == "archive" and not reuse and not os.path.lexists(Ledger.path("archive.receipt")))
     if reuse:
         require(action in REUSABLE)
         kinds = ("r2",) if action == "upload" else ("r2", "fal")
@@ -131,7 +156,7 @@ def operator(action, *, reuse=False, attempt=1):
         values = admin.existing(*kinds)
     else:
         values = admin.environment("r2", getpass.getpass)
-        if action != "upload":
+        if action != "upload" and not rescue:
             values.update(admin.environment("fal", getpass.getpass))
     storage = Storage(values["R2_ACCOUNT_ID"], values["R2_BUCKET"], None, None)
     records = {}
@@ -145,12 +170,19 @@ def operator(action, *, reuse=False, attempt=1):
     if previous:
         name = previous + ".receipt"
         records[name] = Ledger().read(name)
-    if reuse or attempt > 1 or action == "train-v2":
+    if rescue:
+        require(previous == "train-v2")
+        receipt_hash = digest(admin.read_record(Ledger.path("train-v2.receipt")))
+        del records["train-v2.receipt"]
+    if rescue or reuse or attempt > 1 or action == "train-v2":
         scope = digest(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode())
         admin.confirm_target(action, scope, manual=True)
     challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
     options = dict(action=action, records=records, target=storage.scope)
-    if action == "upload":
+    if rescue:
+        challenge("Store verified local rescue weights and configuration in private R2 once?")
+        options["receipt_sha256"] = receipt_hash
+    elif action == "upload":
         hashes = [getpass.getpass(name + " reviewed SHA-256: ") for name in FILES]
         require(all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes))
         challenge("24 pairs visually reviewed, metadata cleared for transfer, upload once?")
@@ -191,6 +223,9 @@ def steps(options):
         return [["POST", TRAINERS.get(action, GENERATE)]]
     if action == "upload":
         return [["PUT", DATA], ["GET", DATA]]
+    if "rescue_hashes" in options:
+        return [[method, name] for name in (MODEL, CONFIG_FILE, "manifest/result.json")
+                for method in ("PUT", "GET")]
     model = action == "archive"
     trainer = "train-v2" if "train-v2.receipt" in records else "train"
     key = trainer + ".receipt" if model else "generate.receipt"
@@ -206,7 +241,7 @@ def serve(peer, unit, identity, options, values, files):
     require((uid, gid) == identity and pid > 0 and admin.prop(unit, "MainPID") == str(pid))
     send(peer, [options, values])
     if files:
-        socket.send_fds(peer, [b"zip"], files)
+        socket.send_fds(peer, [b"rescue" if "rescue_hashes" in options else b"zip"], files)
     action = options["action"]
     ledger = Ledger()
     state = progress.get() or Progress()
@@ -226,13 +261,15 @@ def serve(peer, unit, identity, options, values, files):
 
     # Downloads are read-only. Consume the write slot just before the first mutation.
     for index, (method, path) in enumerate(steps(options)):
-        if method in ("PUT", "POST") and path != "manifest/result.json":
+        if method in ("PUT", "POST") and path not in (CONFIG_FILE, "manifest/result.json"):
             kind, intent = next_packet()
             require(kind == "intent")
             if action in TRAINERS:
                 require(0 <= monotonic() - options["checked"] <= 120)
                 require(intent["steps"] == 1000 and intent["endpoint"] == TRAINERS[action]
                         and intent["attempts"] == 1 and Decimal(intent["usd"]) == Decimal(options["price"]))
+            if "rescue_hashes" in options:
+                require([intent["weights"], intent["config"]] == options["rescue_hashes"])
             if action == "upload":
                 require(intent["hashes"] == options["hashes"] and intent["target"] == options["target"])
             state.stage, state.reason = "의도 기록", "ledger"
@@ -273,7 +310,7 @@ def serve(peer, unit, identity, options, values, files):
         packet = next_packet()
     kind, receipt = packet
     require(kind == "receipt")
-    if action == "upload":
+    if action == "upload" or "rescue_hashes" in options:
         require(receipt == intent)
     elif action in (*TRAINERS, "generate"):
         require(re.fullmatch("[a-zA-Z0-9_-]{1,128}", receipt))
@@ -326,7 +363,16 @@ def work(peer):
                         "generate": "separate_generation_approval"}[action]
 
     run = Run(storage, queue, ledger, confirm)
-    if action == "upload":
+    if "rescue_hashes" in options:
+        message, fds, flags, _ = socket.recv_fds(peer, 8, len(RESCUE_FILES))
+        with ExitStack() as stack:
+            files = [stack.enter_context(os.fdopen(fd, "rb")) for fd in fds]
+            require(message == b"rescue" and len(files) == len(RESCUE_FILES) and not flags & socket.MSG_CTRUNC)
+            blobs = [file.read(limit + 1) for file, (_, limit) in zip(files, RESCUE_FILES)]
+            require(all(0 < len(blob) <= limit for blob, (_, limit) in zip(blobs, RESCUE_FILES)))
+            require([digest(blob) for blob in blobs] == options["rescue_hashes"])
+            run.archive_rescue(*blobs)
+    elif action == "upload":
         message, fds, flags, _ = socket.recv_fds(peer, 8, len(FILES))
         with ExitStack() as stack:
             files = [stack.enter_context(os.fdopen(fd, "rb")) for fd in fds]
@@ -352,7 +398,7 @@ def host_check():
     require(os.geteuid() == 0 and Path("/sys/class/dmi/id/product_name").read_text().strip() == "MN56")
 
 
-def launch(action, *, reuse=False, attempt=1):
+def launch(action, *, reuse=False, attempt=1, rescue=False):
     host_check()
     os.umask(0o077)
     with ExitStack() as stack:
@@ -362,9 +408,11 @@ def launch(action, *, reuse=False, attempt=1):
         identity = admin.identity()
         state = progress.get()
         state.stage = "승인 및 입력 검사"
-        options, values = operator(action, reuse=reuse, attempt=attempt)
+        options, values = operator(action, reuse=reuse, attempt=attempt, rescue=rescue)
         state.stage = "작업자 시작"
         files = inputs(stack) if action == "upload" else []
+        if rescue:
+            files = rescue_inputs(stack, options)
         nonce = secrets.token_hex(24)
         unit = "ggill-starlit-" + nonce + ".service"
         listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
@@ -408,6 +456,8 @@ def main(args):
     for attempt, flag in ((2, "--second-attempt"), (3, "--third-attempt")):
         if args in (["train", flag], ["train", flag, "--reuse-key"], ["train", "--reuse-key", flag]):
             return launch("train", reuse="--reuse-key" in args, attempt=attempt)
+    if args == ["archive", "--rescue"]:
+        return launch("archive", rescue=True)
     if len(args) == 2 and args[0] in REUSABLE and args[1] == "--reuse-key":
         return launch(args[0], reuse=True)
     if args == ["generate", "--generation-approved"]:

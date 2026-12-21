@@ -318,6 +318,66 @@ class Manual(unittest.TestCase):
             manual.main(["train", "--third-attempt"])
         return manual.v2_slot()
 
+    def rescue_fixture(self):
+        manual.main(["upload"])
+        ledger = manual.Ledger()
+        ledger.record("train-v2.receipt", "id-1")
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = parent / "rescue"
+        root.mkdir(mode=0o700)
+        self.enterContext(patch.object(manual, "RESCUE", root))
+        self.enterContext(patch("admin.confirm_target"))
+        record = dict(receipt_sha256=manual.digest(ledger.path("train-v2.receipt").read_bytes()))
+        model = self.fake("GET", "/model", {}, None, 1000)
+        for name, data in (("model.safetensors", model), ("config.json", b'{"steps":1000}')):
+            admin.save(root / name, data)
+            record[name] = dict(size=len(data), sha256=manual.digest(data))
+        admin.save(root / "verified.json", json.dumps(record).encode())
+        self.send.reset_mock()
+        return root
+
+    def test_rescue_archive_once(self):
+        root = self.rescue_fixture()
+        with patch("admin.existing", side_effect=AssertionError), patch(
+                "getpass.getpass", side_effect=lambda p: self.secret(p) if p.startswith("R2_") else self.fail()):
+            manual.main(["archive", "--rescue"])
+        self.assertEqual([c.args[0] for c in self.send.call_args_list], ["PUT", "GET"] * 3)
+        self.assertTrue(all(".r2.cloudflarestorage.com/" in c.args[1] for c in self.send.call_args_list))
+        self.assertEqual(self.send.call_args_list[0].args[3], (root / "model.safetensors").read_bytes())
+        self.assertEqual(self.send.call_args_list[2].args[3], (root / "config.json").read_bytes())
+        self.assertNotIn(b"id-1", self.send.call_args_list[4].args[3])
+        self.assertEqual(manual.Ledger().read("archive.receipt"), manual.Ledger().read("archive.intent"))
+        for args in (["archive"], ["archive", "--rescue"]):
+            with self.assertRaises(ValueError):
+                manual.main(args)
+        self.assertEqual(self.send.call_count, 6)
+
+    def test_rescue_rejects_changes_before_put(self):
+        root = self.rescue_fixture()
+        for name in ("model.safetensors", "config.json"):
+            path = root / name
+            original = path.read_bytes()
+            path.write_bytes(b"x" * len(original))
+            with self.assertRaises((ValueError, ConnectionError)):
+                manual.main(["archive", "--rescue"])
+            path.write_bytes(original)
+        with patch.object(manual, "digest", return_value="0"*64), self.assertRaises(ValueError):
+            manual.main(["archive", "--rescue"])
+        self.assertFalse(manual.Ledger.path("archive.intent").exists())
+        self.send.assert_not_called()
+
+    def test_rescue_lost_put_blocks_both_paths(self):
+        self.rescue_fixture()
+        self.send.side_effect = TimeoutError
+        with self.assertRaises((TimeoutError, ConnectionError, ValueError)):
+            manual.main(["archive", "--rescue"])
+        self.assertTrue(manual.Ledger.path("archive.intent").exists())
+        self.assertFalse(manual.Ledger.path("archive.receipt").exists())
+        for args in (["archive"], ["archive", "--rescue"]):
+            with self.assertRaises(ValueError):
+                manual.main(args)
+        self.send.assert_called_once()
+
     def test_v2_archive(self):
         prior = self.failed_three()
         self.send.side_effect = self.fake
@@ -543,6 +603,37 @@ class Diagnostics(unittest.TestCase):
                 with self.assertRaises((ValueError, OSError)):
                     transfer.Queue("SENSITIVE", lambda *_: True).call("SENSITIVE", {})
                 self.assertEqual(state.packet(), ["failure", reason, sent, code])
+
+    def test_status_get_codes(self):
+        def response(code, status):
+            reply = MagicMock(status=code)
+            reply.headers.get_all.return_value = []
+            reply.read.return_value = json.dumps(dict(status=status, request_id="id-1")).encode()
+            return reply
+
+        for code, status, expected in (
+                (202, "IN_QUEUE", transfer.Pending), (202, "IN_PROGRESS", transfer.Pending),
+                (202, "COMPLETED", ValueError), (200, "FAILED", ValueError),
+                (200, "CANCELLED", ValueError), (200, "COMPLETED", None)):
+            with self.subTest(code=code, status=status), patch("http.client.HTTPSConnection") as client:
+                conn = client.return_value
+                conn.getresponse.side_effect = [response(code, status), response(200, "output")]
+                queue = transfer.Queue("dummy", lambda *_: True)
+                if expected:
+                    with self.assertRaises(expected) as caught:
+                        queue.result(transfer.TRAIN_V2, "id-1")
+                    self.assertIs(type(caught.exception), expected)
+                else:
+                    self.assertEqual(queue.result(transfer.TRAIN_V2, "id-1")["status"], "output")
+                path = "/" + transfer.TRAIN_V2 + "/requests/id-1"
+                self.assertEqual([c.args for c in conn.request.call_args_list],
+                                 [("GET", path + "/status")] + ([] if expected else [("GET", path)]))
+
+    def test_result_get_rejects_202(self):
+        with patch("http.client.HTTPSConnection") as client:
+            client.return_value.getresponse.return_value.status = 202
+            with self.assertRaises(ValueError):
+                transfer.Queue("dummy", lambda *_: True).call(transfer.TRAIN_V2 + "/requests/id-1")
 
     def test_queue_wire(self):
         # Real http.client framing and response parser, entirely over a socket pair.
