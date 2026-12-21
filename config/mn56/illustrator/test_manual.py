@@ -6,7 +6,7 @@ import socket
 import struct
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import admin
 import manual
@@ -98,6 +98,79 @@ class Manual(unittest.TestCase):
                 pass
 
         return Process()
+
+    def stored(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(admin, "CONFIG", folder))
+        path = folder / "env"
+        path.touch(mode=0o600)
+        path.write_text("".join(f"{name}={self.secret(name)}\n" for name in admin.FIELDS["r2"]))
+        return path
+
+    def test_reuse(self):
+        path = self.stored()
+        terminal = MagicMock()
+        terminal.__enter__.return_value = terminal
+        terminal.readline.side_effect = lambda size: terminal.write.call_args.args[0].split()[-3] + "\n"
+        opened = self.enterContext(patch("admin.open", create=True, return_value=terminal))
+        read = self.enterContext(patch("admin.existing", wraps=admin.existing))
+        self.enterContext(patch("admin.environment", side_effect=AssertionError))
+        manual.main(["upload", "--reuse-key"])
+        original = path.read_text()
+        with self.assertRaises(RuntimeError):
+            manual.main(["train", "--reuse-key"])
+        path.write_text(original.replace("=test", "=other") + "FAL_KEY=dummy\n")
+        with self.assertRaises(ValueError):
+            manual.main(["train", "--reuse-key"])
+        self.assertEqual(terminal.write.call_count, 1)
+        path.write_text(original + "FAL_KEY=dummy\n")
+        manual.main(["train", "--reuse-key"])
+        with self.assertRaises(ValueError):
+            manual.main(["train", "--reuse-key"])
+        manual.main(["archive", "--reuse-key"])
+        self.assertEqual(read.call_args_list, [call("r2")] + [call("r2", "fal")] * 4)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(opened.call_args_list, [call("/dev/tty", mode, encoding="ascii")
+                                                 for mode in ("w", "r")] * 3)
+        for item in terminal.write.call_args_list:
+            self.assertIn(manual.digest(b"a"*32 + b"/test"), item.args[0])
+            self.assertNotIn("dummy", item.args[0])
+
+    def test_reuse_denied(self):
+        with patch("admin.existing") as read, patch("builtins.input", return_value=""):
+            for action in manual.REUSABLE:
+                with self.assertRaises(ValueError):
+                    manual.main([action, "--reuse-key"])
+            read.assert_not_called()
+        with patch("manual.launch") as launch:
+            for args in (["preview"], ["generate"], ["generate", "--generation-approved"],
+                         ["upload", "--reuse-key"]):
+                with self.assertRaises(ValueError):
+                    manual.main([*args, "--reuse-key"])
+            launch.assert_not_called()
+
+    def test_reuse_invalid_file_and_target_denial(self):
+        path = self.stored()
+        with patch("admin.open", create=True) as tty:
+            tty.return_value.__enter__.return_value.readline.return_value = "\n"
+            with self.assertRaises(RuntimeError):
+                manual.main(["upload", "--reuse-key"])
+            tty.reset_mock()
+            saved = path.rename(path.with_name("saved"))
+            path.symlink_to(saved)
+            with self.assertRaises(OSError):
+                manual.main(["upload", "--reuse-key"])
+            path.unlink()
+            path.hardlink_to(saved)
+            with self.assertRaises(RuntimeError):
+                manual.main(["upload", "--reuse-key"])
+            path.unlink()
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY, 0o400), "wb") as out:
+                out.write(saved.read_bytes())
+            with self.assertRaises(RuntimeError):
+                manual.main(["upload", "--reuse-key"])
+            tty.assert_not_called()
+        manual.subprocess.Popen.assert_not_called()
 
     def test_end_to_end(self):
         manual.main(["upload"])

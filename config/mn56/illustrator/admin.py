@@ -146,9 +146,9 @@ def trusted(info, mode):
 CONFIG = Path("/etc/ggyaal-illustrator")
 
 
-def existing(kind):
+def existing(kind, *additional):
     # Only simple, single-line assignments. Never evaluate shell or dotenv syntax.
-    wanted = {name.encode(): name for name in FIELDS[kind]}
+    wanted = {name.encode(): name for group in (kind, *additional) for name in FIELDS[group]}
     values = {}
     directory = os.open(CONFIG, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -274,15 +274,17 @@ def authorize(command, unit, uid, gid, nonce, scope):
         started.result()
 
 
-def confirm_target(command, scope):
+def confirm_target(command, scope, *, manual=False):
     # Do not send target fingerprints to redirected stdout/stderr.
     with open("/dev/tty", "w", encoding="ascii") as out, open("/dev/tty", "r", encoding="ascii") as src:
         require(out.isatty() and src.isatty())
         challenge = secrets.token_hex(8)
-        out.write(f"R2 {command} account/bucket SHA-256: {scope}\n"
+        prompt = ("Confirm exact private target, exclusive writer and free quota." if manual else
                   "Confirm exact private target, free Standard storage (including residual 32 bytes), "
                   "free Class A/B quota, exclusive probe writer, no events or retention locks, "
-                  f"and safe cleanup. Type {challenge} to approve: ")
+                  "and safe cleanup.")
+        out.write(f"R2 {command} account/bucket SHA-256: {scope}\n"
+                  f"{prompt} Type {challenge} to approve: ")
         out.flush()
         require(src.readline(18) == challenge + "\n")
 
