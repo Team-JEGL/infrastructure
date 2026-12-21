@@ -10,8 +10,11 @@ timeout 60 python -IB config/mn56/check_r2_offline.py
 ```
 
 별도 PYTHONPATH, 외부 서비스, 실제 키가 필요 없다. 실행기는 각 모듈 파일과
-Gate 13건, 원장 5건, 패스키 12건 이상의 실행을 요구한다. 누락, 건너뛰기,
-예상된 실패도 실패로 처리한다. CI 의존성 준비에는 네트워크가 필요하다.
+9bddb39 기준 필수 ID 30개(Gate 13건, 원장 5건, 패스키 12건)를 확인한다.
+각 ID가 정확히 한 번 성공해야 한다. 다른 ID로 대체하거나 중복 실행하면 실패한다.
+새 ID의 성공은 허용하며 건너뛰기와 예상된 실패도 거부한다. CI 의존성 준비에는 네트워크가 필요하다.
+실행기 자체의 대체·누락·중복·skip·실패·추가 회귀 검사는 저장소 루트에서
+`timeout 380 python -IB config/mn56/test_check_r2_offline.py`로 실행한다.
 테스트는 가상 CTAP2, 임시 SQLite, 합성 Snapshot과 MockWire만 사용한다.
 
 ## 신뢰 경계
