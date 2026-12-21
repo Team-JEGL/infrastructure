@@ -1,10 +1,13 @@
 """Run all image API tests and require the reviewed baseline to pass."""
 
+import ast
 import sys
 import unittest
+from collections import Counter
+from pathlib import Path
 
 # Keep this independent of discovery so a removed or renamed test cannot disappear silently.
-REQUIRED = {
+REQUIRED = (
     "test_preflight.PreflightTests.test_independent_status",
     "test_preflight.PreflightTests.test_no_config",
     "test_preflight.PreflightTests.test_no_leak",
@@ -35,13 +38,19 @@ REQUIRED = {
     "test_trial.TrialTests.test_uncertain",
     "test_trial.TrialTests.test_unsigned_message",
     "test_trial.TrialTests.test_unsigned_status",
-}
+)
 
 
 def loopback_only(event, args):
-    if event == "socket.getaddrinfo":
+    # Guard against accidental Python network calls, not a sandbox for arbitrary
+    # native code or independently launched programs.
+    if event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"):
         host = args[0]
-    elif event in ("socket.connect", "socket.bind"):
+    elif event == "socket.getnameinfo":
+        host = args[0][0]
+    elif event == "socket.sendmsg":
+        raise PermissionError("Unsupported address lookup or message in offline tests")
+    elif event in ("socket.connect", "socket.bind", "socket.sendto"):
         host = args[1][0]
     else:
         return
@@ -49,14 +58,42 @@ def loopback_only(event, args):
         raise PermissionError("Offline tests require a loopback address")
 
 
+def check_definitions():
+    # Discovery cannot see an earlier method overwritten by a later definition.
+    for path in Path(".").glob("test*.py"):
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        for scope in (
+            tree,
+            *(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)),
+        ):
+            names = set()
+            for node in scope.body:
+                if not isinstance(
+                    node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+                ):
+                    continue
+                if node.name in names and (
+                    isinstance(node, ast.ClassDef) or node.name.startswith("test")
+                ):
+                    raise SystemExit(
+                        f"Duplicate test definition in {path}: {node.name}"
+                    )
+                names.add(node.name)
+
+
 class OfflineResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.passed = set()
+        self.started = Counter()
+        self.passed = Counter()
+
+    def startTest(self, test):
+        self.started[test.id()] += 1
+        super().startTest(test)
 
     def addSuccess(self, test):
         super().addSuccess(test)
-        self.passed.add(test.id())
+        self.passed[test.id()] += 1
 
 
 # Spawned restart-test processes also load this file as __mp_main__.
@@ -64,9 +101,15 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
+    if len(REQUIRED) != 30 or len(set(REQUIRED)) != 30:
+        raise SystemExit("Expected 30 distinct baseline test IDs")
+    check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)
-    missing = REQUIRED - result.passed
+    duplicates = {name for name, count in result.started.items() if count > 1}
+    if duplicates:
+        raise SystemExit(f"Duplicate image API tests: {sorted(duplicates)}")
+    missing = {name for name in REQUIRED if result.passed[name] != 1}
     if missing:
         raise SystemExit(f"Required image API tests did not pass: {sorted(missing)}")
     raise SystemExit(
