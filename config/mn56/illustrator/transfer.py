@@ -19,6 +19,10 @@ REASONS = {
     "prepare": "사전 검사 실패", "connect": "연결 실패", "timeout": "시간 초과",
     "transport": "통신 실패", "http": "HTTP 거절", "length": "응답 길이 오류",
     "format": "응답 형식 오류", "missing": "접수 번호 없음", "ledger": "원장 기록 실패",
+    "balance": "잔액 소진/계정 잠금", "scope": "키 권한·범위", "endpoint": "엔드포인트 접근 제한",
+    "auth": "인증 실패", "input": "입력 오류", "unknown_json": "알 수 없는 사유(JSON)",
+    "unknown_text": "알 수 없는 사유(비 JSON)", "unknown_limit": "알 수 없는 사유(4096바이트 한도)",
+    "unreadable": "알 수 없는 사유(읽기 실패)",
     "worker": "작업자 통신 실패",
 }
 progress = ContextVar("progress", default=None)
@@ -40,6 +44,61 @@ class Progress:
         return ["failure", self.reason, self.sent, self.status]
 
 
+# Match only diagnostic fields. Provider text and headers never cross the socket.
+FAL_HINTS = {
+    "balance": ("exhausted balance", "balance exhausted", "insufficient balance", "insufficient credits",
+                "account locked", "locked account", "user is locked", "spending limit", "spend limit",
+                "out of credits", "balance depleted", "account is locked", "balance is exhausted", "spending cap"),
+    "endpoint": ("endpoint access", "access to this endpoint", "access to the endpoint",
+                 "access to model", "access to this model", "model not allowed", "model restriction",
+                 "endpoint not allowed", "model access", "cannot access endpoint", "access to endpoint",
+                 "access to this application", "model is not allowed", "restricted endpoint"),
+    "scope": ("insufficient permission", "missing permission", "insufficient scope", "key scope",
+              "invalid scope", "required scope", "key permission", "permission denied for api key"),
+    "auth": ("invalid api key", "invalid key", "invalid credentials", "authentication required",
+             "unauthorized", "authentication failed"),
+    "input": ("validation error", "invalid input", "invalid parameter", "field required"),
+}
+
+
+def fal_rejection(response):
+    header = response.headers.get("X-Fal-Error-Type")
+    try:
+        raw = response.read(4096)
+    except (OSError, http.client.HTTPException, ValueError):
+        return "unreadable"
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        unknown = "unknown_json"
+    except (ValueError, RecursionError):
+        # A partial JSON document can contain unrelated fields or reflected input.
+        payload = "" if raw.lstrip().startswith((b"{", b"[")) else raw.decode("utf-8", errors="replace")
+        unknown = "unknown_limit" if len(raw) == 4096 else "unknown_text"
+
+    if response.status == 422:
+        return "input"
+
+    def fields(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, list):
+            for item in value:
+                yield from fields(item)
+        elif isinstance(value, dict):
+            for key in ("detail", "type", "error_type", "error", "message", "msg", "code"):
+                if key in value:
+                    yield from fields(value[key])
+
+    try:
+        messages = [re.sub(r"[-_ ]+", " ", msg.lower()) for msg in fields([header, payload])]
+    except RecursionError:
+        return unknown
+    for reason, hints in FAL_HINTS.items():
+        if any(hint in msg for msg in messages for hint in hints):
+            return reason
+    return {401: "auth"}.get(response.status, unknown)
+
+
 def exchange(method, url, headers, body, limit):
     parts = urlsplit(url)
     require(parts.scheme == "https" and parts.netloc == parts.hostname)
@@ -55,6 +114,9 @@ def exchange(method, url, headers, body, limit):
         response = conn.getresponse()
         state.set("http" if not 200 <= response.status < 300 else "format",
                   "전송됨", response.status)
+        if parts.hostname == "queue.fal.run" and 400 <= response.status < 500:
+            state.reason = fal_rejection(response)
+            raise ValueError
         if method == "POST" and 200 <= response.status < 300 and state.accepted:
             state.accepted(response.status)
         require(response.status in ((200, 201, 202) if method == "POST" else (200,)))

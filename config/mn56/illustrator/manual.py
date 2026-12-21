@@ -77,16 +77,19 @@ def challenge(message):
     require(input(f"{message} [{token}] ") == token)
 
 
-def train_slot(second):
-    for name in ("train.receipt", "train.accepted", "train.second.intent"):
+TRAIN_INTENTS = ("train.intent", "train.second.intent", "train.third.intent")
+
+
+def train_slot(attempt):
+    require(attempt in (1, 2, 3))
+    for name in ("train.receipt", "train.accepted", *TRAIN_INTENTS[attempt-1:]):
         require(not os.path.lexists(Ledger.path(name)))
-    path = Ledger.path("train.intent")
-    require(os.path.lexists(path) == second)
-    if second:
-        return admin.read_record(path)
+    for name in TRAIN_INTENTS[:attempt-1]:
+        require(os.path.lexists(Ledger.path(name)))
+    return [admin.read_record(Ledger.path(name)) for name in TRAIN_INTENTS[:attempt-1]]
 
 
-def operator(action, *, reuse=False, second=False):
+def operator(action, *, reuse=False, attempt=1):
     require(action in ACTIONS and sys.stdin.isatty() and sys.stdout.isatty())
     warnings.simplefilter("error", getpass.GetPassWarning)
     require(not os.path.lexists(admin.BASE / ".installing") and not os.path.lexists(admin.RUN))
@@ -94,10 +97,14 @@ def operator(action, *, reuse=False, second=False):
     for unit in admin.UNITS.values():
         admin.validate(unit)
         require(admin.prop(unit, "ActiveState") in ("inactive", "failed"))
-    require(not second or action == "train")
+    require(attempt == 1 or action == "train")
     if action == "train":
-        first = train_slot(second)
-        if second:
+        prior = train_slot(attempt)
+        if attempt == 3:
+            challenge("제공자 화면에서 앞선 두 시도 합계 요청 0건, 청구 0 확인?")
+            challenge("앞선 거절 원인 해결 확인?")
+            challenge("세 번째이자 마지막 학습 1회 별도 유료 승인 확인?")
+        elif attempt == 2:
             challenge("제공자 화면에서 요청 0건, 청구 0 확인 및 두 번째 시도 별도 승인?")
     else:
         require(not os.path.lexists(Ledger.path(action + ".intent")))
@@ -119,7 +126,7 @@ def operator(action, *, reuse=False, second=False):
     if previous:
         name = previous + ".receipt"
         records[name] = Ledger().read(name)
-    if reuse or second:
+    if reuse or attempt > 1:
         scope = digest(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode())
         admin.confirm_target(action, scope, manual=True)
     challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
@@ -130,12 +137,18 @@ def operator(action, *, reuse=False, second=False):
         challenge("24 pairs visually reviewed, metadata cleared for transfer, upload once?")
         options.update(hashes=hashes, checks=dict.fromkeys(CHECKS, True))
     elif action == "train":
-        if second:
-            original = json.loads(first)
-            require(original["target"] == storage.scope and original["attempts"] == 1
-                    and original["endpoint"] == TRAIN and original["steps"] == 1000
-                    and original["hashes"] == records["upload.receipt"]["hashes"])
-            options["first_sha256"] = digest(first)
+        links = {}
+        for number, raw in enumerate(prior, 1):
+            record = json.loads(raw)
+            require(record["target"] == storage.scope and record["attempts"] == number
+                    and record["endpoint"] == TRAIN and record["steps"] == 1000)
+            if number == 1:
+                require(record["hashes"] == records["upload.receipt"]["hashes"])
+                links["first_sha256"] = digest(raw)
+            else:
+                require(record["first_sha256"] == links["first_sha256"])
+                links["second_sha256"] = digest(raw)
+        options.update(attempt=attempt, links=links)
         price = input("Official fal-ai/flux-2-trainer 1000 steps total USD now: ")
         require(re.fullmatch(r"[0-6](?:\.[0-9]{1,6})?", price))
         require(0 < Decimal(price) <= Decimal("6.40"))
@@ -199,13 +212,16 @@ def serve(peer, unit, identity, options, values, files):
             if action == "upload":
                 require(intent["hashes"] == options["hashes"] and intent["target"] == options["target"])
             state.stage, state.reason = "의도 기록", "ledger"
-            if action == "train" and "first_sha256" in options:
-                sha = digest(train_slot(True))
-                require(sha == options["first_sha256"])
+            if action == "train":
+                attempt = options["attempt"]
+                prior = train_slot(attempt)
+                require([digest(raw) for raw in prior] == list(options["links"].values()))
                 require(intent["target"] == options["target"]
                         and intent["hashes"] == options["records"]["upload.receipt"]["hashes"])
-                ledger.record("train.second.intent", dict(first_sha256=sha, attempts=2,
-                              usd=options["price"], steps=1000, endpoint=TRAIN, target=options["target"]))
+                record = intent if attempt == 1 else dict(
+                    options["links"], attempts=attempt, usd=options["price"],
+                    steps=1000, endpoint=TRAIN, target=options["target"])
+                ledger.record(TRAIN_INTENTS[attempt-1], record)
             else:
                 ledger.record(action + ".intent", intent)
             send(peer, True)
@@ -307,7 +323,7 @@ def host_check():
     require(os.geteuid() == 0 and Path("/sys/class/dmi/id/product_name").read_text().strip() == "MN56")
 
 
-def launch(action, *, reuse=False, second=False):
+def launch(action, *, reuse=False, attempt=1):
     host_check()
     os.umask(0o077)
     with ExitStack() as stack:
@@ -317,7 +333,7 @@ def launch(action, *, reuse=False, second=False):
         identity = admin.identity()
         state = progress.get()
         state.stage = "승인 및 입력 검사"
-        options, values = operator(action, reuse=reuse, second=second)
+        options, values = operator(action, reuse=reuse, attempt=attempt)
         state.stage = "작업자 시작"
         files = inputs(stack) if action == "upload" else []
         nonce = secrets.token_hex(24)
@@ -360,9 +376,9 @@ def launch(action, *, reuse=False, second=False):
 def main(args):
     state = Progress()
     progress.set(state)
-    if args in (["train", "--second-attempt"], ["train", "--second-attempt", "--reuse-key"],
-                ["train", "--reuse-key", "--second-attempt"]):
-        return launch("train", reuse="--reuse-key" in args, second=True)
+    for attempt, flag in ((2, "--second-attempt"), (3, "--third-attempt")):
+        if args in (["train", flag], ["train", flag, "--reuse-key"], ["train", "--reuse-key", flag]):
+            return launch("train", reuse="--reuse-key" in args, attempt=attempt)
     if len(args) == 2 and args[0] in REUSABLE and args[1] == "--reuse-key":
         return launch(args[0], reuse=True)
     if args == ["generate", "--generation-approved"]:
