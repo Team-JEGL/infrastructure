@@ -9,7 +9,7 @@ import time
 
 import webauthn
 from webauthn.helpers.structs import (
-    AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor, UserVerificationRequirement,
+    AuthenticatorSelectionCriteria, CredentialDeviceType, PublicKeyCredentialDescriptor, UserVerificationRequirement,
 )
 
 import admin
@@ -20,7 +20,13 @@ USER = "mn56-fal-owner"
 ACTION = "fal-free-read-once"
 STORE = Path("/var/lib/ggill-fal-approval")
 LIFETIME = 300
+LIFETIME_NS = LIFETIME * 1_000_000_000
 UV = UserVerificationRequirement.REQUIRED
+
+
+def require_single_device(result):
+    admin.require(getattr(result, "credential_device_type", None) is CredentialDeviceType.SINGLE_DEVICE)
+    admin.require(getattr(result, "credential_backed_up", None) is False)
 
 
 def trust():
@@ -40,7 +46,7 @@ def now():
 class Request:
     def __init__(self, enroll=False):
         self.pin = None if enroll else trust()
-        self.started = time.clock_gettime(time.CLOCK_BOOTTIME)
+        self.started_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         self.issued = now()
         self.number = secrets.token_hex(32)
         self.challenge = json.dumps([
@@ -62,7 +68,8 @@ class Request:
 
     def fresh(self):
         admin.require(self.issued <= now() < self.issued + LIFETIME)
-        admin.require(0 <= time.clock_gettime(time.CLOCK_BOOTTIME) - self.started < LIFETIME)
+        elapsed_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - self.started_ns
+        admin.require(0 <= elapsed_ns < LIFETIME_NS)
 
     def accept(self, raw):
         self.fresh()
@@ -73,6 +80,7 @@ class Request:
                         expected_rp_id=RP, expected_origin=ORIGIN, require_user_verification=True)
         if self.pin is None:
             result = webauthn.verify_registration_response(**expected)
+            require_single_device(result)
             self.fresh()
             # Candidate only. Never trust the enrollment channel automatically.
             print(hashlib.sha256(raw).hexdigest())
@@ -83,6 +91,7 @@ class Request:
         result = webauthn.verify_authentication_response(
             **expected, credential_public_key=bytes.fromhex(self.pin["key"]),
             credential_current_sign_count=self.pin["count"])
+        require_single_device(result)
         admin.require(result.credential_id == bytes.fromhex(self.pin["id"]))
         self.fresh()
         admin.save(STORE / (self.number + ".used"), b"used")

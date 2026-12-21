@@ -354,6 +354,8 @@ sudo /usr/bin/python3 -IB manual.py preview
   RP ID는 localhost 전체에 걸친다. 다른 포트도 격리 경계가 아니다. 전용 장치와
   포트 소유권을 보장할 수 없으면 사용하지 않는다. 데모와 실사용 장치를 분리한다.
 - 승인자 mn56-fal-owner 한 명이 단독 보유한 PIN 또는 생체 확인 가능한 인증기를 쓴다.
+  등록과 기존 등록분을 포함한 매 승인에서 검증 결과가 단일 장치(BE=0), 미백업(BS=0)으로
+  명확한 경우만 허용한다. 백업 가능·백업됨·판정 불가는 거부한다.
   동기화 계정 공유 금지. UV는 인증기 사용자 확인이며 실명이나 하드웨어 출처 증명은 아니다.
   최초 신원과 공개키의 결합은 관리자가 대면 확인한다. 서버는 발급 origin, RP ID 해시,
   등록된 credential ID와 공개키 서명, UP·UV, 요청 전체를 webauthn으로 검증한다.
@@ -391,8 +393,8 @@ sudo /usr/bin/python3 -IB manual.py preview
 실사용 장치와 분리된 테스트 장치에서 테스트용 패스키만 사용한다. 위 의존성과
 Playwright 1.58.0 및 대응 Chromium이 미리 준비된 환경에서 이 디렉터리 기준으로 실행한다.
 
-- `timeout 60 python -B -m unittest discover -v`로 가상 CTAP2 등록·승인부터 모의 GET까지
-  확인한다. webauthn이 없으면 승인 테스트는 건너뛰므로 skipped를 성공으로 간주하지 않는다.
+- `timeout 60 python -B check_offline.py`로 가상 CTAP2 등록·승인부터 모의 GET까지
+  확인한다. CI는 필수 승인 테스트 누락 또는 테스트 건너뛰기가 있으면 실패한다.
 - 사람이 직접 확인할 때는 테스트 관리자가 일반 계정으로 `timeout 600 python -B demo_approval.py`를
   실행한다. 사용자는 위 localhost 주소에서 모의 등록 → 모의 검증기로 전달 → 1회 승인으로 이동
   → 승인 → 모의 검증기로 전달 순으로 진행한다. 결과는 ‘모의 fal PASS · 소진 완료’다.

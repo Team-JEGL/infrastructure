@@ -36,7 +36,18 @@ class Approval(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             approval.Request()
 
-    def test_browser(self):
+    def test_unknown_flags(self):
+        from types import SimpleNamespace
+        single = approval.CredentialDeviceType.SINGLE_DEVICE
+        for fields in ({}, {"credential_device_type": single},
+                       {"credential_backed_up": False},
+                       {"credential_device_type": "single_device", "credential_backed_up": False},
+                       *({"credential_device_type": single, "credential_backed_up": value}
+                         for value in (True, None, 0))):
+            with self.subTest(fields=fields), self.assertRaises(RuntimeError):
+                approval.require_single_device(SimpleNamespace(**fields))
+
+    def browser(self, **flags):
         from playwright.sync_api import expect, sync_playwright
         driver = self.enterContext(sync_playwright())
         browser = driver.chromium.launch(executable_path=os.getenv("TEST_CHROMIUM"))
@@ -48,7 +59,7 @@ class Approval(unittest.TestCase):
         cdp.send("WebAuthn.enable")
         authenticator = cdp.send("WebAuthn.addVirtualAuthenticator", {"options": {
             "protocol": "ctap2", "transport": "internal", "hasUserVerification": True,
-            "isUserVerified": True, "automaticPresenceSimulation": True}})
+            "isUserVerified": True, "automaticPresenceSimulation": True, **flags}})
         page.set_default_timeout(4000)
 
         def click(request):
@@ -60,6 +71,65 @@ class Approval(unittest.TestCase):
             self.assertIn(hashlib.sha256(raw).hexdigest(), page.inner_text("#digest"))
             return raw
 
+        self.addCleanup(cdp.send, "WebAuthn.removeVirtualAuthenticator", authenticator)
+        return click
+
+    def test_backup_eligible(self):
+        self.reject_backup(False)
+
+    def test_backed_up(self):
+        self.reject_backup(True)
+
+    def reject_backup(self, backed_up):
+        click = self.browser(defaultBackupEligibility=True, defaultBackupState=backed_up)
+        enroll = approval.Request(True)
+        raw = click(enroll)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(RuntimeError):
+            enroll.accept(raw)
+        self.assertEqual(output.getvalue(), "")
+        self.assertFalse(self.pin.exists())
+
+        # Recreate a pre-policy owner record from this valid registration.
+        result = approval.webauthn.verify_registration_response(
+            credential=json.loads(raw), expected_challenge=enroll.challenge,
+            expected_rp_id=approval.RP, expected_origin=approval.ORIGIN,
+            require_user_verification=True)
+        self.assertIs(result.credential_device_type, approval.CredentialDeviceType.MULTI_DEVICE)
+        self.assertIs(result.credential_backed_up, backed_up)
+        admin.save(self.pin, json.dumps(dict(
+            issuer=approval.ORIGIN, owner=approval.USER, id=result.credential_id.hex(),
+            key=result.credential_public_key.hex(), count=result.sign_count)).encode())
+        request = approval.Request()
+        response = click(request)
+        with self.assertRaises(RuntimeError):
+            request.accept(response)
+        self.assertFalse(list(self.store.glob("*.used")))
+
+    def test_fresh_boundaries(self):
+        # In float seconds, 600.000000003 - 300.000000003 rounds below 300.
+        start_ns = 300_000_000_003
+        with patch.object(approval, "now", return_value=1000) as wall, \
+                patch.object(approval.time, "clock_gettime_ns", return_value=start_ns) as boot:
+            request = approval.Request(enroll=True)
+            boot.assert_called_once_with(approval.time.CLOCK_BOOTTIME)
+            wall.return_value = 1299
+            boot.return_value = start_ns + 299_999_999_999
+            request.fresh()
+            for elapsed_ns in (300_000_000_000, 300_000_000_001, -1):
+                boot.return_value = start_ns + elapsed_ns
+                with self.subTest(elapsed_ns=elapsed_ns), self.assertRaises(RuntimeError):
+                    request.fresh()
+                boot.assert_called_with(approval.time.CLOCK_BOOTTIME)
+
+            boot.return_value = start_ns + 299_999_999_999
+            for wall_time in (1300, 999):
+                wall.return_value = wall_time
+                with self.subTest(wall_time=wall_time), self.assertRaises(RuntimeError):
+                    request.fresh()
+
+    def test_browser(self):
+        click = self.browser()
         enroll = approval.Request(True)
         raw = click(enroll)
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -80,7 +150,7 @@ class Approval(unittest.TestCase):
         with patch.object(approval, "now", return_value=request.issued + 300):
             with self.assertRaises(RuntimeError):
                 request.accept(raw)
-        with patch.object(approval.time, "clock_gettime", return_value=request.started + 300):
+        with patch.object(approval.time, "clock_gettime_ns", return_value=request.started_ns + 300_000_000_000):
             with self.assertRaises(RuntimeError):
                 request.accept(raw)
         forged = json.loads(raw)
@@ -111,7 +181,6 @@ class Approval(unittest.TestCase):
             failure.accept(response)
 
         self.drive_admin(click)
-        cdp.send("WebAuthn.removeVirtualAuthenticator", authenticator)
 
     def drive_admin(self, click):
         run = self.store / "run"
