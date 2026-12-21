@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import admin
 from starlit import digest, inventory, pixels, require, verify_copy
-from transfer import GENERATE, MAX_MODEL, TRAIN
+from transfer import GENERATE, MAX_MODEL, TRAIN, progress
 
 DATA = "dataset/24.zip"
 MODEL = "adapter/model.safetensors"
@@ -20,7 +20,8 @@ class Ledger:
     """Administrator side only. Keep the existing exclusive admin lock throughout."""
     @staticmethod
     def path(name):
-        require(re.fullmatch(r"(upload|train|generate|archive|preview)\.(intent|receipt)", name))
+        require(name in ("train.second.intent", "train.accepted") or
+                re.fullmatch(r"(upload|train|generate|archive|preview)\.(intent|receipt)", name))
         return admin.state_directory() / "ledger" / ("starlit-v0001-" + name)
 
     def record(self, name, value):
@@ -135,7 +136,12 @@ class Run:
             payload["loras"] = [{"path": url, "scale": 1.0}]
         else:
             payload["image_data_url"] = url
-        request_id = self.queue.call(endpoint, payload)["request_id"]
+        result = self.queue.call(endpoint, payload)
+        require(isinstance(result, dict))
+        request_id = result.get("request_id")
+        if not request_id and progress.get():
+            progress.get().reason = "missing"
+        require(isinstance(request_id, str))
         require(re.fullmatch("[a-zA-Z0-9_-]{1,128}", request_id))
         self.ledger.record(operation + ".receipt", request_id)
 

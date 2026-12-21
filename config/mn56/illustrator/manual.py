@@ -16,7 +16,7 @@ import subprocess
 import sys
 import tempfile
 import warnings
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from decimal import Decimal
 from time import monotonic
 
@@ -26,9 +26,10 @@ if __name__ == "__main__":
 import admin
 from starlit import LIMIT, digest, require
 from training import CHECKS, DATA, MODEL, Ledger, Run
-from transfer import GENERATE, TRAIN, Pending, Queue, Storage
+from transfer import GENERATE, TRAIN, Pending, Queue, Storage, Progress, progress, REASONS
 
 ACTIONS = ("upload", "train", "archive", "generate", "preview")
+REUSABLE = ("upload", "train", "archive")
 FILES = ("Ggyaal_Illustrator_Starter.zip", "Ggyaal_Starlit_24.zip",
          "Ggyaal_Starlit_24_clean.zip")
 SOURCES = ("manual.py", "admin.py", "training.py", "transfer.py", "starlit.py")
@@ -76,7 +77,16 @@ def challenge(message):
     require(input(f"{message} [{token}] ") == token)
 
 
-def operator(action):
+def train_slot(second):
+    for name in ("train.receipt", "train.accepted", "train.second.intent"):
+        require(not os.path.lexists(Ledger.path(name)))
+    path = Ledger.path("train.intent")
+    require(os.path.lexists(path) == second)
+    if second:
+        return admin.read_record(path)
+
+
+def operator(action, *, reuse=False, second=False):
     require(action in ACTIONS and sys.stdin.isatty() and sys.stdout.isatty())
     warnings.simplefilter("error", getpass.GetPassWarning)
     require(not os.path.lexists(admin.BASE / ".installing") and not os.path.lexists(admin.RUN))
@@ -84,10 +94,22 @@ def operator(action):
     for unit in admin.UNITS.values():
         admin.validate(unit)
         require(admin.prop(unit, "ActiveState") in ("inactive", "failed"))
-    require(not os.path.lexists(Ledger.path(action + ".intent")))
-    values = admin.environment("r2", getpass.getpass)
-    if action != "upload":
-        values.update(admin.environment("fal", getpass.getpass))
+    require(not second or action == "train")
+    if action == "train":
+        first = train_slot(second)
+        if second:
+            challenge("제공자 화면에서 요청 0건, 청구 0 확인 및 두 번째 시도 별도 승인?")
+    else:
+        require(not os.path.lexists(Ledger.path(action + ".intent")))
+    if reuse:
+        require(action in REUSABLE)
+        kinds = ("r2",) if action == "upload" else ("r2", "fal")
+        challenge(f"Approve reading stored {' and '.join(kinds)} credentials once for {action}?")
+        values = admin.existing(*kinds)
+    else:
+        values = admin.environment("r2", getpass.getpass)
+        if action != "upload":
+            values.update(admin.environment("fal", getpass.getpass))
     storage = Storage(values["R2_ACCOUNT_ID"], values["R2_BUCKET"], None, None)
     records = {}
     if action != "upload":
@@ -97,6 +119,9 @@ def operator(action):
     if previous:
         name = previous + ".receipt"
         records[name] = Ledger().read(name)
+    if reuse or second:
+        scope = digest(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode())
+        admin.confirm_target(action, scope, manual=True)
     challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
     options = dict(action=action, records=records, target=storage.scope)
     if action == "upload":
@@ -105,6 +130,12 @@ def operator(action):
         challenge("24 pairs visually reviewed, metadata cleared for transfer, upload once?")
         options.update(hashes=hashes, checks=dict.fromkeys(CHECKS, True))
     elif action == "train":
+        if second:
+            original = json.loads(first)
+            require(original["target"] == storage.scope and original["attempts"] == 1
+                    and original["endpoint"] == TRAIN and original["steps"] == 1000
+                    and original["hashes"] == records["upload.receipt"]["hashes"])
+            options["first_sha256"] = digest(first)
         price = input("Official fal-ai/flux-2-trainer 1000 steps total USD now: ")
         require(re.fullmatch(r"[0-6](?:\.[0-9]{1,6})?", price))
         require(0 < Decimal(price) <= Decimal("6.40"))
@@ -141,10 +172,25 @@ def serve(peer, unit, identity, options, values, files):
         socket.send_fds(peer, [b"zip"], files)
     action = options["action"]
     ledger = Ledger()
+    state = progress.get() or Progress()
+    state.stage = "작업자 준비"
+    state.reason = "worker"
+
+    def next_packet():
+        packet = receive(peer)
+        require(type(packet) is list)
+        if packet[:1] == ["failure"]:
+            require(len(packet) == 4)
+            if 200 <= state.status < 300:
+                require(packet[3] == state.status and packet[2] == "전송됨")
+            state.set(*packet[1:])
+            raise ValueError
+        return packet
+
     # Downloads are read-only. Consume the write slot just before the first mutation.
     for index, (method, path) in enumerate(steps(options)):
         if method in ("PUT", "POST") and path != "manifest/result.json":
-            kind, intent = receive(peer)
+            kind, intent = next_packet()
             require(kind == "intent")
             if action == "train":
                 require(0 <= monotonic() - options["checked"] <= 120)
@@ -152,22 +198,45 @@ def serve(peer, unit, identity, options, values, files):
                         and intent["attempts"] == 1 and Decimal(intent["usd"]) == Decimal(options["price"]))
             if action == "upload":
                 require(intent["hashes"] == options["hashes"] and intent["target"] == options["target"])
-            ledger.record(action + ".intent", intent)
+            state.stage, state.reason = "의도 기록", "ledger"
+            if action == "train" and "first_sha256" in options:
+                sha = digest(train_slot(True))
+                require(sha == options["first_sha256"])
+                require(intent["target"] == options["target"]
+                        and intent["hashes"] == options["records"]["upload.receipt"]["hashes"])
+                ledger.record("train.second.intent", dict(first_sha256=sha, attempts=2,
+                              usd=options["price"], steps=1000, endpoint=TRAIN, target=options["target"]))
+            else:
+                ledger.record(action + ".intent", intent)
             send(peer, True)
-        packet = receive(peer)
+            state.stage, state.reason = "전송 준비", "worker"
+        packet = next_packet()
         if index == 1 and action in ("archive", "preview") and packet == ["pending"]:
             send(peer, True)
             return False
         require(packet == [method, path])
         if action == "train":
+            state.stage, state.reason = "전송 승인", "prepare"
             require(0 <= monotonic() - options["checked"] <= 120)
+        state.stage = f"{action}/{index + 1}/{method}"
+        state.set("worker", "불명", 0)
         send(peer, True)
-    kind, receipt = receive(peer)
+    packet = next_packet()
+    if action in ("train", "generate") and packet[:1] == ["accepted"]:
+        require(len(packet) == 2 and type(packet[1]) is int and 200 <= packet[1] < 300)
+        state.set("ledger", "전송됨", packet[1])
+        if action == "train":
+            ledger.record("train.accepted", True)
+        state.reason = "worker"
+        send(peer, True)
+        packet = next_packet()
+    kind, receipt = packet
     require(kind == "receipt")
     if action == "upload":
         require(receipt == intent)
     elif action in ("train", "generate"):
         require(re.fullmatch("[a-zA-Z0-9_-]{1,128}", receipt))
+    state.stage, state.reason = "접수 기록", "ledger"
     ledger.record(action + ".receipt", receipt)
     send(peer, True)
     return True
@@ -238,7 +307,7 @@ def host_check():
     require(os.geteuid() == 0 and Path("/sys/class/dmi/id/product_name").read_text().strip() == "MN56")
 
 
-def launch(action):
+def launch(action, *, reuse=False, second=False):
     host_check()
     os.umask(0o077)
     with ExitStack() as stack:
@@ -246,7 +315,10 @@ def launch(action):
         stack.callback(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         identity = admin.identity()
-        options, values = operator(action)
+        state = progress.get()
+        state.stage = "승인 및 입력 검사"
+        options, values = operator(action, reuse=reuse, second=second)
+        state.stage = "작업자 시작"
         files = inputs(stack) if action == "upload" else []
         nonce = secrets.token_hex(24)
         unit = "ggill-starlit-" + nonce + ".service"
@@ -272,6 +344,7 @@ def launch(action):
                 peer, _ = listener.accept()
                 with peer:
                     complete = serve(peer, unit, identity, options, values, files)
+                state.stage, state.reason = "작업자 종료", "worker"
                 require(proc.wait(timeout=30) == 0)
                 if not complete:
                     raise Pending
@@ -285,6 +358,13 @@ def launch(action):
 
 
 def main(args):
+    state = Progress()
+    progress.set(state)
+    if args in (["train", "--second-attempt"], ["train", "--second-attempt", "--reuse-key"],
+                ["train", "--reuse-key", "--second-attempt"]):
+        return launch("train", reuse="--reuse-key" in args, second=True)
+    if len(args) == 2 and args[0] in REUSABLE and args[1] == "--reuse-key":
+        return launch(args[0], reuse=True)
     if args == ["generate", "--generation-approved"]:
         return launch("generate")
     require(len(args) == 1 and args[0] != "generate")
@@ -294,10 +374,30 @@ def main(args):
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
             peer.settimeout(30)
             peer.connect("\0" + action)
-            work(peer)
+
+            def accepted(status):
+                send(peer, ["accepted", status])
+                require(receive(peer) is True)
+
+            state.accepted = accepted
+            try:
+                work(peer)
+            except BaseException:
+                with suppress(OSError):
+                    send(peer, state.packet())
+                raise
     else:
         require(action in ACTIONS)
         launch(action)
+
+
+def failure():
+    if os.geteuid() == 0 and sys.stdin.isatty() and sys.stdout.isatty():
+        state = progress.get() or Progress()
+        warning = " 접수됐을 수 있음" if 200 <= state.status < 300 and (
+            "/POST" in state.stage or state.stage in ("접수 기록", "작업자 종료")) else ""
+        print(f"FAIL 단계={state.stage} 전송={state.sent} HTTP={state.status or '-'} "
+              f"원인={REASONS[state.reason]}{warning}")
 
 
 if __name__ == "__main__":
@@ -308,6 +408,6 @@ if __name__ == "__main__":
         print("PENDING")
         sys.exit(2)
     except BaseException:
-        print("FAIL")
+        failure()
         sys.exit(1)
     print("PASS")

@@ -122,6 +122,18 @@ check 'lock file is 0600' test "$(stat -c %a "$MN56_TEST_LOCK")" = 600
 # A fake docker on PATH: FAKE_PS is what "docker ps" prints, FAKE_FAIL makes it fail,
 # FAKE_ALLOW is the reward_db answer, every call is logged to $work/docker.log.
 mkdir -p "$work/bin"
+# An orphan may remain in /proc after exit until its new parent reaps it.
+# Treat only a confirmed zombie or a vanished PID as stopped.
+tree_pid_alive() {
+  local stat
+  [[ $1 =~ ^[0-9]+$ ]] || return 0
+  if read -r stat 2>/dev/null <"/proc/$1/stat"; then
+    [[ ${stat##*) } != Z\ * ]]
+  else
+    [[ -d /proc/$1 ]]
+  fi
+}
+export -f tree_pid_alive
 cat >"$work/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$FAKE_LOG"
@@ -130,7 +142,7 @@ case "$1 $*" in
   compose\ *\ down*)
     # Record whether any tracked COMMAND process was still alive at "down".
     if [[ -s ${FAKE_TREE_PIDS:-/nonexistent} ]]; then
-      while read -r pid; do [[ -d /proc/$pid ]] && echo "TREE-ALIVE-AT-DOWN $pid" >>"$FAKE_LOG"; done <"$FAKE_TREE_PIDS"
+      while read -r pid; do tree_pid_alive "$pid" && echo "TREE-ALIVE-AT-DOWN $pid" >>"$FAKE_LOG"; done <"$FAKE_TREE_PIDS"
     fi
     true ;;
   ps\ *service=postgres*) [[ -z ${FAKE_NO_PG:-} ]] && echo pg1; true ;;
@@ -237,7 +249,7 @@ hup_case() {
   kill -HUP "$wrapper"
   wait "$wrapper" || rc=$?
   check "[$mode] wrapper exits 129 on HUP (got $rc)" test "$rc" = 129
-  check "[$mode] no COMMAND process survives" bash -c 'while read -r p; do [[ -d /proc/$p ]] && exit 1; done <"$1"; true' _ "$work/tree.pids"
+  check "[$mode] no COMMAND process survives" bash -c 'while read -r p; do tree_pid_alive "$p" && exit 1; done <"$1"; true' _ "$work/tree.pids"
   check "[$mode] down ran only after the tree was gone" bash -c \
     'grep -q "compose -p mn56-test-11111111-2222-3333-4444-555555555555 down" "$1" && ! grep -q TREE-ALIVE "$1"' _ "$FAKE_LOG"
   check "[$mode] lock free after the wrapper" bash -c 'env -u MN56_TEST_LOCK_FD flock -n "$MN56_TEST_LOCK" true'
@@ -269,11 +281,11 @@ detach_case() { # MODE [ignore-term]
     MN56_TEST_STOP_TERM_S=2 MN56_TEST_STOP_KILL_S=5 FAKE_TREE_PIDS="$work/detach.pids" FAKE_NO_PG=1 \
     bash scripts/mn56-test-run.sh "$state" -- bash "$work/detach.sh" "$kind" "$work/detach.pids" >"$work/detach.log" 2>&1 || rc=$?
   check "[$mode/$kind] detached child stopped, wrapper rc 0 (got $rc)" bash -c \
-    '[[ $2 == 0 ]] && p=$(cat "$1") && [[ -n $p && ! -d /proc/$p ]]' _ "$work/detach.pids" "$rc"
+    '[[ $2 == 0 ]] && p=$(cat "$1") && [[ -n $p ]] && ! tree_pid_alive "$p"' _ "$work/detach.pids" "$rc"
   check "[$mode/$kind] down only after the detached child was gone" bash -c \
     'grep -q "compose -p mn56-test-11111111-2222-3333-4444-555555555555 down" "$1" && ! grep -q TREE-ALIVE "$1"' _ "$FAKE_LOG"
   check "[$mode/$kind] unrelated processes (no token, other token) untouched" bash -c \
-    '[[ -d /proc/$1 && -d /proc/$2 ]]' _ "$victim" "$other"
+    'tree_pid_alive "$1" && tree_pid_alive "$2"' _ "$victim" "$other"
   kill "$victim" "$other" 2>/dev/null; wait "$victim" "$other" 2>/dev/null || true
 }
 detach_case 0

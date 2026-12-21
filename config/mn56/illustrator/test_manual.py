@@ -1,4 +1,6 @@
 """Real command dispatch, operator prompts, descriptor passing and per-send permits."""
+import http.client
+import json
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -6,8 +8,10 @@ import socket
 import struct
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
+import transfer
+from transfer import exchange
 import admin
 import manual
 import test_training
@@ -99,6 +103,79 @@ class Manual(unittest.TestCase):
 
         return Process()
 
+    def stored(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(admin, "CONFIG", folder))
+        path = folder / "env"
+        path.touch(mode=0o600)
+        path.write_text("".join(f"{name}={self.secret(name)}\n" for name in admin.FIELDS["r2"]))
+        return path
+
+    def test_reuse(self):
+        path = self.stored()
+        terminal = MagicMock()
+        terminal.__enter__.return_value = terminal
+        terminal.readline.side_effect = lambda size: terminal.write.call_args.args[0].split()[-3] + "\n"
+        opened = self.enterContext(patch("admin.open", create=True, return_value=terminal))
+        read = self.enterContext(patch("admin.existing", wraps=admin.existing))
+        self.enterContext(patch("admin.environment", side_effect=AssertionError))
+        manual.main(["upload", "--reuse-key"])
+        original = path.read_text()
+        with self.assertRaises(RuntimeError):
+            manual.main(["train", "--reuse-key"])
+        path.write_text(original.replace("=test", "=other") + "FAL_KEY=dummy\n")
+        with self.assertRaises(ValueError):
+            manual.main(["train", "--reuse-key"])
+        self.assertEqual(terminal.write.call_count, 1)
+        path.write_text(original + "FAL_KEY=dummy\n")
+        manual.main(["train", "--reuse-key"])
+        with self.assertRaises(ValueError):
+            manual.main(["train", "--reuse-key"])
+        manual.main(["archive", "--reuse-key"])
+        self.assertEqual(read.call_args_list, [call("r2")] + [call("r2", "fal")] * 4)
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(opened.call_args_list, [call("/dev/tty", mode, encoding="ascii")
+                                                 for mode in ("w", "r")] * 3)
+        for item in terminal.write.call_args_list:
+            self.assertIn(manual.digest(b"a"*32 + b"/test"), item.args[0])
+            self.assertNotIn("dummy", item.args[0])
+
+    def test_reuse_denied(self):
+        with patch("admin.existing") as read, patch("builtins.input", return_value=""):
+            for action in manual.REUSABLE:
+                with self.assertRaises(ValueError):
+                    manual.main([action, "--reuse-key"])
+            read.assert_not_called()
+        with patch("manual.launch") as launch:
+            for args in (["preview"], ["generate"], ["generate", "--generation-approved"],
+                         ["upload", "--reuse-key"]):
+                with self.assertRaises(ValueError):
+                    manual.main([*args, "--reuse-key"])
+            launch.assert_not_called()
+
+    def test_reuse_invalid_file_and_target_denial(self):
+        path = self.stored()
+        with patch("admin.open", create=True) as tty:
+            tty.return_value.__enter__.return_value.readline.return_value = "\n"
+            with self.assertRaises(RuntimeError):
+                manual.main(["upload", "--reuse-key"])
+            tty.reset_mock()
+            saved = path.rename(path.with_name("saved"))
+            path.symlink_to(saved)
+            with self.assertRaises(OSError):
+                manual.main(["upload", "--reuse-key"])
+            path.unlink()
+            path.hardlink_to(saved)
+            with self.assertRaises(RuntimeError):
+                manual.main(["upload", "--reuse-key"])
+            path.unlink()
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY, 0o400), "wb") as out:
+                out.write(saved.read_bytes())
+            with self.assertRaises(RuntimeError):
+                manual.main(["upload", "--reuse-key"])
+            tty.assert_not_called()
+        manual.subprocess.Popen.assert_not_called()
+
     def test_end_to_end(self):
         manual.main(["upload"])
         manual.main(["train"])
@@ -159,3 +236,171 @@ class Manual(unittest.TestCase):
             with self.assertRaises(ValueError):
                 manual.main(["train"])
         self.assertFalse(self.posts)
+
+    def test_signing_failure_before_post(self):
+        manual.main(["upload"])
+        self.send.reset_mock()
+        with patch("transfer.Storage.signed", side_effect=ValueError("SENSITIVE")):
+            with self.assertRaises(ValueError):
+                manual.main(["train"])
+        self.assertTrue(manual.Ledger.path("train.intent").exists())
+        self.send.assert_not_called()
+        self.assertEqual(transfer.progress.get().packet(), ["failure", "prepare", "전송 전", 0])
+
+    def test_second_reuse(self):
+        path = self.stored()
+        path.write_text(path.read_text() + "FAL_KEY=dummy\n")
+        manual.main(["upload"])
+        self.send.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            manual.main(["train"])
+        self.send.side_effect = self.fake
+        with patch("admin.existing", wraps=admin.existing) as read, patch("admin.confirm_target") as target:
+            manual.main(["train", "--reuse-key", "--second-attempt"])
+            read.assert_called_once_with("r2", "fal")
+            target.assert_called_once_with("train", manual.digest(b"a"*32 + b"/test"), manual=True)
+        self.assertEqual(len(self.posts), 1)
+        payload = self.posts[0][1]
+        self.assertEqual(set(payload), {"image_data_url", "steps", "output_lora_format", "enable_safety_checker"})
+        self.assertIs(payload["enable_safety_checker"], True)
+        self.assertEqual(payload["output_lora_format"], "fal")
+        self.assertEqual(payload["steps"], 1000)
+
+    def test_second(self):
+        second = ["train", "--second-attempt"]
+        for other in ("upload", "archive", "generate", "preview", "train"):
+            with self.assertRaises(ValueError):
+                manual.main([other, "--second-attempt"])
+        manual.main(["upload"])
+        self.send.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            manual.main(["train"])
+        ledger = manual.Ledger()
+        first = ledger.path("train.intent").read_bytes()
+        self.send.side_effect = self.fake
+        with patch("builtins.input", return_value="") as prompt, self.assertRaises(ValueError):
+            manual.main(second)
+        self.assertIn("요청 0건", prompt.call_args.args[0])
+        with patch("admin.confirm_target") as target:
+            self.price = "6.41"
+            with self.assertRaises(ValueError):
+                manual.main(second)
+            self.price = "6.40"
+            with patch("manual.monotonic", side_effect=[0, 121]), self.assertRaises(ValueError):
+                manual.main(second)
+            self.assertFalse(self.posts)
+            manual.main(second)
+            self.assertEqual(target.call_count, 3)
+        self.assertEqual(ledger.path("train.intent").read_bytes(), first)
+        self.assertEqual(ledger.read("train.second.intent")["first_sha256"], manual.digest(first))
+        self.assertEqual(ledger.read("train.receipt"), "id-1")
+        manual.main(["archive"])
+        with self.assertRaises(ValueError):
+            manual.main(second)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_second_exhausted(self):
+        manual.main(["upload"])
+        self.send.side_effect = TimeoutError
+        with patch("admin.confirm_target"):
+            for args in (["train"], ["train", "--second-attempt"]):
+                with self.assertRaises(TimeoutError):
+                    manual.main(args)
+        for args in (["train"], ["train", "--second-attempt"]):
+            with self.assertRaises(ValueError):
+                manual.main(args)
+        self.assertEqual(self.send.call_count, 4)
+
+    def test_receipt_blocks_second(self):
+        manual.main(["upload"])
+        manual.main(["train"])
+        with self.assertRaises(ValueError):
+            manual.main(["train", "--second-attempt"])
+
+    def test_accepted_without_receipt(self):
+        manual.main(["upload"])
+        self.send.side_effect = exchange
+        with patch("http.client.HTTPSConnection") as client:
+            resp = client.return_value.getresponse.return_value
+            resp.status = 202
+            resp.headers.get_all.return_value = []
+            resp.read.return_value = b'{"secret":"SENSITIVE"}'
+            with self.assertRaises(ValueError):
+                manual.main(["train"])
+        with patch("os.geteuid", return_value=0), patch("builtins.print") as out:
+            manual.failure()
+            out.assert_called_once_with("FAIL 단계=train/1/POST 전송=전송됨 HTTP=202 원인=접수 번호 없음 접수됐을 수 있음")
+            with patch("sys.stdout.isatty", return_value=False):
+                manual.failure()
+            out.assert_called_once()
+        self.assertTrue(manual.Ledger().read("train.accepted"))
+        with self.assertRaises(ValueError):
+            manual.main(["train", "--second-attempt"])
+
+
+class Diagnostics(unittest.TestCase):
+    def test_wire(self):
+        state = transfer.Progress()
+        for reason in transfer.REASONS:
+            state.set(reason, "전송됨", 400)
+            self.assertEqual(state.packet(), ["failure", reason, "전송됨", 400])
+        for args in [("secret", "불명", 0), ("http", "secret", 400),
+                     *(("http", "불명", n) for n in (True, 400.0, "400", 99, 600))]:
+            with self.assertRaises(ValueError):
+                state.set(*args)
+
+    def test_transport(self):
+        for phase, code, reason, sent in [
+            ("connect", 0, "connect", "전송 전"), ("request", 0, "timeout", "불명"),
+            ("getresponse", 0, "transport", "전송됨"), ("", 422, "http", "전송됨"),
+            ("", 202, "length", "전송됨"), ("", 204, "format", "전송됨"),
+            ("", 201, "format", "전송됨")]:
+            with self.subTest(phase=phase, code=code), patch("http.client.HTTPSConnection") as client:
+                state = transfer.Progress()
+                token = transfer.progress.set(state)
+                self.addCleanup(transfer.progress.reset, token)
+                conn = client.return_value
+                if phase:
+                    error = TimeoutError if phase == "request" else OSError
+                    getattr(conn, phase).side_effect = error("SENSITIVE")
+                resp = conn.getresponse.return_value
+                resp.status = code
+                resp.headers.get_all.return_value = ["9999999"] if code == 202 else []
+                resp.read.return_value = b"SENSITIVE"
+                with self.assertRaises((ValueError, OSError)):
+                    transfer.Queue("SENSITIVE", lambda *_: True).call("SENSITIVE", {})
+                self.assertEqual(state.packet(), ["failure", reason, sent, code])
+
+    def test_queue_wire(self):
+        # Real http.client framing and response parser, entirely over a socket pair.
+        for code, body, length, reason in [
+                (200, b'{"status":"IN_QUEUE","request_id":"id-1"}', None, None),
+                (403, b"SENSITIVE", None, "http"), (200, b"{}", 10, "length"),
+                (200, b"SENSITIVE", None, "format")]:
+            with self.subTest(code=code, reason=reason):
+                client, server = socket.socketpair()
+                with client, server:
+                    client.settimeout(2)
+                    server.settimeout(2)
+                    server.sendall(f"HTTP/1.1 {code} Test\r\nContent-Length: {length or len(body)}\r\n\r\n".encode() + body)
+                    server.shutdown(socket.SHUT_WR)
+                    state = transfer.Progress()
+                    token = transfer.progress.set(state)
+                    self.addCleanup(transfer.progress.reset, token)
+                    queue = transfer.Queue("dummy", lambda *_: True)
+                    with patch.object(http.client.HTTPSConnection, "connect", lambda conn: setattr(conn, "sock", client)):
+                        if reason:
+                            with self.assertRaises(ValueError):
+                                queue.call(transfer.TRAIN, {"steps": 1000})
+                            self.assertEqual(state.reason, reason)
+                        else:
+                            self.assertEqual(queue.call(transfer.TRAIN, {"steps": 1000})["request_id"], "id-1")
+                    wire = server.makefile("rb")
+                    with wire:
+                        self.assertEqual(wire.readline(), b"POST /fal-ai/flux-2-trainer HTTP/1.1\r\n")
+                        headers = http.client.parse_headers(wire)
+                        self.assertEqual(headers["Host"], "queue.fal.run")
+                        self.assertEqual(headers["Authorization"], "Key dummy")
+                        self.assertEqual(headers["Content-Type"], "application/json")
+                        self.assertEqual(headers["X-Fal-Request-Start-Timeout"], "600")
+                        self.assertEqual(json.loads(wire.read(int(headers["Content-Length"]))), {"steps": 1000})
