@@ -11,7 +11,7 @@ from contextlib import closing
 from http import HTTPStatus
 from pathlib import Path
 
-from providers import R2, TTL, Fal
+from providers import R2, TTL, Fal, GenerationFailed
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 
@@ -89,7 +89,14 @@ class Service:
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
             state, image = row["state"], row["image"]
             if state == "queued":
-                image = self.fal.result(row["fal_id"])
+                try:
+                    image = self.fal.result(row["fal_id"])
+                except GenerationFailed:
+                    db.execute("UPDATE jobs SET state='failed' WHERE id=?", (job,))
+                    state = "failed"
+            if state == "failed":
+                return 422, {"id": job, "state": state}
+            if state == "queued":
                 if image is None:
                     return 202, {"id": job, "state": state}
                 if not image.startswith(b"\x89PNG\r\n\x1a\n"):

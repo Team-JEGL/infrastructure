@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
@@ -159,10 +160,15 @@ class Tests(unittest.TestCase):
         self.assertTrue(
             second["url"].startswith(endpoint + "/private/" + second["path"] + "?")
         )
+        self.assertEqual(second["expires_in"], 300)
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            urllib.request.urlopen(second["url"].split("?")[0], timeout=3)
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
         with urllib.request.urlopen(second["url"], timeout=3) as response:
             self.assertEqual(response.read(), PNG)
         print(
-            "restart: submits=1 reservations=1 cents=6 PUT=1 same_path=true signed_GET=200 PNG=identical"
+            "restart: submits=1 reservations=1 cents=6 PUT=1 same_path=true unsigned_GET=403 TTL=300 signed_GET=200 PNG=identical"
         )
 
     def test_concurrent(self):
@@ -324,3 +330,31 @@ class Tests(unittest.TestCase):
             self.assertEqual(start.call_args.args[0], "404 Not Found")
         self.assertFalse(self.fal.method_calls)
         self.assertFalse(self.r2.method_calls)
+
+    def test_failed_queue_is_terminal(self):
+        fal = Fal(ENV)
+        fal.read = Mock(
+            side_effect=[
+                {"request_id": "fake"},
+                {"status": "COMPLETED", "error": "private"},
+            ]
+        )
+        self.app.fal = fal
+        for app in (self.app, Service(self.root, fal, self.r2, TOKENS, 12, 6)):
+            code, body = request(app)
+            self.assertEqual((code, body["state"]), (422, "failed"))
+        self.assertEqual(fal.read.call_count, 2)
+        self.assertEqual(self.rows(), [(6, "fake", "failed", None)])
+        self.r2.store.assert_not_called()
+
+    def test_restart_budget_and_url_refresh(self):
+        self.r2.sign.side_effect = ["initial", "renewed"]
+        first = request(self.app)[1]
+        app = Service(self.root, self.fal, self.r2, TOKENS, 6, 6)
+        self.assertEqual(request(app, key="another")[0], 403)
+        replay = request(app)[1]
+        self.assertEqual(first["path"], replay["path"])
+        self.assertEqual(replay["url"], "renewed")
+        self.fal.submit.assert_called_once()
+        self.r2.store.assert_called_once()
+        self.assertEqual(len(self.rows()), 1)

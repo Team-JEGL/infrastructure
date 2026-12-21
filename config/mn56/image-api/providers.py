@@ -13,6 +13,10 @@ QUEUE = "https://queue.fal.run/"
 TTL = 300
 
 
+class GenerationFailed(Exception):
+    """The queue reported a terminal generation error."""
+
+
 class Fal:
     def __init__(self, env):
         self.model = env.get("IMAGE_MODEL")
@@ -64,8 +68,12 @@ class Fal:
     def result(self, request_id):
         url = QUEUE + "fal-ai/flux-2/requests/" + request_id
         state = self.read(url + "/status")
-        if state["status"] != "COMPLETED":
+        if state["status"] in ("IN_QUEUE", "IN_PROGRESS"):
             return None
+        if state["status"] == "FAILED" or state.get("error") or state.get("error_type"):
+            raise GenerationFailed
+        if state["status"] != "COMPLETED":
+            raise ValueError
         media = self.read(url)["images"][0]["url"]
         parsed = urlsplit(media)
         if (
