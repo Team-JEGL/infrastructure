@@ -1,4 +1,5 @@
 """Manual worker primitives. No CLI, environment lookup or automatic retries."""
+from contextvars import ContextVar
 import http.client
 import json
 import re
@@ -12,15 +13,52 @@ GENERATE = "fal-ai/flux-2/lora"
 MAX_MODEL = 1_000_000_000
 
 
+# One worker per invocation. Only these constants and an HTTP integer cross
+# the diagnostic channel. Zero means no status line was received.
+REASONS = {
+    "prepare": "사전 검사 실패", "connect": "연결 실패", "timeout": "시간 초과",
+    "transport": "통신 실패", "http": "HTTP 거절", "length": "응답 길이 오류",
+    "format": "응답 형식 오류", "missing": "접수 번호 없음", "ledger": "원장 기록 실패",
+    "worker": "작업자 통신 실패",
+}
+progress = ContextVar("progress", default=None)
+
+
+class Progress:
+    def __init__(self, accepted=None):
+        self.accepted = accepted
+        self.stage = "준비"
+        self.set("prepare", "전송 전", 0)
+
+    def set(self, reason, sent, status):
+        require(type(reason) is str and reason in REASONS and sent in ("전송 전", "전송됨", "불명"))
+        require(type(status) is int and (status == 0 or 100 <= status <= 599))
+        self.reason, self.sent, self.status = reason, sent, status
+
+    def packet(self):
+        self.set(self.reason, self.sent, self.status)
+        return ["failure", self.reason, self.sent, self.status]
+
+
 def exchange(method, url, headers, body, limit):
     parts = urlsplit(url)
     require(parts.scheme == "https" and parts.netloc == parts.hostname)
     conn = http.client.HTTPSConnection(parts.hostname, timeout=60)
+    state = progress.get() or Progress()
+    state.set("connect", "전송 전", 0)
     try:
+        conn.connect()
+        state.set("transport", "불명", 0)
         conn.request(method, parts.path + ("?" + parts.query if parts.query else ""),
                      body=body, headers=headers)
+        state.sent = "전송됨"
         response = conn.getresponse()
+        state.set("http" if not 200 <= response.status < 300 else "format",
+                  "전송됨", response.status)
+        if method == "POST" and 200 <= response.status < 300 and state.accepted:
+            state.accepted(response.status)
         require(response.status in ((200, 201, 202) if method == "POST" else (200,)))
+        state.reason = "length"
         lengths = response.headers.get_all("Content-Length", [])
         if lengths:
             require(len(lengths) == 1 and not response.headers.get("Transfer-Encoding"))
@@ -28,7 +66,21 @@ def exchange(method, url, headers, body, limit):
         data = response.read(limit + 1)
         require(not lengths or len(data) == int(lengths[0]))
         require(len(data) <= limit)
+        state.reason = "format"
         return data
+    except TimeoutError:
+        state.reason = "timeout"
+        raise
+    except http.client.IncompleteRead:
+        state.reason = "length"
+        raise
+    except OSError:
+        if state.reason != "connect":
+            state.reason = "transport"
+        raise
+    except http.client.HTTPException:
+        state.reason = "format"
+        raise
     finally:
         conn.close()
 
