@@ -29,3 +29,6 @@ jobs:
           python -m playwright install --with-deps --only-shell chromium
       - name: Run offline suite with mandatory approval coverage
         run: timeout 60 "$RUNNER_TEMP/illustrator/bin/python" -B check_offline.py
+      - name: Verify R2 Gate, one-use ledger and virtual passkey offline
+        working-directory: .
+        run: timeout 60 "$RUNNER_TEMP/illustrator/bin/python" -IB config/mn56/check_r2_offline.py

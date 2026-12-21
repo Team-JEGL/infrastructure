@@ -1,9 +1,17 @@
 # R2 관리자 패스키 오프라인 계약
 
-기준은 cez/b11291fc의 a5670e9이다. 해당 커밋의 r2-check 디렉터리를 별도
-임시 경로에 추출해 PYTHONPATH에 둔다. 이 디렉터리에서 기존 Python 3.14,
-webauthn 3.1.0, Playwright 1.58.0과 Chromium으로
-`timeout 60 python -B -m unittest -v test_r2_passkey test_gate test_once`를 실행한다.
+이 통합 브랜치는 패스키 461410d와 R2 Gate·원장 a5670e9를 함께 포함한다.
+PR #49의 Illustrator 워크플로와 준비 단계를 재사용한다. Python 3.14 환경에
+webauthn 3.1.0, Playwright 1.58.0과 대응 Chromium headless shell이 준비되어 있으면
+저장소 루트에서 다음 한 명령으로 실행한다.
+
+```bash
+timeout 60 python -IB config/mn56/check_r2_offline.py
+```
+
+별도 PYTHONPATH, 외부 서비스, 실제 키가 필요 없다. 실행기는 각 모듈 파일과
+Gate 13건, 원장 5건, 패스키 12건 이상의 실행을 요구한다. 누락, 건너뛰기,
+예상된 실패도 실패로 처리한다. CI 의존성 준비에는 네트워크가 필요하다.
 테스트는 가상 CTAP2, 임시 SQLite, 합성 Snapshot과 MockWire만 사용한다.
 
 ## 신뢰 경계
