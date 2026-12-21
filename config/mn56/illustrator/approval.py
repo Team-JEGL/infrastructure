@@ -20,6 +20,7 @@ USER = "mn56-fal-owner"
 ACTION = "fal-free-read-once"
 STORE = Path("/var/lib/ggill-fal-approval")
 LIFETIME = 300
+LIFETIME_NS = LIFETIME * 1_000_000_000
 UV = UserVerificationRequirement.REQUIRED
 
 
@@ -45,7 +46,7 @@ def now():
 class Request:
     def __init__(self, enroll=False):
         self.pin = None if enroll else trust()
-        self.started = time.clock_gettime(time.CLOCK_BOOTTIME)
+        self.started_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         self.issued = now()
         self.number = secrets.token_hex(32)
         self.challenge = json.dumps([
@@ -67,7 +68,8 @@ class Request:
 
     def fresh(self):
         admin.require(self.issued <= now() < self.issued + LIFETIME)
-        admin.require(0 <= time.clock_gettime(time.CLOCK_BOOTTIME) - self.started < LIFETIME)
+        elapsed_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - self.started_ns
+        admin.require(0 <= elapsed_ns < LIFETIME_NS)
 
     def accept(self, raw):
         self.fresh()
