@@ -39,6 +39,7 @@ class Service:
 
     def connect(self):
         db = sqlite3.connect(self.root / "jobs.db", isolation_level=None)
+        db.execute("PRAGMA synchronous=EXTRA")
         db.row_factory = sqlite3.Row
         return db
 

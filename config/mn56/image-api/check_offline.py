@@ -23,6 +23,7 @@ REQUIRED = (
     "test_service.Tests.test_failed_queue_is_terminal",
     "test_service.Tests.test_failed_status",
     "test_service.Tests.test_http",
+    "test_service.Tests.test_ledger_sync_on_each_connection",
     "test_service.Tests.test_lost_put_restart",
     "test_service.Tests.test_no_public_diagnostics",
     "test_service.Tests.test_restart_budget_and_url_refresh",
@@ -103,8 +104,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 32 or len(set(REQUIRED)) != 32:
-        raise SystemExit("Expected 32 distinct baseline test IDs")
+    if len(REQUIRED) != 33 or len(set(REQUIRED)) != 33:
+        raise SystemExit("Expected 33 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)

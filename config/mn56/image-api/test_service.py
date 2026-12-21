@@ -9,7 +9,7 @@ import unittest
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock
@@ -126,6 +126,11 @@ class Tests(unittest.TestCase):
             return db.execute("SELECT cost,fal_id,state,image FROM jobs").fetchall()
         finally:
             db.close()
+
+    def test_ledger_sync_on_each_connection(self):
+        for attempt in range(2):
+            with self.subTest(attempt=attempt), closing(self.app.connect()) as db:
+                self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 3)
 
     def test_lost_put_restart(self):
         server = HTTPServer(("127.0.0.1", 0), Bucket)
