@@ -299,7 +299,7 @@ class Manual(unittest.TestCase):
             manual.main(second)
         self.assertEqual(len(self.posts), 1)
 
-    def test_second_exhausted(self):
+    def failed_twice(self):
         manual.main(["upload"])
         self.send.side_effect = TimeoutError
         with patch("admin.confirm_target"):
@@ -310,6 +310,83 @@ class Manual(unittest.TestCase):
             with self.assertRaises(ValueError):
                 manual.main(args)
         self.assertEqual(self.send.call_count, 4)
+
+    def test_second_exhausted(self):
+        self.failed_twice()
+
+    def test_final_attempt(self):
+        third = ["train", "--third-attempt"]
+        ledger = manual.Ledger()
+        with patch("admin.confirm_target"):
+            self.failed_twice()
+            prior = [ledger.path(name).read_bytes() for name in manual.TRAIN_INTENTS[:2]]
+            for denied in ("요청 0건", "원인 해결", "별도 유료", "submit now"):
+                with patch("builtins.input", side_effect=lambda msg: "" if denied in msg else self.answer(msg)):
+                    with self.assertRaises(ValueError):
+                        manual.main(third)
+            self.price = "6.41"
+            with self.assertRaises(ValueError):
+                manual.main(third)
+            self.price = "6.40"
+            with patch("manual.monotonic", side_effect=[0, 121]), self.assertRaises(ValueError):
+                manual.main(third)
+            self.assertEqual(self.send.call_count, 4)
+            with self.assertRaises(TimeoutError):
+                manual.main(third)
+            final = ledger.read("train.third.intent")
+            self.assertEqual(final["attempts"], 3)
+            for i, field in enumerate(("first_sha256", "second_sha256")):
+                self.assertEqual(final[field], manual.digest(prior[i]))
+                self.assertEqual(ledger.path(manual.TRAIN_INTENTS[i]).read_bytes(), prior[i])
+            for args in (["train"], ["train", "--second-attempt"], third, third + ["--reuse-key"],
+                         third + ["--second-attempt"], ["train", "--fourth-attempt"]):
+                with self.assertRaises(ValueError):
+                    manual.main(args)
+            self.assertEqual(self.send.call_count, 5)
+
+    def test_third_ledger_states(self):
+        for mask in range(32):
+            names = (*manual.TRAIN_INTENTS, "train.receipt", "train.accepted")
+            present = {manual.Ledger.path(name) for i, name in enumerate(names) if mask & (1 << i)}
+            with self.subTest(mask=mask), patch("os.path.lexists", side_effect=present.__contains__), \
+                    patch("admin.read_record", return_value=b"x"):
+                if mask == 3:
+                    self.assertEqual(manual.train_slot(3), [b"x", b"x"])
+                else:
+                    with self.assertRaises(ValueError):
+                        manual.train_slot(3)
+
+    def test_third_chain(self):
+        self.failed_twice()
+        with patch("admin.confirm_target"):
+            second = manual.Ledger.path("train.second.intent")
+            good = second.read_bytes()
+            second.write_bytes(json.dumps(dict(json.loads(good), first_sha256="0"*64)).encode())
+            with self.assertRaises(ValueError):
+                manual.main(["train", "--third-attempt"])
+            second.write_bytes(good)
+            self.send.side_effect = self.fake
+            manual.main(["train", "--third-attempt"])
+            self.assertEqual(manual.Ledger().read("train.receipt"), "id-1")
+            self.assertEqual(len(self.posts), 1)
+
+    def test_fal_rejection_tty(self):
+        manual.main(["upload"])
+        self.send.side_effect = exchange
+        with patch("http.client.HTTPSConnection") as client:
+            resp = client.return_value.getresponse.return_value
+            resp.status = 403
+            resp.headers = {"X-Fal-Error-Type": "SENSITIVE"}
+            resp.read.return_value = b'{"detail":"Key SENSITIVE https://secret.invalid","account-123":"abc"}'
+            with self.assertRaises(ValueError):
+                manual.main(["train"])
+            resp.read.assert_called_once_with(4096)
+        with patch("builtins.print") as out:
+            manual.failure()
+            out.assert_not_called()
+            with patch("os.geteuid", return_value=0):
+                manual.failure()
+                out.assert_called_once_with("FAIL 단계=train/1/POST 전송=전송됨 HTTP=403 원인=알 수 없는 사유(JSON)")
 
     def test_receipt_blocks_second(self):
         manual.main(["upload"])
@@ -339,6 +416,27 @@ class Manual(unittest.TestCase):
 
 
 class Diagnostics(unittest.TestCase):
+    def test_fal_reasons(self):
+        for body, reason in [
+                (b'{"detail":"User is locked. Reason: Exhausted balance"}', "balance"),
+                (b'{"type":"insufficient_scope"}', "scope"),
+                (b'{"error":{"message":"No access to this endpoint: https://secret"}}', "endpoint"),
+                (b'{"message":"Invalid API key SECRET"}', "auth"),
+                (b'{"detail":[{"type":"validation_error","msg":"SECRET"}]}', "input"),
+                (b'{"SECRET":"invalid api key"}', "unknown_json"),
+                (b'<html>SECRET</html>', "unknown_text"),
+                (b'x'*4096 + b'insufficient balance', "unknown_limit")]:
+            with self.subTest(reason=reason):
+                resp = MagicMock(status=403, headers={})
+                resp.read.side_effect = lambda n: body[:n]
+                self.assertEqual(transfer.fal_rejection(resp), reason)
+                resp.read.assert_called_once_with(4096)
+        resp = MagicMock(status=403, headers={"X-Fal-Error-Type": "account_locked"})
+        resp.read.return_value = b""
+        self.assertEqual(transfer.fal_rejection(resp), "balance")
+        resp.read.side_effect = TimeoutError("SECRET")
+        self.assertEqual(transfer.fal_rejection(resp), "unreadable")
+
     def test_wire(self):
         state = transfer.Progress()
         for reason in transfer.REASONS:
@@ -352,7 +450,7 @@ class Diagnostics(unittest.TestCase):
     def test_transport(self):
         for phase, code, reason, sent in [
             ("connect", 0, "connect", "전송 전"), ("request", 0, "timeout", "불명"),
-            ("getresponse", 0, "transport", "전송됨"), ("", 422, "http", "전송됨"),
+            ("getresponse", 0, "transport", "전송됨"), ("", 422, "input", "전송됨"),
             ("", 202, "length", "전송됨"), ("", 204, "format", "전송됨"),
             ("", 201, "format", "전송됨")]:
             with self.subTest(phase=phase, code=code), patch("http.client.HTTPSConnection") as client:
@@ -375,7 +473,7 @@ class Diagnostics(unittest.TestCase):
         # Real http.client framing and response parser, entirely over a socket pair.
         for code, body, length, reason in [
                 (200, b'{"status":"IN_QUEUE","request_id":"id-1"}', None, None),
-                (403, b"SENSITIVE", None, "http"), (200, b"{}", 10, "length"),
+                (403, b"SENSITIVE", None, "unknown_text"), (200, b"{}", 10, "length"),
                 (200, b"SENSITIVE", None, "format")]:
             with self.subTest(code=code, reason=reason):
                 client, server = socket.socketpair()

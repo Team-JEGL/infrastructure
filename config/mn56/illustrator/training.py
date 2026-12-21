@@ -20,7 +20,7 @@ class Ledger:
     """Administrator side only. Keep the existing exclusive admin lock throughout."""
     @staticmethod
     def path(name):
-        require(name in ("train.second.intent", "train.accepted") or
+        require(name in ("train.second.intent", "train.third.intent", "train.accepted") or
                 re.fullmatch(r"(upload|train|generate|archive|preview)\.(intent|receipt)", name))
         return admin.state_directory() / "ledger" / ("starlit-v0001-" + name)
 

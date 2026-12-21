@@ -313,6 +313,32 @@ sudo /usr/bin/python3 -IB manual.py train
 train.second.intent를 전송 허가 전에 배타 생성한다. train.accepted(2xx 관측), train.receipt
 또는 두 번째 의도가 있으면 차단한다. 성공 시 기존 train.receipt로 보관을 진행한다.
 
+**최종 예외**인 `manual.py train --third-attempt`는 첫 두 intent만 있고 접수·영수증이
+없을 때만 가능하다. 같은 팀에서 두 시도 합계 요청 0건·청구 0, 거절 원인 해결, 별도 유료
+승인을 각각 일회용 코드로 확인한다. 대상 지문과 총 USD 6.40 이하 요금, 120초 내 전송 허가,
+재사용 시 별도 읽기 승인도 동일하다. 두 원장의 연결과 대상을 검증하고 두 파일의 SHA-256을
+담은 train.third.intent를 배타 생성한다. 이후 전송 실패·시간 초과를 포함해 네 번째는 없다.
+
+#### fal 큐 거절 확인
+
+[제출 규격](https://fal.ai/docs/api-reference/inference-api/queue/submit.md)은 401을 인증 필요·잘못된 자격 증명,
+403을 권한 부족·키의 모델 제한·계정 잠금·지출 한도 등으로 설명한다. 두 응답은 JSON
+`detail` 문자열과 선택적 `type`을 사용한다. [일반 오류 문서](https://fal.ai/docs/model-apis/errors.md)의
+검증 오류는 `detail` 배열에 `type`, `msg` 등을 담는다. 일부 플랫폼 오류의 `error_type`과
+`X-Fal-Error-Type`은 모든 제출 거절에 보장되지 않는다. 큐 4xx 본문은 최대 4,096바이트만
+읽으며 관리자 TTY에는 고정 분류 또는 미상 표식만 남긴다. 문구 매칭은 추정이며 이전 POST의
+원인을 상태 GET 404나 이력 GET 403으로 확정할 수 없다.
+
+- [키 설정](https://fal.ai/docs/documentation/model-apis/authentication/key-based.md)에서 팀과 키 활성 상태,
+  `Authorization: Key …` 형식, 모델 제출·조회 가능한 API 프리셋 또는 동등 권한을 확인한다.
+  READONLY는 제출할 수 없다. [학습 모델](https://fal.ai/models/fal-ai/flux-2-trainer/api)에
+  ADMIN이 필요하다는 근거는 없다.
+- Allowed models 제한이 있으면 `fal-ai/flux-2-trainer` 포함 여부와
+  [조직 모델 제어](https://fal.ai/docs/platform-apis/v1/account/model-access-controls.md)의 API 허용 상태를 확인한다.
+- Billing 잔액과 계정 잠금, [지출 제어](https://fal.ai/docs/documentation/organizations/spending-controls.md)의
+  키·멤버·팀별 한도 및 자동 잠금을 확인한다. 잔액 소진은 잠금의 가능한 원인이다.
+  미상 또는 청구 불확실 시 제출하지 않는다.
+
 ### 3. 학습 완료 직후 결과 보관
 
 ```bash
