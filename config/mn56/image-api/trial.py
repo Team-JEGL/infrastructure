@@ -55,11 +55,15 @@ def verify(result, storage, http):
             body = public.read(4097)
             if len(body) > 4096 or b"<!" in body:
                 return False
-            error = ET.fromstring(body)
+            try:
+                error = ET.fromstring(body)
+            except ET.ParseError:
+                return False
             if (
                 error.tag != "Error"
                 or error.findtext("Code") != "InvalidArgument"
-                or error.findtext("ArgumentName") != "Authorization"
+                or error.findtext("ArgumentName", error.findtext("Message"))
+                != "Authorization"
             ):
                 return False
         elif public.status not in (401, 403):

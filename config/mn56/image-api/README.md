@@ -56,7 +56,7 @@ IMAGE_LORA_R2_KEY는 버킷 상대 경로다. 운영자가 IMAGE_LORA와 동일�
 - 기존 승인과 fal 대시보드의 해당 시험 요청 ID, 청구액, 진행 중 요청, 로컬 원장을 대조한다. 담당자가 검증한 결과만 trial.run의 manager_checks, prior_ids, prior_cents에 전달한다. 이 함수는 외부 이력을 자동 조회하지 않는다. 최초에는 관련 ID가 없고 기사용액이 0이어야 한다. 복구는 원장에 기록된 ID 1개와 정확히 일치해야 한다. 불일치·제출 불명·청구 불명은 수동 대조 전까지 중단한다.
 - [기본 FLUX.2 dev](https://fal.ai/models/fal-ai/flux-2) [입력 규격](https://fal.ai/models/fal-ai/flux-2/api)에 맞춰 별도 BaseTrial에만 fal-ai/flux-2를 명시한다. LoRA 없이 512×512 PNG 1장이다. MP당 $0.012로 0.262144MP를 1MP로 올려 예상 상한 $0.012, 내부 추정은 2센트로 올림한다. [R2 Standard](https://developers.cloudflare.com/r2/pricing/) 무료 범위 내 추가 비용 $0을 전제한다. 실제 과금 보장은 아니므로 직전 가격과 잔여량을 다시 확인한다.
 - 이 작업의 단일 보호 영속 디렉터리와 고정 키 mn56-initial-v1을 계속 사용한다. 첫 제출 전 원장에 100센트 전액을 한 번 예약해 추가 생성을 막는다. 예약은 청구액이 아니다. DB를 초기화하거나 다른 디렉터리에서 재실행하지 않는다. 저장 장애는 기존 PNG로만 복구한다.
-- 성공 조건은 동일 객체 경로, 서명 없는 S3 GET 401·403 또는 Authorization 인자를 명시한 InvalidArgument 400, 300초 서명 GET 200과 PNG SHA-256 일치다. 이 검사는 별도 공개 도메인 유무나 실제 만료까지 보장하지 않는다. URL·키·본문을 기록하지 않는다. base_only_verified는 기본 모델 시험만 의미한다. 실제 LoRA 적용, 학습, 운영 배포는 포함하지 않는다.
+- 성공 조건은 동일 객체 경로, 서명 없는 S3 GET 401·403 또는 InvalidArgument 400(ArgumentName 또는 해당 필드가 없을 때 Message가 정확히 Authorization), 300초 서명 GET 200과 PNG SHA-256 일치다. 이 검사는 별도 공개 도메인 유무나 실제 만료까지 보장하지 않는다. URL·키·본문을 기록하지 않는다. base_only_verified는 기본 모델 시험만 의미한다. 실제 LoRA 적용, 학습, 운영 배포는 포함하지 않는다.
 
 ### 별도 승인 범위
 

@@ -358,3 +358,12 @@ class Tests(unittest.TestCase):
         self.fal.submit.assert_called_once()
         self.r2.store.assert_called_once()
         self.assertEqual(len(self.rows()), 1)
+
+    def test_failed_status(self):
+        from providers import GenerationFailed
+
+        fal = Fal(ENV)
+        fal.read = Mock(return_value={"status": "FAILED"})
+        with self.assertRaises(GenerationFailed):
+            fal.result("fake")
+        fal.read.assert_called_once()

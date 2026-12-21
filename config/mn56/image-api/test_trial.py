@@ -127,3 +127,29 @@ class TrialTests(unittest.TestCase):
         self.public.read.return_value = b"<Error><Code>InvalidArgument</Code><ArgumentName>Other</ArgumentName></Error>"
         self.fal.http.request.side_effect = [self.public]
         self.assertFalse(trial.verify(result, self.storage, self.fal.http))
+
+    def test_unsigned_message(self):
+        path = "illustrations/example.png"
+        result = {"path": path, "url": self.storage.sign(path)}
+        self.public.status = 400
+        for body, accepted in (
+            (
+                b"<Error><Code>InvalidArgument</Code><Message>Authorization</Message></Error>",
+                True,
+            ),
+            (
+                b"<Error><Code>InvalidArgument</Code><Message>Authorization failed</Message></Error>",
+                False,
+            ),
+            (
+                b"<Error><Code>Other</Code><Message>Authorization</Message></Error>",
+                False,
+            ),
+            (b"<Error>", False),
+            (b"x" * 4097, False),
+        ):
+            self.public.read.return_value = body
+            self.fal.http.request.side_effect = [self.public, self.signed]
+            self.assertEqual(
+                trial.verify(result, self.storage, self.fal.http), accepted
+            )
