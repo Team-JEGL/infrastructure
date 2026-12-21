@@ -9,6 +9,7 @@ from starlit import digest, require
 
 PREFIX = "ggyaal-illustrator/styles/first/v0001/"
 TRAIN = "fal-ai/flux-2-trainer"
+TRAIN_V2 = "fal-ai/flux-2-trainer-v2"
 GENERATE = "fal-ai/flux-2/lora"
 MAX_MODEL = 1_000_000_000
 
@@ -198,7 +199,7 @@ class Queue:
                                    headers, body, 1_000_000))
 
     def result(self, endpoint, request_id):
-        require(endpoint in (TRAIN, GENERATE) and re.fullmatch("[a-zA-Z0-9_-]{1,128}", request_id))
+        require(endpoint in (TRAIN, TRAIN_V2, GENERATE) and re.fullmatch("[a-zA-Z0-9_-]{1,128}", request_id))
         # fal queue lookups use owner/app only, even for /lora.
         path = "/".join(endpoint.split("/")[:2]) + "/requests/" + request_id
         status = self.call(path + "/status")

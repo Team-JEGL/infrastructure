@@ -311,6 +311,61 @@ class Manual(unittest.TestCase):
                 manual.main(args)
         self.assertEqual(self.send.call_count, 4)
 
+    def failed_three(self):
+        self.enterContext(patch("admin.confirm_target"))
+        self.failed_twice()
+        with self.assertRaises(TimeoutError):
+            manual.main(["train", "--third-attempt"])
+        return manual.v2_slot()
+
+    def test_v2_archive(self):
+        prior = self.failed_three()
+        self.send.side_effect = self.fake
+        manual.main(["train-v2"])
+        ledger = manual.Ledger()
+        record = ledger.read("train-v2.intent")
+        for index, field in enumerate(("first_sha256", "second_sha256", "third_sha256")):
+            self.assertEqual(record[field], manual.digest(prior[index]))
+            self.assertEqual(ledger.path(manual.TRAIN_INTENTS[index]).read_bytes(), prior[index])
+        self.assertEqual(record["attempts"], 1)
+        self.assertEqual(ledger.read("train-v2.receipt"), "id-1")
+        self.assertEqual(len(self.posts), 1)
+        url, payload = self.posts[0]
+        self.assertEqual(url, "https://queue.fal.run/fal-ai/flux-2-trainer-v2")
+        self.assertEqual(payload["steps"], 1000)
+        self.assertEqual(payload["output_lora_format"], "fal")
+        manual.main(["archive"])
+        self.assertTrue(ledger.read("archive.receipt")["weights"])
+        with self.assertRaises(ValueError):
+            manual.main(["train-v2", "--reuse-key"])
+
+    def test_v2_guards(self):
+        prior = self.failed_three()
+        for denied in ("요청 0건", "별도 유료", "submit now"):
+            with patch("builtins.input", side_effect=lambda msg: "" if denied in msg else self.answer(msg)):
+                with self.assertRaises(ValueError):
+                    manual.main(["train-v2"])
+        self.price = "6.41"
+        with self.assertRaises(ValueError):
+            manual.main(["train-v2"])
+        self.price = "6.40"
+        with patch("manual.v2_slot", side_effect=[prior, prior[:-1]]), self.assertRaises(ValueError):
+            manual.main(["train-v2"])
+        with patch("manual.monotonic", side_effect=[0, 1, 121]), self.assertRaises(ValueError):
+            manual.main(["train-v2"])
+        self.assertTrue(manual.Ledger.path("train-v2.intent").exists())
+        with self.assertRaises(ValueError):
+            manual.main(["train-v2"])
+        self.assertEqual(self.send.call_count, 5)
+
+    def test_v2_timeout_consumes_slot(self):
+        self.failed_three()
+        with self.assertRaises(TimeoutError):
+            manual.main(["train-v2"])
+        with self.assertRaises(ValueError):
+            manual.main(["train-v2"])
+        self.assertEqual(self.send.call_count, 6)
+
     def test_second_exhausted(self):
         self.failed_twice()
 

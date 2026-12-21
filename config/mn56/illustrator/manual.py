@@ -26,10 +26,10 @@ if __name__ == "__main__":
 import admin
 from starlit import LIMIT, digest, require
 from training import CHECKS, DATA, MODEL, Ledger, Run
-from transfer import GENERATE, TRAIN, Pending, Queue, Storage, Progress, progress, REASONS
+from transfer import GENERATE, TRAIN, TRAIN_V2, Pending, Queue, Storage, Progress, progress, REASONS
 
-ACTIONS = ("upload", "train", "archive", "generate", "preview")
-REUSABLE = ("upload", "train", "archive")
+ACTIONS = ("upload", "train", "train-v2", "archive", "generate", "preview")
+REUSABLE = ("upload", "train", "train-v2", "archive")
 FILES = ("Ggyaal_Illustrator_Starter.zip", "Ggyaal_Starlit_24.zip",
          "Ggyaal_Starlit_24_clean.zip")
 SOURCES = ("manual.py", "admin.py", "training.py", "transfer.py", "starlit.py")
@@ -80,6 +80,17 @@ def challenge(message):
 TRAIN_INTENTS = ("train.intent", "train.second.intent", "train.third.intent")
 
 
+TRAINERS = {"train": TRAIN, "train-v2": TRAIN_V2}
+
+
+def v2_slot():
+    for name in ("train.receipt", "train.accepted", "train-v2.intent",
+                 "train-v2.accepted", "train-v2.receipt"):
+        require(not os.path.lexists(Ledger.path(name)))
+    require(all(os.path.lexists(Ledger.path(name)) for name in TRAIN_INTENTS))
+    return [admin.read_record(Ledger.path(name)) for name in TRAIN_INTENTS]
+
+
 def train_slot(attempt):
     require(attempt in (1, 2, 3))
     for name in ("train.receipt", "train.accepted", *TRAIN_INTENTS[attempt-1:]):
@@ -98,7 +109,12 @@ def operator(action, *, reuse=False, attempt=1):
         admin.validate(unit)
         require(admin.prop(unit, "ActiveState") in ("inactive", "failed"))
     require(attempt == 1 or action == "train")
-    if action == "train":
+    if action == "train-v2":
+        prior = v2_slot()
+        challenge("제공자 화면에서 기존 세 시도 합계 요청 0건, 청구 0 확인?")
+        challenge("조직과 키 모두 v2 API 접근 허용 확인?")
+        challenge("train-v2 단 한 번 별도 유료 승인 확인?")
+    elif action == "train":
         prior = train_slot(attempt)
         if attempt == 3:
             challenge("제공자 화면에서 앞선 두 시도 합계 요청 0건, 청구 0 확인?")
@@ -123,10 +139,13 @@ def operator(action, *, reuse=False, attempt=1):
         records["upload.receipt"] = Ledger().read("upload.receipt")
         require(records["upload.receipt"]["target"] == storage.scope)
     previous = {"archive": "train", "generate": "archive", "preview": "generate"}.get(action)
+    if action == "archive" and os.path.lexists(Ledger.path("train-v2.receipt")):
+        require(not os.path.lexists(Ledger.path("train.receipt")))
+        previous = "train-v2"
     if previous:
         name = previous + ".receipt"
         records[name] = Ledger().read(name)
-    if reuse or attempt > 1:
+    if reuse or attempt > 1 or action == "train-v2":
         scope = digest(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode())
         admin.confirm_target(action, scope, manual=True)
     challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
@@ -136,7 +155,7 @@ def operator(action, *, reuse=False, attempt=1):
         require(all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes))
         challenge("24 pairs visually reviewed, metadata cleared for transfer, upload once?")
         options.update(hashes=hashes, checks=dict.fromkeys(CHECKS, True))
-    elif action == "train":
+    elif action in TRAINERS:
         links = {}
         for number, raw in enumerate(prior, 1):
             record = json.loads(raw)
@@ -147,9 +166,13 @@ def operator(action, *, reuse=False, attempt=1):
                 links["first_sha256"] = digest(raw)
             else:
                 require(record["first_sha256"] == links["first_sha256"])
-                links["second_sha256"] = digest(raw)
+                if number == 3:
+                    require(record["second_sha256"] == links["second_sha256"])
+                    links["third_sha256"] = digest(raw)
+                else:
+                    links["second_sha256"] = digest(raw)
         options.update(attempt=attempt, links=links)
-        price = input("Official fal-ai/flux-2-trainer 1000 steps total USD now: ")
+        price = input(f"Official {TRAINERS[action]} 1000 steps total USD now: ")
         require(re.fullmatch(r"[0-6](?:\.[0-9]{1,6})?", price))
         require(0 < Decimal(price) <= Decimal("6.40"))
         options.update(price=price, checked=monotonic())
@@ -164,13 +187,14 @@ def operator(action, *, reuse=False, attempt=1):
 def steps(options):
     action = options["action"]
     records = options["records"]
-    if action in ("train", "generate"):
-        return [["POST", TRAIN if action == "train" else GENERATE]]
+    if action in (*TRAINERS, "generate"):
+        return [["POST", TRAINERS.get(action, GENERATE)]]
     if action == "upload":
         return [["PUT", DATA], ["GET", DATA]]
     model = action == "archive"
-    key = "train.receipt" if model else "generate.receipt"
-    path = (TRAIN if model else "fal-ai/flux-2") + "/requests/" + records[key]
+    trainer = "train-v2" if "train-v2.receipt" in records else "train"
+    key = trainer + ".receipt" if model else "generate.receipt"
+    path = (TRAINERS[trainer] if model else "fal-ai/flux-2") + "/requests/" + records[key]
     names = [MODEL, "manifest/result.json"] if model else ["preview/first.png"]
     return [["GET", path + "/status"], ["GET", path], ["GET", "media"]] + [
         [method, name] for name in names for method in ("PUT", "GET")]
@@ -205,23 +229,24 @@ def serve(peer, unit, identity, options, values, files):
         if method in ("PUT", "POST") and path != "manifest/result.json":
             kind, intent = next_packet()
             require(kind == "intent")
-            if action == "train":
+            if action in TRAINERS:
                 require(0 <= monotonic() - options["checked"] <= 120)
-                require(intent["steps"] == 1000 and intent["endpoint"] == TRAIN
+                require(intent["steps"] == 1000 and intent["endpoint"] == TRAINERS[action]
                         and intent["attempts"] == 1 and Decimal(intent["usd"]) == Decimal(options["price"]))
             if action == "upload":
                 require(intent["hashes"] == options["hashes"] and intent["target"] == options["target"])
             state.stage, state.reason = "의도 기록", "ledger"
-            if action == "train":
+            if action in TRAINERS:
                 attempt = options["attempt"]
-                prior = train_slot(attempt)
+                v2 = action == "train-v2"
+                prior = v2_slot() if v2 else train_slot(attempt)
                 require([digest(raw) for raw in prior] == list(options["links"].values()))
                 require(intent["target"] == options["target"]
                         and intent["hashes"] == options["records"]["upload.receipt"]["hashes"])
-                record = intent if attempt == 1 else dict(
+                record = intent if not prior else dict(
                     options["links"], attempts=attempt, usd=options["price"],
-                    steps=1000, endpoint=TRAIN, target=options["target"])
-                ledger.record(TRAIN_INTENTS[attempt-1], record)
+                    steps=1000, endpoint=TRAINERS[action], target=options["target"])
+                ledger.record("train-v2.intent" if v2 else TRAIN_INTENTS[attempt-1], record)
             else:
                 ledger.record(action + ".intent", intent)
             send(peer, True)
@@ -231,18 +256,18 @@ def serve(peer, unit, identity, options, values, files):
             send(peer, True)
             return False
         require(packet == [method, path])
-        if action == "train":
+        if action in TRAINERS:
             state.stage, state.reason = "전송 승인", "prepare"
             require(0 <= monotonic() - options["checked"] <= 120)
         state.stage = f"{action}/{index + 1}/{method}"
         state.set("worker", "불명", 0)
         send(peer, True)
     packet = next_packet()
-    if action in ("train", "generate") and packet[:1] == ["accepted"]:
+    if action in (*TRAINERS, "generate") and packet[:1] == ["accepted"]:
         require(len(packet) == 2 and type(packet[1]) is int and 200 <= packet[1] < 300)
         state.set("ledger", "전송됨", packet[1])
-        if action == "train":
-            ledger.record("train.accepted", True)
+        if action in TRAINERS:
+            ledger.record(action + ".accepted", True)
         state.reason = "worker"
         send(peer, True)
         packet = next_packet()
@@ -250,7 +275,7 @@ def serve(peer, unit, identity, options, values, files):
     require(kind == "receipt")
     if action == "upload":
         require(receipt == intent)
-    elif action in ("train", "generate"):
+    elif action in (*TRAINERS, "generate"):
         require(re.fullmatch("[a-zA-Z0-9_-]{1,128}", receipt))
     state.stage, state.reason = "접수 기록", "ledger"
     ledger.record(action + ".receipt", receipt)
@@ -297,6 +322,7 @@ def work(peer):
         if kind == "official_usd_now":
             return Decimal(options["price"])
         return kind == {"upload": "upload", "train": "admin_train_once",
+                        "train-v2": "admin_train_once",
                         "generate": "separate_generation_approval"}[action]
 
     run = Run(storage, queue, ledger, confirm)
@@ -309,11 +335,14 @@ def work(peer):
             require(all(len(blob) <= LIMIT for blob in blobs))
             require([digest(blob) for blob in blobs] == options["hashes"])
             run.upload(*blobs, options["hashes"], options["checks"])
-    elif action in ("train", "generate"):
-        run.submit(action == "generate")
+    elif action in (*TRAINERS, "generate"):
+        run.submit(action == "generate", v2=action == "train-v2")
     else:
         try:
-            {"archive": run.archive, "preview": run.preview}[action]()
+            if action == "archive":
+                run.archive(v2="train-v2.receipt" in options["records"])
+            else:
+                run.preview()
         except Pending:
             send(peer, ["pending"])
             require(receive(peer) is True)

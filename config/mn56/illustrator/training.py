@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import admin
 from starlit import digest, inventory, pixels, require, verify_copy
-from transfer import GENERATE, MAX_MODEL, TRAIN, progress
+from transfer import GENERATE, MAX_MODEL, TRAIN, TRAIN_V2, progress
 
 DATA = "dataset/24.zip"
 MODEL = "adapter/model.safetensors"
@@ -20,8 +20,8 @@ class Ledger:
     """Administrator side only. Keep the existing exclusive admin lock throughout."""
     @staticmethod
     def path(name):
-        require(name in ("train.second.intent", "train.third.intent", "train.accepted") or
-                re.fullmatch(r"(upload|train|generate|archive|preview)\.(intent|receipt)", name))
+        require(name in ("train.second.intent", "train.third.intent", "train.accepted", "train-v2.accepted") or
+                re.fullmatch(r"(upload|train|train-v2|generate|archive|preview)\.(intent|receipt)", name))
         return admin.state_directory() / "ledger" / ("starlit-v0001-" + name)
 
     def record(self, name, value):
@@ -109,7 +109,7 @@ class Run:
         require(len(scope["hashes"]) == 3 and scope["target"] == self.storage.scope)
         return scope
 
-    def submit(self, generation=False):
+    def submit(self, generation=False, *, v2=False):
         scope = self.scope()
         del scope["trigger"]
         if generation:
@@ -122,9 +122,10 @@ class Run:
             # No generation grant exists in the current order.
             require(self.confirm("separate_generation_approval", scope.copy()) is True)
         else:
-            operation, endpoint, name = "train", TRAIN, DATA
+            operation, endpoint = ("train-v2", TRAIN_V2) if v2 else ("train", TRAIN)
+            name = DATA
             payload = dict(steps=1000, output_lora_format="fal", enable_safety_checker=True)
-            scope.update(endpoint=TRAIN, steps=1000, attempts=1)
+            scope.update(endpoint=endpoint, steps=1000, attempts=1)
             quote = self.confirm("official_usd_now", scope.copy())
             require(isinstance(quote, Decimal) and quote.is_finite()
                     and 0 < quote <= Decimal("6.40"))
@@ -145,18 +146,19 @@ class Run:
         require(re.fullmatch("[a-zA-Z0-9_-]{1,128}", request_id))
         self.ledger.record(operation + ".receipt", request_id)
 
-    def archive(self):
+    def archive(self, *, v2=False):
         scope = self.scope()
         trigger = scope["trigger"]
-        request_id = self.ledger.read("train.receipt")
-        result = self.queue.result(TRAIN, request_id)
+        endpoint = TRAIN_V2 if v2 else TRAIN
+        request_id = self.ledger.read("train-v2.receipt" if v2 else "train.receipt")
+        result = self.queue.result(endpoint, request_id)
         weights = self.queue.download(result["diffusers_lora_file"], MAX_MODEL)
         check_weights(weights)
         receipt = dict(weights=digest(weights), trigger=trigger)
         self.ledger.record("archive.intent", receipt)
         self.storage.store(MODEL, weights)
         manifest = dict(dataset=scope["hashes"][2], weights=receipt["weights"],
-                        endpoint=TRAIN, steps=1000, request_id=request_id)
+                        endpoint=endpoint, steps=1000, request_id=request_id)
         self.storage.store("manifest/result.json", json.dumps(manifest).encode())
         self.ledger.record("archive.receipt", receipt)
 
