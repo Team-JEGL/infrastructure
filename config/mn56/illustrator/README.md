@@ -339,6 +339,28 @@ train.second.intent를 전송 허가 전에 배타 생성한다. train.accepted(
   키·멤버·팀별 한도 및 자동 잠금을 확인한다. 잔액 소진은 잠금의 가능한 원인이다.
   미상 또는 청구 불확실 시 제출하지 않는다.
 
+#### 기존 세 시도 소진 후 별도 승인하는 train-v2
+
+[기존 모델](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=fal-ai/flux-2-trainer)의 POST에는
+폐기 표시가 없다. 403만으로 폐기나 대체를 확정할 수 없다. 키의 Allowed models와 별도로
+[조직 모델 접근 보고서](https://fal.ai/docs/platform-apis/v1/account/model-access-controls.md)의
+API 허용 상태도 확인한다. UI와 API 상태는 별개다.
+
+[v2 입력·출력](https://fal.ai/models/fal-ai/flux-2-trainer-v2/api)의 주요 필드와 기본값은
+기존과 같다. image_data_url에 동일한 24쌍 ZIP(권장 10장 이상, 같은 이름의 PNG와 TXT)을
+제공한다. 캡션 누락 시 default_caption이 필요하다. steps는 100~20,000, 기본 1,000이며
+학습률 기본값은 0.00005다. 안전 검사를 켜고 output_lora_format은 fal로 고정한다(comfy도 지원).
+config_file과 diffusers_lora_file 중 후자의 가중치를 기존 safetensors 검사 후 저장한다.
+[FLUX.2 LoRA](https://fal.ai/models/fal-ai/flux-2/lora/api)의 loras[].path로 전달하는 규격과
+맞는다. 실제 가중치 로딩은 검증하지 않았다.
+
+기존 승인은 승계하지 않는다. 세 건 합계 요청 0건·청구 0과 v2 접근, 별도 유료 승인을
+각각 확인한 뒤에만 관리자가 `manual.py train-v2`를 사용한다. 저장 키는 `--reuse-key`로
+별도 확인한다. [공식 요금](https://fal.ai/models/fal-ai/flux-2-trainer-v2)은 1,000스텝에
+USD 0.0064 × 1,000 = 6.40이다. 같은 상한과 120초 제한을 적용한다. 기존 세 intent의
+해시를 train-v2.intent에 연결한다. 기록 후에는 실패·시간 초과에도 재시도하지 않는다.
+archive는 train-v2.receipt가 있으면 v2에서 조회하며 두 학습 receipt가 공존하면 중단한다.
+
 ### 3. 학습 완료 직후 결과 보관
 
 ```bash

@@ -60,7 +60,7 @@ class Integration(unittest.TestCase):
             return b'{"request_id":"id-1"}'
         if url.endswith("/status"):
             return b'{"request_id":"id-1","status":"COMPLETED"}'
-        if url.endswith("trainer/requests/id-1"):
+        if url.endswith(("trainer/requests/id-1", "trainer-v2/requests/id-1")):
             return b'{"diffusers_lora_file":{"url":"https://v3.fal.media/model"}}'
         if url.endswith("flux-2/requests/id-1"):
             return b'{"images":[{"url":"https://v3.fal.media/img"}],"has_nsfw_concepts":[false]}'
