@@ -177,13 +177,20 @@ class Service:
         return [json.dumps(result).encode()]
 
 
-if __name__ == "__main__":
-    from waitress import serve
-
-    logging.disable(logging.CRITICAL)
-    env = os.environ
+def build_app(env):
     try:
-        app = Service(
+        required = (
+            "STATE_DIRECTORY",
+            "IMAGE_CALLERS",
+            "FAL_KEY",
+            "R2_ACCOUNT_ID",
+            "R2_BUCKET",
+            "R2_ACCESS_KEY_ID",
+            "R2_SECRET_ACCESS_KEY",
+        )
+        if any(not env.get(key, "").strip() for key in required):
+            raise ValueError
+        return Service(
             env["STATE_DIRECTORY"],
             Fal(env),
             R2(env),
@@ -192,7 +199,14 @@ if __name__ == "__main__":
             int(env.get("IMAGE_COST_CENTS", 0)),
         )
     except Exception:  # noqa: BLE001 - redact all provider and config errors
-        raise SystemExit("Invalid service configuration")
+        raise SystemExit("Invalid service configuration") from None
+
+
+if __name__ == "__main__":
+    from waitress import serve
+
+    logging.disable(logging.CRITICAL)
+    app = build_app(os.environ)
     serve(
         app,
         host="127.0.0.1",

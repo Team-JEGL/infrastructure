@@ -132,7 +132,25 @@ class TrialTests(unittest.TestCase):
         path = "illustrations/example.png"
         result = {"path": path, "url": self.storage.sign(path)}
         self.public.status = 400
+        valid = b"<Error><Code>InvalidArgument</Code><Message>Authorization</Message></Error>"
         for body, accepted in (
+            (valid.ljust(4096), True),
+            (valid.ljust(4097), False),
+            (valid.decode().encode("utf-16le"), False),
+            (b"\xff" + valid, False),
+            (
+                b'<!DOCTYPE Error [<!ENTITY x "Authorization">]>'
+                + valid.replace(b"Authorization", b"&x;"),
+                False,
+            ),
+            (
+                valid.replace(
+                    b"</Error>", b"<ArgumentName>Other</ArgumentName></Error>"
+                ),
+                False,
+            ),
+            (valid.replace(b"</Error>", b"<Code>Other</Code></Error>"), False),
+            (valid.replace(b"</Message>", b"<Extra/></Message>"), False),
             (
                 b"<Error><Code>InvalidArgument</Code><Message>Authorization</Message></Error>",
                 True,

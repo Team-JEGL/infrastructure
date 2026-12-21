@@ -33,6 +33,11 @@ class BaseTrial(Fal):
         )["request_id"]
 
 
+class NoDTD(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ValueError
+
+
 def verify(result, storage, http):
     url = urlsplit(result["url"])
     params = parse_qs(url.query)
@@ -53,14 +58,22 @@ def verify(result, storage, http):
     with http.request("GET", url._replace(query="").geturl(), **opts) as public:
         if public.status == 400:
             body = public.read(4097)
-            if len(body) > 4096 or b"<!" in body:
+            if len(body) > 4096 or b"\x00" in body or b"<!" in body:
                 return False
             try:
-                error = ET.fromstring(body)
-            except ET.ParseError:
+                # Parse bounded UTF-8 text only. Reject DTDs before entity expansion.
+                parser = ET.XMLParser(target=NoDTD())
+                parser.feed(body.decode("utf-8"))
+                error = parser.close()
+            except (ET.ParseError, ValueError):
                 return False
             if (
                 error.tag != "Error"
+                or any(
+                    len(error.findall(tag)) > 1
+                    for tag in ("Code", "ArgumentName", "Message")
+                )
+                or any(len(child) for child in error)
                 or error.findtext("Code") != "InvalidArgument"
                 or error.findtext("ArgumentName", error.findtext("Message"))
                 != "Authorization"

@@ -32,14 +32,14 @@ Idempotency-Key: <stable-operation-id>
 ## 배포 전 확인 사항
 
 1. [fal FLUX.2 dev LoRA](https://fal.ai/models/fal-ai/flux-2/lora)와 [스키마](https://fal.ai/models/fal-ai/flux-2/lora/api)의 loras.path, scale=1, square_hd, PNG 1장을 사용한다. [Queue](https://docs.fal.ai/model-apis/model-endpoints/queue) 제출은 한 번만 한다. fal 내부 재시도는 별개다. 결과 다운로드는 HTTPS fal.media 하위 도메인까지 허용한다. 운영 전 실제 Ggyaal 가중치의 기반 모델, 해시, 크기, 접근 가능 기간과 학습 완료 상태를 확인한다.
-2. 기존 /run/ggill-check/fal.env의 FAL_KEY와 r2.env의 R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET을 systemd가 읽는다. 재부팅 시 파일 공급 여부와 전용 비공개 버킷의 GET/HEAD/PUT 범위를 확인한다. 공개 도메인은 사용하지 않는다. [R2 조건부 PUT](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)과 [SigV4 GET](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)을 사용한다.
+2. 운영 공급 제안(미적용) — 관리자 승인 후 필요한 FAL_KEY, R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET만 선별해 아래 서비스 전용 필수 파일에 함께 공급한다. 상위 디렉터리와 파일은 root 소유로 각각 0700, 0600을 권장한다. systemd가 시작할 때마다 읽으며 파일이나 필수 인증값이 없으면 기동하지 않는다. 점검 종료 시 삭제되는 /run/ggill-check 파일을 복사하거나 관리자 환경 전체를 공유하지 않는다. 재부팅 시 파일 공급 여부와 전용 비공개 버킷의 GET/HEAD/PUT 범위를 확인한다. 공개 도메인은 사용하지 않는다. [R2 조건부 PUT](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)과 [SigV4 GET](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)을 사용한다.
 3. 보호된 /etc/mn56-image/service.env에 IMAGE_CALLERS(고정 호출자 이름에서 서로 다른 무작위 32자 이상 ASCII 토큰으로 매핑한 JSON), IMAGE_MODEL(정확히 fal-ai/flux-2/lora), IMAGE_LORA(검증된 HTTPS 가중치 URL)를 설정한다. 이름 변경은 멱등 범위를 바꾼다. 설정·학습·키 변경은 관리자만 수행한다.
 4. IMAGE_BUDGET_CENTS와 IMAGE_COST_CENTS는 기본 0이다. 각각 DB 전체 누적 승인 한도와 건별 보수적 예약액(USD 센트 정수)이다. 문서 조회 시 MP당 $0.021에 2GB 초과 LoRA 할증이 있어 최소 6센트로 제한했다. 실제 과금 단위·반올림·가중치 할증을 재확인하고 상한 이상으로 설정한다. 이 원장은 실제 청구 조회를 대체하지 않는다. 기존 승인·요청 ID를 대조하고 기존 작업을 신규 키로 재입력하지 않는다. 초과분은 별도 승인 전까지 차단한다.
 5. 배포 승인 후 /opt/mn56-image에 service.py, providers.py, requirements.txt 및 전용 .venv를 준비한다. 별도 운영자 점검 환경에는 preflight.py도 포함한다. mn56-image.service를 설치한다. 127.0.0.1:8787만 수신한다. /var/lib/mn56-image의 SQLite와 파일 잠금은 단일 로컬 디스크 전용이다. 디스크 용량과 접근을 보호하고 DB 삭제·과거 백업 복원·버킷 변경 시 중복 청구나 경로 유실 위험이 있으므로 먼저 중지하고 원장을 대조한다. 롤백은 서비스 중지 후 상태를 보존한다. 실검증은 별도 승인된 한 건으로 완료 및 URL 만료, 동일 키 재조회, 청구를 확인한다.
 
 ## 배포 전 읽기 전용 점검 준비
 
-승인된 운영자가 기존 fal.env, r2.env와 별도 비밀 설정을 프로세스 환경으로 주입한 경우에만 전용 CLI `.venv/bin/python -EsB preflight.py --read-only`를 사용할 수 있다. 서비스 시작이나 HTTP 요청으로는 실행되지 않는다. 운영 환경 파일 자체를 파싱하거나 출력하지 않는다. 인자 누락은 통신 없이 종료 코드 2로 끝난다. 점검 시 세 항목 모두 성공하면 0, 일부 미확인은 1이다.
+승인된 운영자가 점검에 필요한 값만 별도로 프로세스 환경으로 주입한 경우에만 전용 CLI `.venv/bin/python -EsB preflight.py --read-only`를 사용할 수 있다. 서비스 시작이나 HTTP 요청으로는 실행되지 않는다. 운영 환경 파일 자체를 파싱하거나 출력하지 않는다. 인자 누락은 통신 없이 종료 코드 2로 끝난다. 점검 시 세 항목 모두 성공하면 0, 일부 미확인은 1이다.
 
 | 항목 | 허용된 요청 | 해석 |
 |---|---|---|
