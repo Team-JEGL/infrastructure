@@ -9,7 +9,7 @@ import time
 
 import webauthn
 from webauthn.helpers.structs import (
-    AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor, UserVerificationRequirement,
+    AuthenticatorSelectionCriteria, CredentialDeviceType, PublicKeyCredentialDescriptor, UserVerificationRequirement,
 )
 
 import admin
@@ -21,6 +21,11 @@ ACTION = "fal-free-read-once"
 STORE = Path("/var/lib/ggill-fal-approval")
 LIFETIME = 300
 UV = UserVerificationRequirement.REQUIRED
+
+
+def require_single_device(result):
+    admin.require(getattr(result, "credential_device_type", None) is CredentialDeviceType.SINGLE_DEVICE)
+    admin.require(getattr(result, "credential_backed_up", None) is False)
 
 
 def trust():
@@ -73,6 +78,7 @@ class Request:
                         expected_rp_id=RP, expected_origin=ORIGIN, require_user_verification=True)
         if self.pin is None:
             result = webauthn.verify_registration_response(**expected)
+            require_single_device(result)
             self.fresh()
             # Candidate only. Never trust the enrollment channel automatically.
             print(hashlib.sha256(raw).hexdigest())
@@ -83,6 +89,7 @@ class Request:
         result = webauthn.verify_authentication_response(
             **expected, credential_public_key=bytes.fromhex(self.pin["key"]),
             credential_current_sign_count=self.pin["count"])
+        require_single_device(result)
         admin.require(result.credential_id == bytes.fromhex(self.pin["id"]))
         self.fresh()
         admin.save(STORE / (self.number + ".used"), b"used")
