@@ -28,6 +28,8 @@ REQUIRED = (
     "test_service.Tests.test_restart_budget_and_url_refresh",
     "test_service.Tests.test_resume",
     "test_service.Tests.test_unknown",
+    "test_startup.StartupTests.test_missing_or_blank_stops_before_clients_and_database",
+    "test_startup.StartupTests.test_restart_without_check_files",
     "test_totals.TotalsTests.test_all",
     "test_totals.TotalsTests.test_partial",
     "test_trial.TrialTests.test_corrupt",
@@ -101,8 +103,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 30 or len(set(REQUIRED)) != 30:
-        raise SystemExit("Expected 30 distinct baseline test IDs")
+    if len(REQUIRED) != 32 or len(set(REQUIRED)) != 32:
+        raise SystemExit("Expected 32 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)
