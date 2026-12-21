@@ -1,4 +1,5 @@
 """Manual connectivity checks only. Never log request data."""
+import xml.etree.ElementTree as ET
 import socket
 import struct
 import hashlib
@@ -58,6 +59,22 @@ def r2(recover=False):
         return probe(gate, ticket, recover, bucket, creds, host)
 
 
+def anonymous_denied(response):
+    if response.status != 400:
+        return response.status in (401, 403)
+    body = response.read(4097)
+    if len(body) > 4096 or b"\x00" in body or b"<!" in body:
+        return False
+    try:
+        error = ET.fromstring(body.decode("utf-8"))
+    except (ET.ParseError, ValueError):
+        return False
+    return (error.tag == "Error" and not any(len(child) for child in error)
+            and all(len(error.findall(tag)) <= 1 for tag in ("Code", "ArgumentName", "Message"))
+            and error.findtext("Code") == "InvalidArgument"
+            and error.findtext("ArgumentName", error.findtext("Message")) == "Authorization")
+
+
 def probe(gate, ticket, recover, bucket, creds, host):
     from botocore.auth import S3SigV4Auth, S3SigV4QueryAuth
     from botocore.awsrequest import AWSRequest
@@ -91,6 +108,8 @@ def probe(gate, ticket, recover, bucket, creds, host):
             conn.request(method, path + ("?" + query if query else ""),
                          body=req.body, headers=dict(req.headers))
             resp = conn.getresponse()
+            if mode == "anonymous":
+                return resp.status, anonymous_denied(resp)
             matches = False
             if method == "GET" and resp.status == 200:
                 data = resp.read(33)
@@ -105,7 +124,7 @@ def probe(gate, ticket, recover, bucket, creds, host):
         return False
     return (request("GET") == (200, True)
             and request("GET", "query") == (200, True)
-            and request("GET", "anonymous")[0] in (401, 403))
+            and request("GET", "anonymous")[1])
 
 
 if __name__ == "__main__":

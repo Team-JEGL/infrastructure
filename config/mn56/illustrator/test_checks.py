@@ -37,7 +37,7 @@ class Checks(unittest.TestCase):
         self.assertIs(policy["approved"], False)
         self.assertIsNone(policy["training_endpoint"])
 
-    def run_check(self, command, env, statuses, success=True, *, authorized=False, data=b"z"*32):
+    def run_check(self, command, env, statuses, success=True, *, authorized=False, data=b"z"*32, anonymous=b""):
         with (patch.dict(os.environ, env, clear=True),
               patch.object(sys, "argv", ["verify.py", command]),
               patch("sys.stdout", new_callable=io.StringIO) as output,
@@ -57,7 +57,7 @@ class Checks(unittest.TestCase):
             conn = client.return_value
             conn.getresponse.side_effect = [
                 status if isinstance(status, BaseException) else
-                Mock(status=status, read=Mock(return_value=data)) for status in statuses
+                Mock(status=status, read=Mock(return_value=anonymous if status == 400 else data)) for status in statuses
             ]
             with self.assertRaises(SystemExit) as result:
                 runpy.run_path(verify.__file__, run_name="__main__")
@@ -140,6 +140,25 @@ class Checks(unittest.TestCase):
     def test_unsupported_commands_make_no_requests(self):
         for command in ("train", "generate"):
             self.run_check(command, {"FAL_KEY": "synthetic"}, [], success=False)
+
+
+    def test_anonymous_xml(self):
+        prefix = b"<Error><Code>InvalidArgument</Code>"
+        arg = b"<ArgumentName>Authorization</ArgumentName>"
+        msg = b"<Message>Authorization</Message>"
+        good = prefix + arg + b"</Error>"
+        self.run_check("r2", ENV, [200, 200, 200, 400], authorized=True, anonymous=good)
+        for body in (good, prefix + msg + b"</Error>"):
+            self.assertTrue(verify.anonymous_denied(Mock(status=400, read=Mock(return_value=body))))
+        for body in (good.replace(b"InvalidArgument", b"Other"), good.replace(b"Authorization", b" Authorization"),
+                     prefix + b"<ArgumentName/>" + msg + b"</Error>", prefix + arg*2 + b"</Error>",
+                     b"<!DOCTYPE Error>" + good, good + b" "*4096, good.decode().encode("utf-16"),
+                     good[:-1], good.replace(b"Error", b"Other"), good.replace(arg, b"<X>"+arg+b"</X>")):
+            response = Mock(status=400, read=Mock(return_value=body))
+            self.assertFalse(verify.anonymous_denied(response))
+            response.read.assert_called_once_with(4097)
+        for status in (200, 404, 500):
+            self.assertFalse(verify.anonymous_denied(Mock(status=status)))
 
 
 if __name__ == "__main__":
