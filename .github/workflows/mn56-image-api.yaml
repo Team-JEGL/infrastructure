@@ -1,0 +1,37 @@
+name: MN56 image API offline tests
+
+on:
+  pull_request:
+    paths:
+      - 'config/mn56/image-api/**'
+      - '.github/workflows/mn56-image-api.yaml'
+  push:
+    branches: [main]
+    paths:
+      - 'config/mn56/image-api/**'
+      - '.github/workflows/mn56-image-api.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  image-api-offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: config/mn56/image-api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Prepare pinned dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/image-api"
+          "$RUNNER_TEMP/image-api/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements.txt
+          "$RUNNER_TEMP/image-api/bin/python" -m pip check
+      - name: Require all image API regressions to pass offline
+        run: timeout 90 env -i PATH=/usr/bin:/bin "$RUNNER_TEMP/image-api/bin/python" -EsB check_offline.py

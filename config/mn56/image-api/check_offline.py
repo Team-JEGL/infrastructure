@@ -1,0 +1,120 @@
+"""Run all image API tests and require the reviewed baseline to pass."""
+
+import ast
+import sys
+import unittest
+from collections import Counter
+from pathlib import Path
+
+# Keep this independent of discovery so a removed or renamed test cannot disappear silently.
+REQUIRED = (
+    "test_preflight.PreflightTests.test_independent_status",
+    "test_preflight.PreflightTests.test_no_config",
+    "test_preflight.PreflightTests.test_no_leak",
+    "test_preflight.PreflightTests.test_only_reads",
+    "test_preflight.SingleProbeTests.test_one_get",
+    "test_preflight.SingleProbeTests.test_unavailable",
+    "test_service.Tests.test_access",
+    "test_service.Tests.test_closed",
+    "test_service.Tests.test_collision",
+    "test_service.Tests.test_concurrent",
+    "test_service.Tests.test_contract",
+    "test_service.Tests.test_duplicate_while_submitting",
+    "test_service.Tests.test_failed_queue_is_terminal",
+    "test_service.Tests.test_failed_status",
+    "test_service.Tests.test_http",
+    "test_service.Tests.test_ledger_sync_on_each_connection",
+    "test_service.Tests.test_lost_put_restart",
+    "test_service.Tests.test_no_public_diagnostics",
+    "test_service.Tests.test_restart_budget_and_url_refresh",
+    "test_service.Tests.test_resume",
+    "test_service.Tests.test_unknown",
+    "test_startup.StartupTests.test_missing_or_blank_stops_before_clients_and_database",
+    "test_startup.StartupTests.test_restart_without_check_files",
+    "test_totals.TotalsTests.test_all",
+    "test_totals.TotalsTests.test_partial",
+    "test_trial.TrialTests.test_corrupt",
+    "test_trial.TrialTests.test_gates",
+    "test_trial.TrialTests.test_ledger",
+    "test_trial.TrialTests.test_public_object",
+    "test_trial.TrialTests.test_storage_only",
+    "test_trial.TrialTests.test_uncertain",
+    "test_trial.TrialTests.test_unsigned_message",
+    "test_trial.TrialTests.test_unsigned_status",
+)
+
+
+def loopback_only(event, args):
+    # Guard against accidental Python network calls, not a sandbox for arbitrary
+    # native code or independently launched programs.
+    if event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"):
+        host = args[0]
+    elif event == "socket.getnameinfo":
+        host = args[0][0]
+    elif event == "socket.sendmsg":
+        raise PermissionError("Unsupported address lookup or message in offline tests")
+    elif event in ("socket.connect", "socket.bind", "socket.sendto"):
+        host = args[1][0]
+    else:
+        return
+    if host not in ("127.0.0.1", "::1"):
+        raise PermissionError("Offline tests require a loopback address")
+
+
+def check_definitions():
+    # Discovery cannot see an earlier method overwritten by a later definition.
+    for path in Path(".").glob("test*.py"):
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        for scope in (
+            tree,
+            *(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)),
+        ):
+            names = set()
+            for node in scope.body:
+                if not isinstance(
+                    node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+                ):
+                    continue
+                if node.name in names and (
+                    isinstance(node, ast.ClassDef) or node.name.startswith("test")
+                ):
+                    raise SystemExit(
+                        f"Duplicate test definition in {path}: {node.name}"
+                    )
+                names.add(node.name)
+
+
+class OfflineResult(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.started = Counter()
+        self.passed = Counter()
+
+    def startTest(self, test):
+        self.started[test.id()] += 1
+        super().startTest(test)
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.passed[test.id()] += 1
+
+
+# Spawned restart-test processes also load this file as __mp_main__.
+if __name__ in ("__main__", "__mp_main__"):
+    sys.addaudithook(loopback_only)
+
+if __name__ == "__main__":
+    if len(REQUIRED) != 33 or len(set(REQUIRED)) != 33:
+        raise SystemExit("Expected 33 distinct baseline test IDs")
+    check_definitions()
+    suite = unittest.defaultTestLoader.discover(".")
+    result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)
+    duplicates = {name for name, count in result.started.items() if count > 1}
+    if duplicates:
+        raise SystemExit(f"Duplicate image API tests: {sorted(duplicates)}")
+    missing = {name for name in REQUIRED if result.passed[name] != 1}
+    if missing:
+        raise SystemExit(f"Required image API tests did not pass: {sorted(missing)}")
+    raise SystemExit(
+        not result.wasSuccessful() or bool(result.skipped or result.expectedFailures)
+    )
