@@ -66,3 +66,6 @@ received=$(kcat "$KAFKA_NETWORK_NAME" kafka:29092 -C -p 0 -o beginning -c 1 -q)
 received=$(kcat host "$host_bootstrap" -C -p 1 -o beginning -c 1 -q)
 [[ "$received" == "$external" ]]
 echo 'Kafka internal and host produce/consume, Kafka UI, and persistence after recreation passed.'
+
+# ACLs of config/kafka/acls.json and DLT replay on a separate throwaway SASL broker.
+timeout 420 bash scripts/kafka-acl-check.sh

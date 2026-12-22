@@ -1,0 +1,84 @@
+# 칭호 지급 이벤트 토픽·DLT·권한 (랩 05)
+
+Reward가 발행하는 `title.award.granted.v1` 이벤트를 User가 받기 위한 Kafka 구성입니다. 이름은 [토픽 선언](../config/kafka/topic-contracts.json)에, 권한은 [ACL 선언](../config/kafka/acls.json)에 둡니다.
+
+## 이름
+
+| 항목 | 이름 | 근거 |
+| --- | --- | --- |
+| 토픽 | `title.award.events` | Reward `GrantTitle.kt`와 스키마의 `x-topic`. 기존 `badge.award.events`와 같은 `<도메인>.<엔터티>.events` 규칙 |
+| 이벤트 타입 | `title.award.granted.v1` | CloudEvents `type`. 토픽 이름이 아니다 |
+| 소비 그룹 | `user-service-title` | User 랩 04(user-service #24)의 `USER_TITLE_AWARD_CONSUMER_GROUP` 기본값. 기존 그룹 `user-service-badge` 등과 같은 규칙 |
+| DLT | `title.award.events.user-service.dlt` | User 랩 04의 `USER_TITLE_AWARD_DEAD_LETTER_TOPIC` 기본값. `<topic>.user-service.dlt` 규칙으로 배지·XP·레벨 DLT와 같다 |
+| 재처리 그룹 | `ops-dlt-replay` | `scripts/kafka-dlt-replay.sh`가 DLT에서 보낸 위치를 기록한다 |
+
+User의 칭호 소비자는 `USER_TITLE_AWARD_CONSUMER_ENABLED`(기본 `false`)로 켭니다. 그룹이나 DLT 이름을 환경 변수로 바꾸면 `config/kafka/acls.json`과 토픽 선언도 같은 이름으로 바꿔야 합니다. 그렇지 않으면 인가기가 있는 환경에서 소비와 DLT 쓰기가 거부됩니다. 칭호 회수 이벤트는 계약에 없어 이 범위에 넣지 않았습니다.
+
+토픽과 DLT는 선언에서 읽어 MN56 격리 스택(`scripts/resource-stack.sh`의 `provision_topics`)이 생성합니다. 브로커 자동 생성은 꺼져 있습니다.
+
+## 권한
+
+운영 브로커(`compose.production.yaml`)는 `StandardAuthorizer`와 `allow.everyone.if.no.acl.found=false`를 사용하므로 선언에 없는 접근은 거부됩니다. 아래는 `config/kafka/acls.json`의 전체 허용 목록입니다.
+
+| 주체 | `title.award.events` | `title.award.events.user-service.dlt` | 그룹 |
+| --- | --- | --- | --- |
+| `User:reward-service` | 쓰기 | 거부 | 없음 |
+| `User:user-service` | 읽기 (쓰기 거부) | 쓰기 | `user-service-title` 읽기 |
+| `User:ops-dlt-replay` | 쓰기 | 읽기 (쓰기 거부) | `ops-dlt-replay` 읽기 |
+| 그 밖의 서비스 | 거부 | 거부 | 거부 |
+
+`scripts/kafka-acls.sh`는 선언을 `kafka-acls.sh` 인자로 출력하고, `--apply`를 주면 지정한 Kafka 컨테이너에 관리자 클라이언트 설정으로 적용합니다. 이미 있는 ACL을 다시 추가해도 바뀌지 않습니다.
+
+```bash
+bash scripts/kafka-acls.sh                     # 적용할 ACL 확인
+bash scripts/kafka-acls.sh --apply --container <kafka 컨테이너> --bootstrap kafka:29092 \
+  --command-config /etc/kafka/secrets/<관리자 클라이언트 설정>
+```
+
+한계는 다음과 같습니다.
+
+- 로컬·개발 구성(`compose.yaml`, `compose.local.yaml`)과 MN56 격리 스택은 PLAINTEXT이고 인가기가 없어 ACL이 적용되지 않습니다. 이 환경의 권한 분리는 서비스 코드의 토픽 이름에만 의존합니다.
+- ACL 선언은 이 토픽 범위만 다룹니다. 다른 토픽에는 아직 선언이 없으므로, 운영에 인가기를 켠 상태에서 이 목록만 적용하면 다른 토픽의 접근은 모두 거부됩니다. 운영 적용 전에 전체 토픽의 ACL을 함께 정해야 합니다.
+- 주체 이름(`User:<서비스>`)은 SASL 사용자 이름과 같다고 가정합니다. 운영 자격 증명의 사용자 이름이 다르면 `principals`를 고칩니다.
+- 운영 SASL 자격 증명 발급과 적용은 별도 승인 작업입니다.
+
+## 검증
+
+`scripts/kafka-acl-check.sh`는 `compose.yaml`과 같은 Kafka 이미지로 네트워크 없는 일회용 브로커를 띄웁니다. SASL_PLAINTEXT/PLAIN, `StandardAuthorizer`, `allow.everyone.if.no.acl.found=false`를 쓰고 비밀번호는 실행마다 무작위로 만듭니다. 선언된 ACL을 `scripts/kafka-acls.sh --apply`로 적용한 뒤 다음을 확인합니다.
+
+- 쓰기: Reward만 토픽에 쓰고, User와 다른 서비스(Notification)는 `TopicAuthorizationException`으로 거부됩니다. DLT에는 User만 씁니다.
+- 읽기: User는 `user-service-title` 그룹으로만 읽습니다. 다른 서비스나 다른 그룹 이름은 거부됩니다.
+- 재처리: 아래 절차를 그대로 실행해 DLT 레코드가 같은 키·값으로 원본 토픽에 돌아가는지, 두 번째 실행에서 다시 보내지 않는지, 다른 서비스 주체로는 실패하는지 확인합니다.
+- 재처리 실패: 프로듀서가 출력 없이 종료 코드 1로 끝나거나 원본 토픽 쓰기가 거부되면 재처리가 실패하고 레코드가 대기 상태로 남는지, 원인을 없앤 뒤 한 번만 보내지는지 확인합니다. null 값 레코드가 있으면 아무것도 보내지 않는지도 확인합니다.
+
+CI의 `Infrastructure checks / kafka` 작업이 `scripts/smoke.sh` 끝에서 이 검사를 실행합니다. 로컬에서는 Linux Docker 호스트에서 `bash scripts/kafka-acl-check.sh`로 실행합니다.
+
+## DLT 재처리
+
+User의 `DeadLetterPublishingRecoverer`는 실패한 레코드의 키와 값을 DLT에 그대로 씁니다. 원인(코드 결함, 누락된 참조 데이터 등)을 먼저 고친 뒤 재처리합니다. User의 칭호 소비자는 이벤트 ID와 `awardId`로 중복을 무시하므로 같은 레코드가 두 번 들어가도 소유 상태는 한 번만 반영됩니다.
+
+1. 재처리 주체(`ops-dlt-replay`)의 클라이언트 설정을 Kafka 컨테이너의 보호된 경로에 준비합니다. 다른 서비스 주체로는 실행하지 않습니다.
+2. 대기 중인 레코드를 확인합니다. 아무것도 보내지 않습니다.
+
+   ```bash
+   bash scripts/kafka-dlt-replay.sh --container <kafka 컨테이너> --bootstrap kafka:29092 \
+     --command-config <재처리 클라이언트 설정> --dlt title.award.events.user-service.dlt
+   ```
+
+   파티션별 오프셋 범위와 키(`awardId`)를 출력합니다. 값(이벤트 본문)은 출력하지 않습니다.
+3. 같은 명령에 `--execute`를 붙여 보냅니다. 원본 토픽은 토픽 선언에서 DLT를 가진 소비자의 토픽으로 정해지며 지정할 수 없습니다. 시작 시점의 끝 오프셋까지만 보내고, 모든 레코드가 `acks=all`로 확인된 뒤에만 `ops-dlt-replay` 그룹의 DLT 오프셋을 끝으로 옮깁니다. 키나 값이 null이거나 빈 레코드가 있으면 dry-run과 `--execute` 모두 아무것도 보내지 않고 멈춥니다. null은 실행마다 무작위로 만든 표시 문자열로 출력받아 구분하므로, 값이 글자 `null`인 레코드와 섞이지 않습니다.
+4. 프로듀서의 종료 코드가 0이 아니거나(timeout, `docker exec` 실패 포함) 송신 오류가 기록되면 실패로 끝나고 오프셋은 옮기지 않으므로 원인을 고친 뒤 다시 실행합니다. 일부가 이미 보내졌다면 다시 보내지지만 소비자가 중복을 무시합니다.
+5. Kafka UI에서 `user-service-title` 그룹의 지연이 0으로 돌아오고 DLT에 새 레코드가 쌓이지 않는지 확인합니다.
+
+DLT 헤더(예외 클래스, 원래 오프셋)는 원본 토픽으로 옮기지 않습니다. 필요하면 재처리 전에 Kafka UI에서 확인합니다.
+
+## Reward 릴레이를 켜는 순서
+
+Reward의 `title.award.events` 아웃박스 릴레이는 다음이 모두 끝난 뒤에만 켭니다. 토픽 선언의 `relay` 값 `blocked-until-acl-and-replay-verified`가 이 조건을 뜻합니다.
+
+1. 대상 환경에 토픽과 DLT가 생성되어 있습니다.
+2. 대상 환경에서 위 권한 표가 적용되고 허용·거부가 확인되었습니다. 인가기가 없는 환경이면 그 사실과 한계를 기록하고 승인을 받습니다.
+3. 대상 환경에서 DLT 재처리 절차를 실행해 원본 토픽으로 돌아가는 것을 확인했습니다.
+4. User 랩 04의 칭호 소비자가 배포되고 `USER_TITLE_AWARD_CONSUMER_ENABLED=true`로 켜져 있으며, 그룹과 DLT 이름이 위 표와 같습니다.
+
+저장소의 격리 검증(`scripts/kafka-acl-check.sh`)은 1–3의 절차가 맞다는 근거일 뿐이며 환경별 확인을 대신하지 않습니다. MN56과 운영 적용은 사용자 승인 후 별도 작업으로 합니다.
