@@ -25,11 +25,15 @@ if __name__ == "__main__":
 
 import admin
 from starlit import LIMIT, digest, require
-from training import CHECKS, CONFIG_FILE, DATA, MODEL, Ledger, Run
+from training import (CHECKS, CONFIG_FILE, DATA, GENERATION_LIMIT, GENERATION_STEPS, MODEL,
+                      RAW_LIMIT, RAW_NAME, SEED, Ledger, Run, preview_folder)
 from transfer import GENERATE, MAX_MODEL, TRAIN, TRAIN_V2, Pending, Queue, Storage, Progress, progress, REASONS
 
 ACTIONS = ("upload", "train", "train-v2", "archive", "generate", "preview")
-REUSABLE = ("upload", "train", "train-v2", "archive")
+REUSABLE = ("upload", "train", "train-v2", "archive", "preview")
+APPROVED = (["generate", "--generation-approved"], ["generate", "--generation-approved", "--reuse-key"],
+            ["generate", "--reuse-key", "--generation-approved"])
+SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
 FILES = ("Ggyaal_Illustrator_Starter.zip", "Ggyaal_Starlit_24.zip",
          "Ggyaal_Starlit_24_clean.zip")
 SOURCES = ("manual.py", "admin.py", "training.py", "transfer.py", "starlit.py")
@@ -147,11 +151,15 @@ def operator(action, *, reuse=False, attempt=1, rescue=False):
             challenge("제공자 화면에서 요청 0건, 청구 0 확인 및 두 번째 시도 별도 승인?")
     else:
         require(not os.path.lexists(Ledger.path(action + ".intent")))
+    if action in ("generate", "preview"):
+        # Refuse to pay or fetch unless the private original can still be kept once.
+        require(not os.path.lexists(Ledger.path("preview.raw")))
+        require(not os.path.lexists(preview_folder() / RAW_NAME))
     if rescue:
         require(action == "archive" and attempt == 1
                 and not os.path.lexists(Ledger.path("archive.receipt")))
     if reuse:
-        require(action in REUSABLE)
+        require(action in (*REUSABLE, "generate"))
         # Rescue stores local files only and never needs the provider key.
         kinds = ("r2",) if action == "upload" or rescue else ("r2", "fal")
         challenge(f"Approve reading stored {' and '.join(kinds)} credentials once for {action}?")
@@ -176,7 +184,7 @@ def operator(action, *, reuse=False, attempt=1, rescue=False):
         require(previous == "train-v2")
         receipt_hash = digest(admin.read_record(Ledger.path("train-v2.receipt")))
         del records["train-v2.receipt"]
-    if rescue or reuse or attempt > 1 or action == "train-v2":
+    if rescue or reuse or attempt > 1 or action in ("train-v2", "generate"):
         scope = digest(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode())
         admin.confirm_target(action, scope, manual=True)
     challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
@@ -213,6 +221,11 @@ def operator(action, *, reuse=False, attempt=1, rescue=False):
         challenge("Starlit v0001 1000 steps once, no top-up or extras, submit now?")
     elif action == "generate":
         challenge("Separate paid approval obtained for one FLUX.2 LoRA 1024x1024 image?")
+        price = input(f"Official {GENERATE} 1024x1024 one image total USD now: ")
+        require(re.fullmatch(r"0(?:\.[0-9]{1,6})?", price))
+        require(0 < Decimal(price) <= GENERATION_LIMIT)
+        options.update(price=price, checked=monotonic())
+        challenge(f"One image, {GENERATION_STEPS} steps, seed {SEED}, no retry, submit now?")
     else:
         challenge(f"Check {action} once and store completed result privately?")
     return options, values
@@ -250,8 +263,8 @@ def serve(peer, unit, identity, options, values, files):
     state.stage = "작업자 준비"
     state.reason = "worker"
 
-    def next_packet():
-        packet = receive(peer)
+    def next_packet(packet=None):
+        packet = receive(peer) if packet is None else packet
         require(type(packet) is list)
         if packet[:1] == ["failure"]:
             require(len(packet) == 4)
@@ -262,14 +275,29 @@ def serve(peer, unit, identity, options, values, files):
         return packet
 
     # Downloads are read-only. Consume the write slot just before the first mutation.
+    paid = action in (*TRAINERS, "generate")
     for index, (method, path) in enumerate(steps(options)):
+        if action == "preview" and index == 3:
+            keep(peer, ledger, state, next_packet)
+            send(peer, True)
         if method in ("PUT", "POST") and path not in (CONFIG_FILE, "manifest/result.json"):
             kind, intent = next_packet()
             require(kind == "intent")
-            if action in TRAINERS:
+            if paid:
                 require(0 <= monotonic() - options["checked"] <= 120)
+            if action in TRAINERS:
                 require(intent["steps"] == 1000 and intent["endpoint"] == TRAINERS[action]
                         and intent["attempts"] == 1 and Decimal(intent["usd"]) == Decimal(options["price"]))
+            if action == "generate":
+                upload, archive = options["records"]["upload.receipt"], options["records"]["archive.receipt"]
+                rest = dict(intent)
+                usd = rest.pop("usd")
+                require(type(usd) is str and Decimal(usd) == Decimal(options["price"]))
+                require(rest == dict(hashes=upload["hashes"], target=options["target"],
+                                     weights=archive["weights"], endpoint=GENERATE,
+                                     steps=GENERATION_STEPS, seed=SEED, attempts=1))
+            if action == "preview":
+                require(intent["raw"] == ledger.read("preview.raw")["sha256"])
             if "rescue_hashes" in options:
                 require([intent["weights"], intent["source_config"]] == options["rescue_hashes"])
             if action == "upload":
@@ -295,7 +323,7 @@ def serve(peer, unit, identity, options, values, files):
             send(peer, True)
             return False
         require(packet == [method, path])
-        if action in TRAINERS:
+        if paid:
             state.stage, state.reason = "전송 승인", "prepare"
             require(0 <= monotonic() - options["checked"] <= 120)
         state.stage = f"{action}/{index + 1}/{method}"
@@ -312,7 +340,7 @@ def serve(peer, unit, identity, options, values, files):
         packet = next_packet()
     kind, receipt = packet
     require(kind == "receipt")
-    if action == "upload" or "rescue_hashes" in options:
+    if action in ("upload", "preview") or "rescue_hashes" in options:
         require(receipt == intent)
     elif action in (*TRAINERS, "generate"):
         require(re.fullmatch("[a-zA-Z0-9_-]{1,128}", receipt))
@@ -320,6 +348,32 @@ def serve(peer, unit, identity, options, values, files):
     ledger.record(action + ".receipt", receipt)
     send(peer, True)
     return True
+
+
+def keep(peer, ledger, state, check):
+    # The worker cannot write root files. It passes a sealed memfd, which cannot change.
+    with ExitStack() as owned:
+        data, fds, flags, _ = socket.recv_fds(peer, 8192, 1)
+        for fd in fds:
+            owned.callback(os.close, fd)
+        require(0 < len(data) < 8192 and not flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC))
+        kind, sha, size = check(json.loads(data))
+        require(kind == "raw" and len(fds) == 1 and type(size) is int and 0 < size <= RAW_LIMIT)
+        fd, = fds
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_size == size)
+        require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) & SEALS == SEALS)
+        chunks, offset = [], 0
+        while offset < size:
+            piece = os.pread(fd, min(1 << 20, size - offset), offset)
+            require(piece)
+            chunks.append(piece)
+            offset += len(piece)
+        raw = b"".join(chunks)
+        require(digest(raw) == sha)
+        state.stage, state.reason = "원본 보관", "ledger"
+        ledger.keep(raw)
+        state.stage, state.reason = "원본 보관 완료", "worker"
 
 
 class RemoteLedger:
@@ -340,6 +394,19 @@ class RemoteLedger:
         send(self.peer, [method, path])
         require(receive(self.peer) is True)
         return True
+
+    def keep(self, data):
+        fd = os.memfd_create("preview", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS)
+            packet = json.dumps(["raw", digest(data), len(data)]).encode()
+            require(socket.send_fds(self.peer, [packet], [fd]) == len(packet))
+        finally:
+            os.close(fd)
+        require(receive(self.peer) is True)
 
 
 def work(peer):
@@ -464,8 +531,8 @@ def main(args):
     require("--rescue" not in args)
     if len(args) == 2 and args[0] in REUSABLE and args[1] == "--reuse-key":
         return launch(args[0], reuse=True)
-    if args == ["generate", "--generation-approved"]:
-        return launch("generate")
+    if args in APPROVED:
+        return launch("generate", reuse="--reuse-key" in args)
     require(len(args) == 1 and args[0] != "generate")
     action, = args
     if re.fullmatch(r"ggill-starlit-[0-9a-f]{48}\.service", action):

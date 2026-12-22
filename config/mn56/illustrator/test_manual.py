@@ -15,6 +15,7 @@ from transfer import exchange
 import admin
 import manual
 import test_training
+from test_starlit import chunk
 
 
 class Manual(unittest.TestCase):
@@ -49,11 +50,14 @@ class Manual(unittest.TestCase):
         self.pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
         self.enterContext(patch("manual.subprocess.Popen", side_effect=self.start))
         self.price = "6.40"
+        self.image_price = "0.022"
         self.approved = False
 
     fake = test_training.Integration.fake
 
     def answer(self, prompt):
+        if "one image total USD" in prompt:
+            return self.image_price
         if "total USD" in prompt:
             return self.price
         if "Separate paid" in prompt and not self.approved:
@@ -147,8 +151,9 @@ class Manual(unittest.TestCase):
                     manual.main([action, "--reuse-key"])
             read.assert_not_called()
         with patch("manual.launch") as launch:
-            for args in (["preview"], ["generate"], ["generate", "--generation-approved"],
-                         ["upload", "--reuse-key"]):
+            for args in (["generate"], ["preview", "--reuse-key"], ["upload", "--reuse-key"],
+                         ["--reuse-key", "generate", "--generation-approved"],
+                         ["generate", "--generation-approved", "--reuse-key"]):
                 with self.assertRaises(ValueError):
                     manual.main([*args, "--reuse-key"])
             launch.assert_not_called()
@@ -177,6 +182,7 @@ class Manual(unittest.TestCase):
         manual.subprocess.Popen.assert_not_called()
 
     def test_end_to_end(self):
+        target = self.enterContext(patch("admin.confirm_target"))
         manual.main(["upload"])
         manual.main(["train"])
         with self.assertRaises(ValueError):
@@ -188,7 +194,9 @@ class Manual(unittest.TestCase):
         with self.assertRaises(ValueError):
             manual.main(["generate", "--generation-approved"])
         self.approved = True
+        target.reset_mock()
         manual.main(["generate", "--generation-approved"])
+        target.assert_called_once_with("generate", manual.digest(b"a"*32 + b"/test"), manual=True)
         manual.main(["preview"])
         self.assertEqual(len(self.posts), 2)
         self.assertEqual(len(self.objects), 4)
@@ -472,6 +480,166 @@ class Manual(unittest.TestCase):
             manual.operator("upload", reuse=True, rescue=True)
         with self.assertRaises(ValueError):
             manual.operator("archive", attempt=2, rescue=True)
+
+    def queued_once(self):
+        # The first status GET goes through the real exchange as HTTP 202 IN_QUEUE.
+        calls = []
+
+        def send(method, url, headers, body, limit):
+            if url.endswith("/flux-2/requests/id-1/status") and not calls:
+                calls.append(url)
+                with patch("http.client.HTTPSConnection") as client:
+                    reply = client.return_value.getresponse.return_value
+                    reply.status = 202
+                    reply.headers.get_all.return_value = []
+                    reply.read.return_value = b'{"status":"IN_QUEUE","request_id":"id-1"}'
+                    return exchange(method, url, headers, body, limit)
+            return self.fake(method, url, headers, body, limit)
+        return send
+
+    def generated(self, *, reuse=False, prepared=False):
+        flag = ["--reuse-key"] if reuse else []
+        if not prepared:
+            self.prepare()
+        manual.main(["archive", "--rescue", *flag])
+        manual.main(["generate", *flag, "--generation-approved"])
+        self.send.reset_mock()
+
+    def prepare(self):
+        self.rescue_fixture()
+        self.stored().write_text("".join(f"{n}={self.secret(n)}\n" for n in admin.FIELDS["r2"])
+                                 + "FAL_KEY=stored-fal\n")
+        self.approved = True
+
+    def test_rescue_generate_preview_flow(self):
+        self.prepare()
+        self.text = chunk(b"tEXt", b"parameters\x00https://example.invalid/?X-Amz-Signature=SECRET")
+        self.image = self.image[:33] + chunk(b"sRGB", b"\x00") + self.text + self.image[33:]
+        with patch("admin.existing", wraps=admin.existing) as read, \
+                patch("admin.environment", side_effect=AssertionError):
+            self.generated(reuse=True, prepared=True)
+            self.assertEqual(len(self.posts), 1)
+            url, payload = self.posts[0]
+            self.assertEqual(url, "https://queue.fal.run/fal-ai/flux-2/lora")
+            self.assertEqual((payload["num_inference_steps"], payload["seed"], payload["num_images"]),
+                             (28, manual.SEED, 1))
+            self.assertNotIn("stored-fal", json.dumps(payload))
+            intent = manual.Ledger().read("generate.intent")
+            self.assertEqual((intent["usd"], intent["steps"], intent["seed"], intent["attempts"]),
+                             ("0.022", 28, manual.SEED, 1))
+            self.assertEqual(intent["weights"], manual.Ledger().read("archive.receipt")["weights"])
+            self.send.side_effect = self.queued_once()
+            with self.assertRaises(manual.Pending):
+                manual.main(["preview", "--reuse-key"])
+            self.assertEqual(len(self.send.call_args_list), 1)
+            self.assertFalse(manual.Ledger.path("preview.raw").exists())
+            manual.main(["preview", "--reuse-key"])
+            self.assertEqual(read.call_args_list, [call("r2"), call("r2", "fal"),
+                                                   call("r2", "fal"), call("r2", "fal")])
+        self.assertEqual(admin.confirm_target.call_count, 4)
+        raw = self.previews / "first.raw"
+        self.assertEqual(raw.read_bytes(), self.image)
+        self.assertEqual((raw.stat().st_mode & 0o777, self.previews.stat().st_mode & 0o777), (0o600, 0o700))
+        self.assertEqual(manual.Ledger().read("preview.raw"),
+                         dict(sha256=manual.digest(self.image), size=len(self.image)))
+        stored = next(v for k, v in self.objects.items() if k.endswith("preview/first.png"))
+        self.assertEqual(stored, self.image.replace(self.text, b""))
+        self.assertEqual(manual.Ledger().read("preview.receipt"),
+                         dict(raw=manual.digest(self.image), stored=manual.digest(stored)))
+        self.assertEqual(sum(c.args[1].endswith("fal.media/img") for c in self.send.call_args_list), 1)
+        count = self.send.call_count
+        with patch("admin.existing") as read:
+            for args in (["generate", "--generation-approved"], ["generate", "--generation-approved", "--reuse-key"],
+                         ["preview"], ["preview", "--reuse-key"]):
+                with self.assertRaises(ValueError, msg=args):
+                    manual.main(args)
+            read.assert_not_called()
+        self.assertEqual((len(self.posts), self.send.call_count), (1, count))
+
+    def test_generate_price_and_timeout(self):
+        self.rescue_fixture()
+        manual.main(["archive", "--rescue"])
+        self.approved = True
+        for price in ("0.031", "0.0300001", "1", "0", "", "0.03 ", "nan"):
+            self.image_price = price
+            with self.assertRaises(ValueError, msg=price):
+                manual.main(["generate", "--generation-approved"])
+        self.image_price = "0.022"
+        with patch("builtins.input", side_effect=lambda m: "" if "submit now" in m else self.answer(m)):
+            with self.assertRaises(ValueError):
+                manual.main(["generate", "--generation-approved"])
+        with patch("manual.monotonic", side_effect=[0, 121]), self.assertRaises(ValueError):
+            manual.main(["generate", "--generation-approved"])
+        self.assertFalse(manual.Ledger.path("generate.intent").exists())
+        with patch("manual.monotonic", side_effect=[0, 120, 121]), self.assertRaises(ValueError):
+            manual.main(["generate", "--generation-approved"])
+        self.assertTrue(manual.Ledger.path("generate.intent").exists())
+        with self.assertRaises(ValueError):
+            manual.main(["generate", "--generation-approved"])
+        self.assertFalse(self.posts)
+        self.assertEqual([c.args[0] for c in self.send.call_args_list], ["PUT", "GET"] * 3)
+
+    def test_generate_lost_response_no_retry(self):
+        self.rescue_fixture()
+        manual.main(["archive", "--rescue"])
+        self.approved = True
+        self.send.reset_mock()
+        self.send.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            manual.main(["generate", "--generation-approved"])
+        self.send.side_effect = self.fake
+        for args in (["generate", "--generation-approved"], ["preview"]):
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                manual.main(args)
+        self.send.assert_called_once()
+
+    def test_preview_keeps_original_on_format_failure(self):
+        self.generated()
+        self.image = self.image[:-12] + chunk(b"zzZz", b"unknown") + self.image[-12:]
+        with self.assertRaises(ValueError):
+            manual.main(["preview"])
+        self.assertEqual((self.previews / "first.raw").read_bytes(), self.image)
+        self.assertEqual(manual.Ledger().read("preview.raw")["sha256"], manual.digest(self.image))
+        self.assertFalse(manual.Ledger.path("preview.intent").exists())
+        self.assertFalse(any(k.endswith("preview/first.png") for k in self.objects))
+        self.send.reset_mock()
+        with self.assertRaises(ValueError):
+            manual.main(["preview"])
+        self.send.assert_not_called()
+        self.assertEqual((self.previews / "first.raw").read_bytes(), self.image)
+
+    def test_preview_rejects_unsealed_original(self):
+        self.generated()
+
+        def unsealed(ledger, data):
+            with tempfile.TemporaryFile() as file:
+                file.write(data)
+                file.flush()
+                packet = json.dumps(["raw", manual.digest(data), len(data)]).encode()
+                socket.send_fds(ledger.peer, [packet], [file.fileno()])
+            manual.receive(ledger.peer)
+
+        with patch("manual.RemoteLedger.keep", unsealed), self.assertRaises((ValueError, OSError)):
+            manual.main(["preview"])
+        self.assertFalse(manual.Ledger.path("preview.raw").exists())
+        self.assertFalse((self.previews / "first.raw").exists())
+
+    def test_generate_requires_private_preview_folder(self):
+        self.rescue_fixture()
+        manual.main(["archive", "--rescue"])
+        self.approved = True
+        self.previews.parent.chmod(0o755)
+        manual.subprocess.Popen.reset_mock()
+        with self.assertRaises(RuntimeError):
+            manual.main(["generate", "--generation-approved"])
+        manual.subprocess.Popen.assert_not_called()
+        self.previews.parent.chmod(0o700)
+        self.previews.mkdir(mode=0o700)
+        admin.save(self.previews / "first.raw", b"old")
+        with self.assertRaises(ValueError):
+            manual.main(["generate", "--generation-approved"])
+        manual.subprocess.Popen.assert_not_called()
+        self.assertFalse(self.posts)
 
     def test_v2_archive(self):
         prior = self.failed_three()

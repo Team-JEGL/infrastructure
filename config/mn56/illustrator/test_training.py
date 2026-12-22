@@ -11,7 +11,7 @@ import zlib
 from botocore.credentials import Credentials
 from test_starlit import fixture, chunk, sample
 from starlit import IDS
-from training import CHECKS, DATA, Decimal, Ledger, Run, digest
+from training import CHECKS, DATA, SEED, Decimal, Ledger, Run, digest
 from transfer import Queue, Storage, TRAIN, GENERATE
 
 
@@ -30,6 +30,12 @@ class Integration(unittest.TestCase):
         self.enterContext(patch("admin.state_directory", return_value=state))
         self.enterContext(patch("admin.ROOT", (state.stat().st_uid, state.stat().st_gid)))
         self.send = self.enterContext(patch("transfer.exchange", side_effect=self.fake))
+        private = Path(self.enterContext(tempfile.TemporaryDirectory())) / "ggyaal-illustrator"
+        private.mkdir(mode=0o700)
+        self.previews = private / "preview"
+        self.enterContext(patch("training.PREVIEWS", self.previews))
+        self.image = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">II5B",1024,1024,8,2,0,0,0))
+                      + chunk(b"IDAT", zlib.compress(bytes(3073*1024))) + chunk(b"IEND", b""))
         self.objects = {}
         self.grants = dict(upload=True, official_usd_now=Decimal("6.40"), admin_train_once=True)
         store = Storage("a"*32, "test", Credentials("fake", "fake"), lambda *_: True)
@@ -68,8 +74,7 @@ class Integration(unittest.TestCase):
         if url.endswith("/model"):
             header = b'{"lora":{"data_offsets":[0,2],"shape":[1],"dtype":"F16"}}'
             return struct.pack("<Q", len(header)) + header + b"xx"
-        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">II5B",1024,1024,8,2,0,0,0))
-                + chunk(b"IDAT", zlib.compress(bytes(3073*1024))) + chunk(b"IEND", b""))
+        return self.image
 
     def test_only_verified_copy_sent(self):
         self.upload()
@@ -108,13 +113,71 @@ class Integration(unittest.TestCase):
             self.runbook.submit(True)
         self.assertEqual(len(self.posts), 1)
         self.grants["separate_generation_approval"] = True
+        with self.assertRaises(ValueError):
+            self.runbook.submit(True)
+        self.assertFalse(self.runbook.ledger.path("generate.intent").exists())
+        self.grants["official_usd_now"] = Decimal("0.022")
         self.runbook.submit(True)
         self.assertEqual(self.posts[1][0], "https://queue.fal.run/" + GENERATE)
-        self.assertIn("model.safetensors?", self.posts[1][1]["loras"][0]["path"])
+        payload = self.posts[1][1]
+        self.assertIn("model.safetensors?", payload["loras"][0]["path"])
+        self.assertEqual((payload["num_inference_steps"], payload["seed"]), (28, SEED))
+        intent = self.runbook.ledger.read("generate.intent")
+        self.assertEqual((intent["usd"], intent["steps"], intent["seed"], intent["attempts"]),
+                         ("0.022", 28, SEED, 1))
         self.runbook.preview()
         self.assertEqual(len(self.objects), 4)
+        raw = self.previews / "first.raw"
+        self.assertEqual(raw.read_bytes(), self.image)
+        self.assertEqual(raw.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.previews.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.runbook.ledger.read("preview.raw"),
+                         dict(sha256=digest(self.image), size=len(self.image)))
         with self.assertRaises(FileExistsError):
             self.runbook.submit(True)
+
+    def test_generation_price_cap(self):
+        self.upload()
+        self.runbook.submit()
+        self.runbook.archive()
+        self.grants["separate_generation_approval"] = True
+        for price in (Decimal("0.0301"), Decimal("0"), Decimal("NaN"), "0.02", None):
+            self.grants["official_usd_now"] = price
+            with self.assertRaises(ValueError):
+                self.runbook.submit(True)
+        self.assertEqual(len(self.posts), 1)
+        self.grants["official_usd_now"] = Decimal("0.03")
+        self.runbook.submit(True)
+        self.assertEqual(self.runbook.ledger.read("generate.intent")["usd"], "0.03")
+        self.assertLessEqual(len(self.runbook.ledger.path("generate.intent").read_bytes()), 512)
+
+    def test_preview_keeps_original_when_check_fails(self):
+        self.upload()
+        self.runbook.submit()
+        self.runbook.archive()
+        self.grants.update(separate_generation_approval=True, official_usd_now=Decimal("0.022"))
+        self.runbook.submit(True)
+        self.image = self.image[:-12] + chunk(b"zzZz", b"unknown") + self.image[-12:]
+        with self.assertRaises(ValueError):
+            self.runbook.preview()
+        self.assertEqual((self.previews / "first.raw").read_bytes(), self.image)
+        self.assertEqual(self.runbook.ledger.read("preview.raw")["sha256"], digest(self.image))
+        self.assertFalse(self.runbook.ledger.path("preview.intent").exists())
+        self.assertEqual(len(self.objects), 3)
+        with self.assertRaises(ValueError):
+            self.runbook.preview()
+        self.assertEqual((self.previews / "first.raw").read_bytes(), self.image)
+
+    def test_preview_folder_must_be_private(self):
+        self.previews.parent.chmod(0o755)
+        with self.assertRaises(RuntimeError):
+            Ledger().keep(b"x")
+        self.previews.parent.chmod(0o700)
+        self.previews.mkdir(mode=0o750)
+        self.previews.chmod(0o750)
+        with self.assertRaises(RuntimeError):
+            Ledger().keep(b"x")
+        self.assertFalse(Ledger.path("preview.raw").exists())
 
     def test_prerequisites(self):
         for key in CHECKS:
@@ -219,3 +282,52 @@ class ReviewRegressions(unittest.TestCase):
             connection.return_value.getresponse.return_value = response
             with self.assertRaises(ValueError):
                 Queue("dummy", lambda *_: True).download({"url": "https://fal.media/x"}, 1000)
+
+
+class PreviewChunks(unittest.TestCase):
+    def setUp(self):
+        self.ihdr = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">II5B", 1024, 1024, 8, 2, 0, 0, 0))
+        data = zlib.compress(bytes(3073*1024))
+        self.idat = [chunk(b"IDAT", data[:100]), chunk(b"IDAT", data[100:])]
+        self.iend = chunk(b"IEND", b"")
+        self.srgb, self.gama = chunk(b"sRGB", b"\x00"), chunk(b"gAMA", struct.pack(">I", 45455))
+        self.phys = chunk(b"pHYs", struct.pack(">IIB", 2835, 2835, 1))
+        self.text = chunk(b"tEXt", b"parameters\x00https://example.invalid/?X-Amz-Signature=SECRET")
+
+    def png(self, *middle, idat=None):
+        return self.ihdr + b"".join(middle) + b"".join(idat or self.idat) + self.iend
+
+    def test_plain_unchanged(self):
+        from training import check_preview
+        plain = self.png()
+        self.assertEqual(check_preview(plain), plain)
+
+    def test_ancillary_kept_or_dropped(self):
+        from training import check_preview
+        cleaned = check_preview(self.ihdr + self.srgb + self.gama + self.phys + self.text
+                                + b"".join(self.idat) + chunk(b"tIME", bytes(7))
+                                + chunk(b"iTXt", b"k\x00\x00\x00\x00\x00SECRET") + self.iend)
+        self.assertEqual(cleaned, self.png(self.srgb, self.gama, self.phys))
+        self.assertNotIn(b"SECRET", cleaned)
+
+    def test_rejected(self):
+        from training import check_preview
+        cases = {
+            "unknown ancillary": self.png(chunk(b"zzZz", b"x")),
+            "unknown critical": self.png(chunk(b"ABCD", b"x")),
+            "palette": self.png(chunk(b"PLTE", bytes(3))),
+            "duplicate sRGB": self.png(self.srgb, self.srgb),
+            "sRGB and iCCP": self.png(self.srgb, chunk(b"iCCP", b"p\x00\x00" + zlib.compress(b"icc"))),
+            "sRGB after IDAT": self.ihdr + b"".join(self.idat) + self.srgb + self.iend,
+            "pHYs after IDAT": self.ihdr + b"".join(self.idat) + self.phys + self.iend,
+            "split IDAT": self.ihdr + self.idat[0] + self.text + self.idat[1] + self.iend,
+            "bad sRGB intent": self.png(chunk(b"sRGB", b"\x04")),
+            "bad pHYs unit": self.png(chunk(b"pHYs", struct.pack(">IIB", 1, 1, 2))),
+            "long gAMA": self.png(chunk(b"gAMA", bytes(5))),
+            "bad CRC": self.png(self.srgb[:-1] + b"\x00"),
+            "before IHDR": b"\x89PNG\r\n\x1a\n" + self.srgb + self.png()[8:],
+            "after IEND": self.png() + self.text,
+        }
+        for name, data in cases.items():
+            with self.subTest(name), self.assertRaises((ValueError, struct.error)):
+                check_preview(data)
