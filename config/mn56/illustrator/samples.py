@@ -19,7 +19,7 @@ from transfer import GENERATE, Pending, progress
 
 DEFINITIONS = Path(__file__).resolve().parent / "sample_sets.json"
 # The set id starts with the LoRA version it samples (v0001-people-1, v0002-people-1).
-SET_ID = r"v000[12]-[a-z0-9]+(?:-[a-z0-9]+){0,4}"
+SET_ID = "(?:" + "|".join(styles.VERSIONS) + r")-[a-z0-9]+(?:-[a-z0-9]+){0,4}"
 IMAGE_ID = r"0[1-9]"
 # Hard caps independent of the configuration file: USD 0.03 per image, 0.15 per set.
 UNIT_LIMIT = Decimal("0.03")

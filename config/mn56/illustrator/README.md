@@ -586,7 +586,8 @@ timeout 300 python3 -IB dataset.py build
 v0002-prep 폴더 기준으로 동작한다. 네트워크와 관리자 권한을 쓰지 않는다. 고정 해시와 대조한 원본과
 캡션 초안으로 `~/.local/share/ggyaal-illustrator/v0002-prep/dataset/`(0700)에 `33.zip`과
 `manifest.json`(0600)을 만든다. 기존 파일은 덮어쓰지 않는다. 다시 만들려면 사용자가 직접 옮긴 뒤 실행한다.
-ZIP 생성은 결정적이며 같은 입력이면 같은 바이트다. 출력되는 세 SHA-256(main.zip, manifest.json, 33.zip)을
+ZIP 생성은 결정적이며 같은 입력이면 같은 바이트다. 07 변환본은 시스템 zlib 출력에 의존하므로 빌드와
+업로드 사이에 zlib이 바뀌면 업로드가 안전하게 FAIL한다. 이때는 다시 빌드해 새 해시로 검수한다. 출력되는 세 SHA-256(main.zip, manifest.json, 33.zip)을
 검수 기록으로 남긴다. manifest에는 장별 새 번호, 원래 번호, 원본·학습 PNG·TXT SHA-256, 크기, 변환 여부,
 캡션 원문이 있다. 33장 육안 검수와 캡션 확인은 이 manifest와 ZIP으로 한다.
 
