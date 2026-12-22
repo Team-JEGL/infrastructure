@@ -121,7 +121,8 @@ def exchange(method, url, headers, body, limit):
         if method == "POST" and 200 <= response.status < 300 and state.accepted:
             state.accepted(response.status)
         pending_status = (method == "GET" and response.status == 202
-                          and parts.hostname == "queue.fal.run" and parts.path.endswith("/status"))
+                          and parts.hostname == "queue.fal.run"
+                          and re.fullmatch(r"/[^/]+/[^/]+/requests/[a-zA-Z0-9_-]{1,128}/status", parts.path))
         require(pending_status or response.status in ((200, 201, 202) if method == "POST" else (200,)))
         state.reason = "length"
         lengths = response.headers.get_all("Content-Length", [])

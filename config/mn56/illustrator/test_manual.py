@@ -631,9 +631,13 @@ class Diagnostics(unittest.TestCase):
 
     def test_result_get_rejects_202(self):
         with patch("http.client.HTTPSConnection") as client:
-            client.return_value.getresponse.return_value.status = 202
-            with self.assertRaises(ValueError):
-                transfer.Queue("dummy", lambda *_: True).call(transfer.TRAIN_V2 + "/requests/id-1")
+            reply = client.return_value.getresponse.return_value
+            reply.status = 202
+            reply.headers.get_all.return_value = []
+            reply.read.return_value = b'{"status":"IN_QUEUE","request_id":"status"}'
+            for request_id in ("id-1", "status"):
+                with self.subTest(request_id=request_id), self.assertRaises(ValueError):
+                    transfer.Queue("dummy", lambda *_: True).call(transfer.TRAIN_V2 + "/requests/" + request_id)
 
     def test_queue_wire(self):
         # Real http.client framing and response parser, entirely over a socket pair.
