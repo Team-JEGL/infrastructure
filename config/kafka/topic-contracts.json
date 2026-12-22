@@ -123,6 +123,9 @@
         {
           "service": "user-service",
           "group": "user-service-title",
+          "groupEnv": "USER_TITLE_AWARD_CONSUMER_GROUP",
+          "enabledEnv": "USER_TITLE_AWARD_CONSUMER_ENABLED",
+          "enabledDefault": false,
           "deadLetter": "user-title"
         }
       ],
@@ -442,8 +445,9 @@
     },
     {
       "id": "user-title",
-      "status": "declared",
-      "name": "title.award.events.user-service.dlt"
+      "status": "configured",
+      "name": "title.award.events.user-service.dlt",
+      "nameEnv": "USER_TITLE_AWARD_DEAD_LETTER_TOPIC"
     }
   ],
   "proposedDeadLetterNaming": {
