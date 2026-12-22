@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 from contextlib import closing
 from urllib.parse import parse_qs, urlsplit
 
+import images
 from providers import QUEUE, TTL, Fal
 from service import Service
 
@@ -19,18 +20,52 @@ class BaseTrial(Fal):
     def ready(self):
         return self.model == "fal-ai/flux-2" and bool(self.key) and not self.weights
 
-    def submit(self, prompt):
-        if not self.ready() or prompt != PROMPT:
+    def submit(self, plan):
+        if not self.ready() or plan.prompt != PROMPT:
             raise ValueError
         return self.read(
             QUEUE + self.model,
             {
-                "prompt": prompt,
+                "prompt": plan.prompt,
                 "num_images": 1,
                 "image_size": {"width": 512, "height": 512},
                 "output_format": "png",
             },
         )["request_id"]
+
+
+class TrialPolicy:
+    """Fixed base-model prompt only. Keeps the original sha256(prompt) ledger digest."""
+
+    day = staticmethod(images.Policy.day)
+
+    @staticmethod
+    def digest(prompt):
+        return hashlib.sha256(prompt.encode()).hexdigest()
+
+    @staticmethod
+    def blocked(prompt):
+        return prompt != PROMPT
+
+    @staticmethod
+    def ready():
+        return True
+
+    @staticmethod
+    def limits():
+        return None, None  # CAP_CENTS is the only bound for this campaign.
+
+    @staticmethod
+    def plan(prompt):
+        return images.Plan(PROMPT, {"width": 512, "height": 512}, None, {})
+
+    @staticmethod
+    def finish(png, meta):
+        return png
+
+    @staticmethod
+    def object_metadata(meta):
+        return {}
 
 
 class NoDTD(ET.TreeBuilder):
@@ -115,7 +150,13 @@ def run(root, fal, storage, *, manager_checks=None, prior_ids=None, prior_cents=
     ):
         return "blocked"
     app = Service(
-        root, fal, storage, {CALLER: secrets.token_hex(32)}, CAP_CENTS, CAP_CENTS
+        root,
+        fal,
+        storage,
+        {CALLER: secrets.token_hex(32)},
+        CAP_CENTS,
+        CAP_CENTS,
+        TrialPolicy(),
     )
     with closing(app.connect()) as db:
         row = db.execute(

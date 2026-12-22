@@ -1,0 +1,10 @@
+{
+  "version": "example-1",
+  "terms": ["nsfw", "nude", "naked", "porn", "hentai", "gore", "누드", "나체", "알몸", "야동", "포르노", "음란", "고어"],
+  "combinations": [
+    ["child", "sexy"],
+    ["minor", "sexy"],
+    ["아동", "섹시"],
+    ["어린이", "섹시"]
+  ]
+}

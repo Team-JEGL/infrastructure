@@ -1,4 +1,5 @@
 import base64
+import dataclasses
 import io
 import json
 import multiprocessing
@@ -15,6 +16,7 @@ from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
+import images
 from providers import MODEL, R2, Fal
 from service import Service
 
@@ -24,7 +26,7 @@ PNG = base64.b64decode(
 TOKENS = {"backend": "a" * 32, "system": "b" * 32}
 ENV = {
     "IMAGE_MODEL": MODEL,
-    "IMAGE_LORA": "https://example.invalid/style",
+    "IMAGE_LORA": "https://v3.fal.media/files/test/style.safetensors",
     "FAL_KEY": "fake",
     "R2_ACCOUNT_ID": "0" * 32,
     "R2_BUCKET": "private",
@@ -33,8 +35,34 @@ ENV = {
 }
 
 
+def policy(**overrides):
+    templates = {
+        "T1": images.Template(
+            "portrait_4_3",
+            ("face clearly visible",),
+            {axis: (axis + "-a", axis + "-b") for axis in images.AXES},
+        )
+    }
+    defaults = images.Policy(
+        images.Blocklist(("forbidden",), (("child", "nude"),)),
+        "starlit",
+        "v2-test",
+        "ggyaal_starlit",
+        templates,
+        "test-1",
+        50,
+        100,
+    )
+    return dataclasses.replace(defaults, **overrides)
+
+
+def service(root, fal, storage, budget=0, cost=0, **overrides):
+    return Service(root, fal, storage, TOKENS, budget, cost, policy(**overrides))
+
+
 def request(app, key="one", prompt="secret prompt", token=TOKENS["backend"], **extra):
-    body = json.dumps(dict(prompt=prompt, **extra)).encode()
+    body = json.dumps(dict(prompt=prompt, **extra) if prompt is not None else extra)
+    body = body.encode()
     env = {
         "PATH_INFO": "/v1/images",
         "REQUEST_METHOD": "POST",
@@ -85,7 +113,7 @@ def worker(root, endpoint, pipe):
         def ready(self):
             return True
 
-        def submit(self, prompt):
+        def submit(self, plan):
             with open(Path(root) / "submissions", "a") as f:
                 f.write("submit\n")
             return "fal-123"
@@ -105,7 +133,7 @@ def worker(root, endpoint, pipe):
         return create(session, *args, **kwargs)
 
     with patch.object(botocore.session.Session, "create_client", local):
-        app = Service(root, FakeFal(), R2(ENV), TOKENS, 6, 6)
+        app = service(root, FakeFal(), R2(ENV), 6, 6)
         pipe.send(request(app))
 
 
@@ -118,7 +146,7 @@ class Tests(unittest.TestCase):
         self.fal.submit.side_effect = ["id1", "id2"]
         self.fal.result.return_value = PNG
         self.r2.sign.return_value = "private-url"
-        self.app = Service(self.root, self.fal, self.r2, TOKENS, 12, 6)
+        self.app = service(self.root, self.fal, self.r2, 12, 6)
 
     def rows(self):
         db = sqlite3.connect(Path(self.root) / "jobs.db")
@@ -155,7 +183,10 @@ class Tests(unittest.TestCase):
 
         code, first = run()
         self.assertEqual((code, first["state"]), (503, "storage_pending"))
-        self.assertEqual(self.rows(), [(6, "fal-123", "storage_pending", PNG)])
+        [(cost, rid, state, tagged)] = self.rows()
+        self.assertEqual((cost, rid, state), (6, "fal-123", "storage_pending"))
+        self.assertEqual((tagged[:33], tagged[-len(PNG) + 33 :]), (PNG[:33], PNG[33:]))
+        self.assertIn(b"trainedAlgorithmicMedia", tagged)
         code, second = run()
         self.assertEqual(code, 200)
         self.assertEqual(second["path"], "illustrations/" + first["id"] + ".png")
@@ -171,9 +202,9 @@ class Tests(unittest.TestCase):
         self.assertEqual(denied.exception.code, 403)
         denied.exception.close()
         with urllib.request.urlopen(second["url"], timeout=3) as response:
-            self.assertEqual(response.read(), PNG)
+            self.assertEqual(response.read(), tagged)
         print(
-            "restart: submits=1 reservations=1 cents=6 PUT=1 same_path=true unsigned_GET=403 TTL=300 signed_GET=200 PNG=identical"
+            "restart: submits=1 reservations=1 cents=6 PUT=1 same_path=true unsigned_GET=403 TTL=300 signed_GET=200 PNG=identical(tagged)"
         )
 
     def test_concurrent(self):
@@ -207,14 +238,21 @@ class Tests(unittest.TestCase):
 
     def test_unknown(self):
         self.fal.submit.side_effect = TimeoutError("sensitive")
-        for app in (self.app, Service(self.root, self.fal, self.r2, TOKENS)):
+        for app in (self.app, service(self.root, self.fal, self.r2)):
             self.assertEqual(request(app)[1]["state"], "submission_unknown")
         self.fal.submit.assert_called_once()
         self.assertEqual(len(self.rows()), 1)
 
     def test_closed(self):
-        app = Service(self.root, self.fal, self.r2, TOKENS, cost=6)
+        app = service(self.root, self.fal, self.r2, cost=6)
         self.assertEqual(request(app)[0], 403)
+        for app in (
+            Service(self.root, self.fal, self.r2, TOKENS, 12, 6),
+            service(self.root, self.fal, self.r2, 12, 6, style_id=""),
+            service(self.root, self.fal, self.r2, 12, 6, lora_version=""),
+            service(self.root, self.fal, self.r2, 12, 6, trigger="Bad Trigger"),
+        ):
+            self.assertEqual(request(app)[1], {"error": "model_unavailable"})
         self.fal.submit.assert_not_called()
         for field in ("IMAGE_MODEL", "IMAGE_LORA", "FAL_KEY"):
             fal = Fal({**ENV, field: ""})
@@ -228,7 +266,7 @@ class Tests(unittest.TestCase):
         self.fal.result.side_effect = [None, PNG]
         self.r2.store.side_effect = [TimeoutError, None]
         self.assertEqual(request(self.app)[0], 202)
-        app = Service(self.root, self.fal, self.r2, TOKENS)
+        app = service(self.root, self.fal, self.r2)
         self.assertEqual(request(app)[0], 503)
         self.assertEqual(request(app)[0], 200)
         self.assertEqual(request(app)[0], 200)
@@ -251,10 +289,14 @@ class Tests(unittest.TestCase):
         fal.http.request.side_effect = [
             response(b'{"request_id":"abc"}', 202),
             response(b'{"status":"COMPLETED"}'),
-            response(b'{"images":[{"url":"https://v3.fal.media/file"}]}'),
+            response(
+                b'{"images":[{"url":"https://v3.fal.media/file"}],'
+                b'"has_nsfw_concepts":[false]}'
+            ),
             response(PNG),
         ]
-        self.assertEqual(fal.result(fal.submit("draw")), PNG)
+        plan = images.Plan("draw", "square_hd", 7)
+        self.assertEqual(fal.result(fal.submit(plan)), PNG)
         post, status, _result, media = fal.http.request.call_args_list
         self.assertEqual(
             post.args, ("POST", "https://queue.fal.run/fal-ai/flux-2/lora")
@@ -262,6 +304,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(
             post.kwargs["json"]["loras"], [{"path": ENV["IMAGE_LORA"], "scale": 1}]
         )
+        self.assertEqual(post.kwargs["json"]["seed"], 7)
+        self.assertIs(post.kwargs["json"]["enable_safety_checker"], True)
         self.assertFalse(post.kwargs["retries"])
         self.assertEqual(
             status.args[1], "https://queue.fal.run/fal-ai/flux-2/requests/abc/status"
@@ -345,7 +389,7 @@ class Tests(unittest.TestCase):
             ]
         )
         self.app.fal = fal
-        for app in (self.app, Service(self.root, fal, self.r2, TOKENS, 12, 6)):
+        for app in (self.app, service(self.root, fal, self.r2, 12, 6)):
             code, body = request(app)
             self.assertEqual((code, body["state"]), (422, "failed"))
         self.assertEqual(fal.read.call_count, 2)
@@ -355,7 +399,7 @@ class Tests(unittest.TestCase):
     def test_restart_budget_and_url_refresh(self):
         self.r2.sign.side_effect = ["initial", "renewed"]
         first = request(self.app)[1]
-        app = Service(self.root, self.fal, self.r2, TOKENS, 6, 6)
+        app = service(self.root, self.fal, self.r2, 6, 6)
         self.assertEqual(request(app, key="another")[0], 403)
         replay = request(app)[1]
         self.assertEqual(first["path"], replay["path"])

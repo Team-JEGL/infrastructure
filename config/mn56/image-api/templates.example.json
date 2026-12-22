@@ -1,0 +1,27 @@
+{
+  "version": "structure-example-1",
+  "templates": {
+    "EXAMPLE-PROFILE": {
+      "title": "구조 예시(프로필). 실제 IMG-01~09가 아니다. Notion P10-3 내용으로 교체한다.",
+      "image_size": "square_hd",
+      "conditions": ["single character portrait", "face clearly visible"],
+      "composition": {
+        "viewpoint": ["eye level", "slightly high angle", "slightly low angle"],
+        "pose": ["looking at the viewer", "three-quarter turn", "head tilted slightly"],
+        "distance": ["close-up", "bust shot", "medium close-up"],
+        "lighting": ["soft window light", "warm evening light", "cool starlight"]
+      }
+    },
+    "EXAMPLE-WIDE": {
+      "title": "구조 예시(가로 장면). 실제 IMG-01~09가 아니다.",
+      "image_size": "landscape_16_9",
+      "conditions": ["wide scene"],
+      "composition": {
+        "viewpoint": ["eye level", "high angle", "low angle"],
+        "pose": ["walking", "standing still", "sitting"],
+        "distance": ["wide shot", "full shot"],
+        "lighting": ["morning light", "overcast daylight", "night with starlight"]
+      }
+    }
+  }
+}

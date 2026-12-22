@@ -18,24 +18,77 @@ Content-Type: application/json
 Authorization: Bearer <service-token>
 Idempotency-Key: <stable-operation-id>
 
-{"prompt":"봄날의 골목길"}
+{"mode":"free","prompt":"봄날의 골목길","image_size":"square_hd"}
+{"mode":"template","template":"IMG-01","text":"파란 모자를 쓴 사서"}
 ```
 
-키는 영숫자와 _.:- 로 된 1~128자, 프롬프트는 UTF-8 8000바이트 이하다. 키는 호출자 단위로 영속 보관한다. 모델·가격·버킷 재정의는 거부한다. 200 응답은 id, state=stored, path=illustrations/<id>.png, url, expires_in=300을 담는다. 서명 URL은 소지자가 접근할 수 있어 공유와 로그 기록을 금한다.
+요청 방식은 두 가지다. 본문 형식은 images.py의 parse()가 정의하고, HTTP와 나중에 붙일 MCP가 같은 parse()와 Service.generate()를 거친다.
+
+- 자유 프롬프트(free): prompt는 UTF-8 8000바이트 이하, image_size는 fal 프리셋(square_hd, square, portrait_4_3, portrait_16_9, landscape_4_3, landscape_16_9) 중 하나이고 생략하면 square_hd다. mode가 없는 기존 {"prompt":...} 본문도 free로 처리한다.
+- 템플릿(template): template은 설정 파일의 템플릿 ID이고, text는 선택 입력인 자유 문장 칸(UTF-8 2000바이트 이하)이다. 크기와 고정 조건은 템플릿이 정한다. 구도는 템플릿의 시점·포즈·거리·빛 후보에서 서버가 고른다.
+
+키는 영숫자와 _.:- 로 된 1~128자다. 키는 호출자 단위로 영속 보관한다. 모델·LoRA·시드·가격·버킷 재정의나 정의되지 않은 필드는 400이다. 멱등 지문은 호출자가 보낸 요청(mode와 입력값)으로 계산하므로, 같은 키로 재시도하면 처음 고른 시드와 구도를 그대로 쓴다. 200 응답은 id, state=stored, path=illustrations/<id>.png, url, expires_in=300, ai_generated=true, metadata(mode, model, style_id, lora_version, seed, template_id, template_version, composition, training_use=prohibited)를 담는다. 서명 URL은 소지자가 접근할 수 있어 공유와 로그 기록을 금한다.
+
+**url은 내부용이다.** 응답의 url(5분 서명 GET)은 Asset 서비스가 새 그림을 가져갈 때만 쓴다. 응답에도 url_use=asset_ingest_only로 표시한다. 사이트 화면에 넣거나 사용자·브라우저·외부에 전달하지 않는다. 사이트 표시용 공개 제공(공개 버킷, CDN, 공개 도메인)은 이 서비스 범위가 아니다. 별도 설계 작업에서 다루며, 그때까지 R2 버킷은 비공개로 둔다.
+
+두 방식 모두 다음을 같은 순서로 거친다.
+
+1. 금지 요청 검사: 사용자 입력(prompt 또는 text)과, 템플릿·트리거를 합친 최종 프롬프트를 검사한다. 먼저 NFKD와 대소문자 접기를 하고 결합 기호와 한글 채움 문자(U+115F, U+1160, U+3164, U+FFA0)를 지운다. 그다음 두 형태를 만든다. 하나는 NFC로 음절을 재조합한 뒤 문자·숫자만 남긴 것이고, 다른 하나는 문자·숫자만 남긴 뒤 NFC를 적용해 띄어 쓴 자모를 다시 붙인 것이다. 이 두 형태 중 하나에서 금지 목록의 단어(terms)와 동시 출현 조합(combinations)을 찾는다. 걸리면 400 blocked이며 원장·fal 호출이 없고 로그에는 호출자 이름만 남는다. 전각 문자, 악센트·결합 기호, 띄어쓰기·구두점·폭 없는 문자 끼우기, 띄어 쓴 호환 자모(ㄴ ㅜ ㄷ ㅡ), 금지어 뒤에 붙인 받침 자모(누드 ㄳ), 보이지 않는 한글 채움 문자는 잡는다. 템플릿 조건과 자유 문장이 합쳐져 조합 금지어가 되는 경우도 최종 프롬프트 검사에서 막는다. FreeRequest·TemplateRequest는 생성 시점에 스스로 검증하므로 parse()를 거치지 않는 진입점(MCP 등)도 크기·길이 제한을 우회할 수 없다. 철자 바꾸기·은어·외국어 우회는 규칙으로 막지 못하므로 2단계가 필요하다.
+2. 예산 예약(기존 403)과 하루 한도(429 daily_limit): 한국 시간 날짜 기준으로 호출자별(IMAGE_DAILY_PER_CALLER)과 전체(IMAGE_DAILY_TOTAL) 새 작업 수를 센다. 같은 키 재시도는 새 작업이 아니다. 실패·unsafe·제출 불명 작업도 예약이 남으므로 센다. 두 값 모두 기본 0이라 설정 전에는 새 생성이 닫혀 있다. 호출자는 서비스 토큰 단위다. 꺌 사용자 한 명 단위 한도는 백엔드가 맡는다.
+3. 생성: fal-ai/flux-2/lora에 같은 그림체 LoRA(scale 1), 서버가 고른 시드, enable_safety_checker=true로 한 번만 제출한다. 프롬프트 맨 앞에 학습 트리거 단어(IMAGE_LORA_TRIGGER)를 붙인다.
+4. fal 안전 검사: 결과의 has_nsfw_concepts가 정확히 [false]가 아니면(true이거나 값이 없으면) 422 unsafe로 끝내고 저장하지 않는다. 예약은 유지한다.
+5. AI 그림 표시와 메타데이터: PNG의 IHDR 바로 뒤에 iTXt 두 개를 넣는다. XMP(IPTC DigitalSourceType=trainedAlgorithmicMedia)와 MN56-Metadata(JSON)다. 같은 값이 SQLite jobs.meta에 남고, R2 객체 메타데이터에는 ASCII 값만(ai-generated, training-use, mode, style-id, lora-version, seed, template-id) 들어간다. 자유 문장과 구도 후보 문구는 R2 메타데이터에 넣지 않는다. 화면의 "AI 그림" 표시는 응답의 ai_generated를 보고 꺌 프런트엔드가 붙인다. 이미지 픽셀에 워터마크를 넣지는 않는다.
 
 - 202 busy/queued는 수 초 후 같은 요청을 반복한다. 이 API는 호출이 진행을 구동하므로 완료까지 폴링해야 한다. URL 재발급도 같은 POST를 사용한다.
 - 503 queued는 저장된 fal ID로만 조회한다. 반복 실패나 만료 시 운영자가 해당 ID로 확인한다. 503 storage_pending은 SQLite에 보관한 PNG만 사용한다. HEAD에서 길이와 sha256 메타데이터가 맞으면 PUT을 생략한다. 불일치 시 덮어쓰지 않는다. 503 stored는 서명만 재시도한다.
 - 409 submission_unknown은 제출 전 예약 이후 ID 기록 전까지의 장애를 포함한다. 자동 재제출과 예약 해제는 없다. 운영자가 승인 내역, fal 요청 ID와 청구 기록을 대조할 때까지 중지한다. 새 키로 우회하지 않는다. 409 key_conflict는 같은 호출자·키에 다른 프롬프트를 사용한 경우다.
 - 422 failed는 fal이 명시한 생성 실패다. 이후 조회·제출을 중단하고 예약을 유지한다. 응답 유실이나 일시적인 조회 오류는 같은 키로만 복구한다.
-- 400 입력 오류, 401 인증 실패, 403 예산 거부, 503 model_unavailable은 설정 누락 또는 미지원 모델이다. 전송 오류도 원래 키로만 복구한다.
+- 422 unsafe는 fal 안전 검사에 걸린 결과다. 재조회·재제출하지 않는다.
+- 400 입력 오류({} 또는 blocked, unknown_template), 401 인증 실패, 403 예산 거부, 429 daily_limit, 503 model_unavailable은 모델·LoRA·그림체 설정 누락 또는 미지원 모델이다. 전송 오류도 원래 키로만 복구한다.
+
+## 템플릿 설정 (IMG-01~09)
+
+템플릿은 코드가 아니라 IMAGE_TEMPLATES가 가리키는 JSON 파일이다. 형식은 templates.example.json과 같다. 저장소의 두 항목(EXAMPLE-PROFILE, EXAMPLE-WIDE)은 구조 예시일 뿐 실제 IMG-01~09가 아니다.
+
+```json
+{"version": "img-v1",
+ "templates": {"IMG-01": {
+   "title": "사람이 읽는 설명",
+   "image_size": "square_hd",
+   "conditions": ["용도별 고정 조건. 예: face clearly visible"],
+   "composition": {"viewpoint": ["후보", "..."], "pose": ["..."], "distance": ["..."], "lighting": ["..."]}}}}
+```
+
+- 고정하는 것은 image_size(fal 프리셋만, 모두 1MP 이하라 건당 예약액이 유지된다)와 conditions뿐이다.
+- composition은 네 축이 모두 있어야 하고, 축마다 서로 다른 후보 2~32개를 둔다. 새 작업마다 서버가 시드(0~2^31-1)를 무작위로 정하고, 그 시드에서 축별 후보를 결정적으로 고른다. 고른 값과 시드, version은 metadata에 남아 같은 설정 버전에서 재현된다.
+- 최종 프롬프트는 "트리거, 고정 조건, 시점, 포즈, 거리, 빛, 자유 문장" 순서로 쉼표로 잇는다.
+- **할 일:** 실제 IMG-01~09 내용은 Notion P10-3에 있다. 이 작업에서는 읽지 못해 지어내지 않았다. 운영자가 P10-3을 보고 /opt/mn56-image/templates.json을 만든 뒤 version을 올린다. 파일이 없거나 IMAGE_TEMPLATES가 비어 있으면 템플릿 요청은 400 unknown_template이고 자유 프롬프트만 동작한다. 형식이 틀리면 서비스가 기동하지 않는다.
+
+금지 목록은 IMAGE_BLOCKLIST가 가리키는 JSON({"version", "terms", "combinations"})이며 필수다. blocklist.example.json은 최소 예시이므로 운영 목록은 사용자가 정한다. 두 파일 모두 비밀이 아니고 DynamicUser가 읽어야 하므로 /etc/mn56-image(0700)가 아니라 /opt/mn56-image에 root 소유 0644로 둔다. 변경은 서비스 재시작 후 적용된다.
+
+## 정책 D64 반영
+
+- 모델은 fal FLUX.2 [dev] LoRA 엔드포인트(fal-ai/flux-2/lora) 하나다. 현재 fal 키의 허용 모델은 fal-ai/flux-2-trainer-v2와 fal-ai/flux-2/lora뿐이다.
+- 생성(추론)은 fal에서만 한다. MN56이나 다른 GPU에서 LoRA로 직접 추론하는 코드는 없고 만들지 않는다. 가중치는 키 형식 검사(.safetensors, 상대 경로, .. 금지)까지만 한다.
+- LoRA 출처는 둘 중 정확히 하나만 설정한다. 둘 다 있거나 둘 다 없으면 새 생성은 503이다.
+  - IMAGE_LORA_R2_KEY(현재 adapter/model.safetensors): 제출 직전 그 한 번을 위해 600초(상한 900초) R2 서명 GET URL을 만들어 fal의 loras.path로만 넘긴다(사용자 승인). 이 URL은 로그, 응답, DB, PNG·R2 메타데이터, 오류 메시지에 남기지 않으며 Fal 객체에도 보관하지 않는다. 같은 키 재시도는 재제출하지 않으므로 다시 서명하지 않는다. R2 토큰은 이 객체와 illustrations/에 대한 GET·HEAD·PUT 범위만 필요하다.
+  - IMAGE_LORA: 쿼리·사용자 정보·포트가 없는 https://*.fal.media URL(fal 학습 결과 URL)만 허용한다.
+- preflight도 IMAGE_LORA_R2_KEY로 해당 객체를 HEAD만 한다. service.env에 fal.media URL을 쓰는 경우 IMAGE_LORA_R2_KEY는 점검 전용 환경에만 둔다.
+- 그림체 ID(IMAGE_STYLE_ID), LoRA 버전(IMAGE_LORA_VERSION), 트리거 단어(IMAGE_LORA_TRIGGER, 현재 ggyaal_starlit)는 설정값이다. 하나라도 없으면 새 생성은 503 model_unavailable이다.
+- fal 키는 서버 환경 파일에만 있고 응답·로그에 나오지 않는다.
+- 생성한 그림으로 학습하지 않는다. 모든 결과에 training_use=prohibited(R2: training-use)를 남긴다. fal 서면 확인 전에는 결과물을 학습 데이터 경로로 옮기지 않는다.
+
+## 기본 모델 시험(trial) 경로 영향
+
+trial.py의 BaseTrial은 fal-ai/flux-2(LoRA 없는 기본 모델)를 호출한다. 현재 fal 키 허용 목록에 이 모델이 없어 실행하면 제출 단계에서 403이 난다. 이 경우 원장에는 예약만 남고 submission_unknown으로 멈추므로, 실행 전 키 허용 목록에 fal-ai/flux-2를 추가하거나 시험을 취소해야 한다. 이번 변경은 trial이 운영 정책을 타지 않도록 TrialPolicy(고정 프롬프트, 기존 sha256(prompt) 멱등 지문, 메타데이터·한도 없음, 100센트 상한)를 명시적으로 넘기게 한 것뿐이다. 시험 순서와 원장 형식은 그대로다.
 
 ## 배포 전 확인 사항
 
-1. [fal FLUX.2 dev LoRA](https://fal.ai/models/fal-ai/flux-2/lora)와 [스키마](https://fal.ai/models/fal-ai/flux-2/lora/api)의 loras.path, scale=1, square_hd, PNG 1장을 사용한다. [Queue](https://docs.fal.ai/model-apis/model-endpoints/queue) 제출은 한 번만 한다. fal 내부 재시도는 별개다. 결과 다운로드는 HTTPS fal.media 하위 도메인까지 허용한다. 운영 전 실제 Ggyaal 가중치의 기반 모델, 해시, 크기, 접근 가능 기간과 학습 완료 상태를 확인한다.
+1. [fal FLUX.2 dev LoRA](https://fal.ai/models/fal-ai/flux-2/lora)와 [스키마](https://fal.ai/models/fal-ai/flux-2/lora/api)의 loras.path, scale=1, image_size 프리셋, seed, enable_safety_checker, PNG 1장을 사용한다. 배포 전 스키마에서 seed·enable_safety_checker 입력과 has_nsfw_concepts 출력 이름을 다시 확인한다. [Queue](https://docs.fal.ai/model-apis/model-endpoints/queue) 제출은 한 번만 한다. fal 내부 재시도는 별개다. 결과 다운로드는 HTTPS fal.media 하위 도메인까지 허용한다. 운영 전 실제 Ggyaal 가중치의 기반 모델, 해시, 크기, 접근 가능 기간과 학습 완료 상태를 확인한다.
 2. 운영 공급 제안(미적용) — 관리자 승인 후 필요한 FAL_KEY, R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET만 선별해 아래 서비스 전용 필수 파일에 함께 공급한다. 상위 디렉터리와 파일은 root 소유로 각각 0700, 0600을 권장한다. systemd가 시작할 때마다 읽으며 파일이나 필수 인증값이 없으면 기동하지 않는다. 점검 종료 시 삭제되는 /run/ggill-check 파일을 복사하거나 관리자 환경 전체를 공유하지 않는다. 재부팅 시 파일 공급 여부와 전용 비공개 버킷의 GET/HEAD/PUT 범위를 확인한다. 공개 도메인은 사용하지 않는다. [R2 조건부 PUT](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)과 [SigV4 GET](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)을 사용한다.
-3. 보호된 /etc/mn56-image/service.env에 IMAGE_CALLERS(고정 호출자 이름에서 서로 다른 무작위 32자 이상 ASCII 토큰으로 매핑한 JSON), IMAGE_MODEL(정확히 fal-ai/flux-2/lora), IMAGE_LORA(검증된 HTTPS 가중치 URL)를 설정한다. 이름 변경은 멱등 범위를 바꾼다. 설정·학습·키 변경은 관리자만 수행한다.
+3. 보호된 /etc/mn56-image/service.env에 IMAGE_CALLERS(고정 호출자 이름에서 서로 다른 무작위 32자 이상 ASCII 토큰으로 매핑한 JSON), IMAGE_MODEL(정확히 fal-ai/flux-2/lora), IMAGE_LORA(검증된 fal.media 가중치 URL) 또는 IMAGE_LORA_R2_KEY(R2 상대 경로, 둘 중 하나만), IMAGE_STYLE_ID, IMAGE_LORA_VERSION, IMAGE_LORA_TRIGGER, IMAGE_BLOCKLIST, IMAGE_TEMPLATES(선택), IMAGE_DAILY_PER_CALLER, IMAGE_DAILY_TOTAL을 설정한다. 이름 변경은 멱등 범위를 바꾼다. 설정·학습·키 변경은 관리자만 수행한다.
 4. IMAGE_BUDGET_CENTS와 IMAGE_COST_CENTS는 기본 0이다. 각각 DB 전체 누적 승인 한도와 건별 보수적 예약액(USD 센트 정수)이다. 문서 조회 시 MP당 $0.021에 2GB 초과 LoRA 할증이 있어 최소 6센트로 제한했다. 실제 과금 단위·반올림·가중치 할증을 재확인하고 상한 이상으로 설정한다. 이 원장은 실제 청구 조회를 대체하지 않는다. 기존 승인·요청 ID를 대조하고 기존 작업을 신규 키로 재입력하지 않는다. 초과분은 별도 승인 전까지 차단한다.
-5. 배포 승인 후 /opt/mn56-image에 service.py, providers.py, requirements.txt 및 전용 .venv를 준비한다. 별도 운영자 점검 환경에는 preflight.py도 포함한다. mn56-image.service를 설치한다. 127.0.0.1:8787만 수신한다. /var/lib/mn56-image의 SQLite와 파일 잠금은 단일 로컬 디스크 전용이다. 디스크 용량과 접근을 보호하고 DB 삭제·과거 백업 복원·버킷 변경 시 중복 청구나 경로 유실 위험이 있으므로 먼저 중지하고 원장을 대조한다. 롤백은 서비스 중지 후 상태를 보존한다. 실검증은 별도 승인된 한 건으로 완료 및 URL 만료, 동일 키 재조회, 청구를 확인한다.
+5. 배포 승인 후 /opt/mn56-image에 service.py, providers.py, images.py, requirements.txt, templates.json, blocklist.json 및 전용 .venv를 준비한다. 별도 운영자 점검 환경에는 preflight.py도 포함한다. mn56-image.service를 설치한다. 127.0.0.1:8787만 수신한다. /var/lib/mn56-image의 SQLite와 파일 잠금은 단일 로컬 디스크 전용이다. 디스크 용량과 접근을 보호하고 DB 삭제·과거 백업 복원·버킷 변경 시 중복 청구나 경로 유실 위험이 있으므로 먼저 중지하고 원장을 대조한다. 롤백은 서비스 중지 후 상태를 보존한다. 실검증은 별도 승인된 한 건으로 완료 및 URL 만료, 동일 키 재조회, 청구를 확인한다.
 
 ## 배포 전 읽기 전용 점검 준비
 

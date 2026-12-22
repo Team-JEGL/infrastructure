@@ -11,25 +11,63 @@ from botocore.exceptions import ClientError
 MODEL = "fal-ai/flux-2/lora"
 QUEUE = "https://queue.fal.run/"
 TTL = 300
+# fal presets only. Each is at most 1 MP, so the per-job cost reservation holds.
+SIZES = frozenset(
+    (
+        "square_hd",
+        "square",
+        "portrait_4_3",
+        "portrait_16_9",
+        "landscape_4_3",
+        "landscape_16_9",
+    )
+)
+# D64 (user-approved): an R2 LoRA reaches fal only as a short presigned GET.
+LORA_TTL = 600
+LORA_KEY = re.compile(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.safetensors")
 
 
 class GenerationFailed(Exception):
     """The queue reported a terminal generation error."""
 
 
+class UnsafeContent(Exception):
+    """fal's safety checker flagged the output, or did not report on it."""
+
+
+def fal_media(url, query=False):
+    parsed = urlsplit(url)
+    return (
+        parsed.scheme == "https"
+        and parsed.username is None
+        and not parsed.port
+        and (query or not parsed.query)
+        and re.fullmatch(r"(?:[a-z0-9-]+\.)*fal\.media", parsed.netloc) is not None
+    )
+
+
 class Fal:
-    def __init__(self, env):
+    def __init__(self, env, signer=None):
         self.model = env.get("IMAGE_MODEL")
         self.weights = env.get("IMAGE_LORA", "")
+        self.lora_key = env.get("IMAGE_LORA_R2_KEY", "")
+        # signer(key) -> presigned R2 GET URL. Never stored, logged or returned.
+        self.signer = signer
         self.key = env.get("FAL_KEY")
         self.http = urllib3.PoolManager()
 
     def ready(self):
-        return (
-            self.model == MODEL
-            and self.key
-            and self.weights.startswith("https://")
-            and urlsplit(self.weights).hostname
+        # D64: inference runs only inside fal. Exactly one LoRA source is allowed:
+        # a fal.media URL, or an R2 key handed to fal as a short presigned URL.
+        if self.model != MODEL or not self.key:
+            return False
+        if self.weights and not self.lora_key:
+            return fal_media(self.weights)
+        return bool(
+            self.lora_key
+            and not self.weights
+            and self.signer is not None
+            and LORA_KEY.fullmatch(self.lora_key)
         )
 
     def read(self, url, payload=None, media=False):
@@ -51,15 +89,24 @@ class Fal:
                 raise ValueError
             return data if media else json.loads(data)
 
-    def submit(self, prompt):
-        if not self.ready():
+    def submit(self, plan):
+        if (
+            not self.ready()
+            or type(plan.seed) is not int
+            or not isinstance(plan.image_size, str)
+            or plan.image_size not in SIZES
+        ):
             raise ValueError
         return self.read(
             QUEUE + self.model,
             {
-                "prompt": prompt,
-                "loras": [{"path": self.weights, "scale": 1}],
-                "image_size": "square_hd",
+                "prompt": plan.prompt,
+                "loras": [
+                    {"path": self.weights or self.signer(self.lora_key), "scale": 1}
+                ],
+                "image_size": plan.image_size,
+                "seed": plan.seed,
+                "enable_safety_checker": True,
                 "output_format": "png",
                 "num_images": 1,
             },
@@ -74,14 +121,11 @@ class Fal:
             raise GenerationFailed
         if state["status"] != "COMPLETED":
             raise ValueError
-        media = self.read(url)["images"][0]["url"]
-        parsed = urlsplit(media)
-        if (
-            parsed.scheme != "https"
-            or parsed.username is not None
-            or parsed.port
-            or not re.fullmatch(r"(?:[a-z0-9-]+\.)*fal\.media", parsed.netloc)
-        ):
+        output = self.read(url)
+        if output.get("has_nsfw_concepts") != [False]:
+            raise UnsafeContent
+        media = output["images"][0]["url"]
+        if not fal_media(media, query=True):
             raise ValueError
         return self.read(media, media=True)
 
@@ -108,7 +152,7 @@ class R2:
             ),
         )
 
-    def store(self, path, data):
+    def store(self, path, data, metadata=None):
         target = {"Bucket": self.bucket, "Key": path}
         digest = hashlib.sha256(data).hexdigest()
         try:
@@ -120,7 +164,7 @@ class R2:
                 **target,
                 Body=data,
                 ContentType="image/png",
-                Metadata={"sha256": digest},
+                Metadata={**(metadata or {}), "sha256": digest},
                 IfNoneMatch="*",
             )
         else:
@@ -129,7 +173,9 @@ class R2:
             ):
                 raise ValueError
 
-    def sign(self, path):
+    def sign(self, path, ttl=TTL):
+        if type(ttl) is not int or not 0 < ttl <= 900:
+            raise ValueError
         return self.client.generate_presigned_url(
-            "get_object", Params={"Bucket": self.bucket, "Key": path}, ExpiresIn=TTL
+            "get_object", Params={"Bucket": self.bucket, "Key": path}, ExpiresIn=ttl
         )
