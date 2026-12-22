@@ -17,6 +17,9 @@ class StartupTests(unittest.TestCase):
             "R2_BUCKET": "fake",
             "R2_ACCESS_KEY_ID": "fake",
             "R2_SECRET_ACCESS_KEY": "fake",
+            "IMAGE_BLOCKLIST": str(
+                Path(__file__).with_name("blocklist.example.json").resolve()
+            ),
         }
 
     def test_restart_without_check_files(self):

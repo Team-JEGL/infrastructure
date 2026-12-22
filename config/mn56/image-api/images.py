@@ -1,0 +1,346 @@
+"""Transport-independent image request model and generation policy.
+
+HTTP (service.route) and a future MCP adapter both build a FreeRequest or
+TemplateRequest with parse() and hand it to Service.generate(). Everything a
+request must pass through (style LoRA, blocklist, composition, metadata, AI
+marking, daily limits) lives in Policy so no entry point can skip it.
+"""
+
+import hashlib
+import json
+import re
+import secrets
+import struct
+import unicodedata
+import zlib
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from providers import MODEL
+
+IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
+TRIGGER = re.compile(r"[a-z0-9_]{1,64}")
+# fal presets only. Each is at most 1 MP, so the per-job cost reservation holds.
+SIZES = frozenset(
+    (
+        "square_hd",
+        "square",
+        "portrait_4_3",
+        "portrait_16_9",
+        "landscape_4_3",
+        "landscape_16_9",
+    )
+)
+AXES = ("viewpoint", "pose", "distance", "lighting")
+PROMPT_BYTES = 8000
+TEXT_BYTES = 2000
+KST = timezone(timedelta(hours=9))  # Korea has no DST.
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+XMP = (
+    '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+    '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+    '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+    '<rdf:Description rdf:about="" '
+    'xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/" '
+    'Iptc4xmpExt:DigitalSourceType="http://cv.iptc.org/newscodes/'
+    'digitalsourcetype/trainedAlgorithmicMedia"/>'
+    '</rdf:RDF></x:xmpmeta><?xpacket end="r"?>'
+)
+
+
+class Rejected(ValueError):
+    """A request the caller must change. code is safe to return."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _text(value, limit, *, required):
+    if not isinstance(value, str) or len(value.encode()) > limit:
+        raise Rejected("invalid")
+    if any(unicodedata.category(c) == "Cc" and c not in "\n\t" for c in value):
+        raise Rejected("invalid")
+    value = value.strip()
+    if required and not value:
+        raise Rejected("invalid")
+    return value
+
+
+@dataclass(frozen=True)
+class FreeRequest:
+    prompt: str
+    image_size: str = "square_hd"
+
+    mode = "free"
+
+    def user_text(self):
+        return self.prompt
+
+
+@dataclass(frozen=True)
+class TemplateRequest:
+    template: str
+    text: str = ""
+
+    mode = "template"
+
+    def user_text(self):
+        return self.text
+
+
+def parse(body):
+    """Strictly parse a JSON object. Unknown keys (model, price, bucket...) fail."""
+    if not isinstance(body, dict):
+        raise Rejected("invalid")
+    mode = body.get("mode", "free")
+    if mode == "free" and set(body) <= {"mode", "prompt", "image_size"}:
+        size = body.get("image_size", "square_hd")
+        if not isinstance(size, str) or size not in SIZES:
+            raise Rejected("invalid")
+        return FreeRequest(_text(body.get("prompt"), PROMPT_BYTES, required=True), size)
+    if mode == "template" and set(body) <= {"mode", "template", "text"}:
+        template = body.get("template")
+        if not isinstance(template, str) or not IDENT.fullmatch(template):
+            raise Rejected("invalid")
+        return TemplateRequest(
+            template, _text(body.get("text", ""), TEXT_BYTES, required=False)
+        )
+    raise Rejected("invalid")
+
+
+def digest(request):
+    """Idempotency fingerprint of what the caller asked, not of server choices."""
+    fields = {"mode": request.mode, **request.__dict__}
+    canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def normalize(text):
+    """Fold width, case, jamo and spacing tricks before term matching."""
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(c for c in folded if unicodedata.category(c)[0] in "LMN")
+
+
+@dataclass(frozen=True)
+class Blocklist:
+    terms: tuple
+    combinations: tuple
+
+    @classmethod
+    def load(cls, path):
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if set(data) - {"version", "terms", "combinations"}:
+            raise ValueError
+        terms = tuple(normalize(t) for t in data.get("terms", []))
+        combos = tuple(
+            tuple(normalize(t) for t in group) for group in data.get("combinations", [])
+        )
+        if any(not t for t in terms) or any(len(g) < 2 or not all(g) for g in combos):
+            raise ValueError
+        return cls(terms, combos)
+
+    def blocks(self, text):
+        flat = normalize(text)
+        return any(t in flat for t in self.terms) or any(
+            all(t in flat for t in group) for group in self.combinations
+        )
+
+
+def _candidates(values):
+    if (
+        not isinstance(values, list)
+        or not 2 <= len(values) <= 32
+        or len(set(values)) != len(values)
+        or any(not isinstance(v, str) or not v.strip() or len(v) > 200 for v in values)
+    ):
+        raise ValueError
+    return tuple(values)
+
+
+@dataclass(frozen=True)
+class Template:
+    image_size: str
+    conditions: tuple
+    composition: dict
+
+
+def load_templates(path):
+    """Return (version, {id: Template}). Content lives in config, never in code."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    version, templates = data["version"], data["templates"]
+    if set(data) != {"version", "templates"} or not IDENT.fullmatch(version):
+        raise ValueError
+    result = {}
+    for name, spec in templates.items():
+        if (
+            not IDENT.fullmatch(name)
+            or set(spec) - {"title", "image_size", "conditions", "composition"}
+            or not isinstance(spec["image_size"], str)
+            or spec["image_size"] not in SIZES
+            or set(spec["composition"]) != set(AXES)
+            or not isinstance(spec["conditions"], list)
+            or any(
+                not isinstance(c, str) or not c.strip() or len(c) > 200
+                for c in spec["conditions"]
+            )
+        ):
+            raise ValueError
+        result[name] = Template(
+            spec["image_size"],
+            tuple(spec["conditions"]),
+            {axis: _candidates(spec["composition"][axis]) for axis in AXES},
+        )
+    return version, result
+
+
+@dataclass(frozen=True)
+class Plan:
+    prompt: str
+    image_size: object
+    seed: object
+    meta: dict = field(default_factory=dict)
+
+
+@dataclass
+class Policy:
+    """Everything both request modes share. Missing style => not ready."""
+
+    blocklist: Blocklist
+    style_id: str = ""
+    lora_version: str = ""
+    trigger: str = ""
+    templates: dict = field(default_factory=dict)
+    templates_version: str = ""
+    daily_caller: int = 0
+    daily_total: int = 0
+
+    @classmethod
+    def from_env(cls, env):
+        version, templates = (
+            load_templates(env["IMAGE_TEMPLATES"])
+            if env.get("IMAGE_TEMPLATES", "").strip()
+            else ("", {})
+        )
+        policy = cls(
+            Blocklist.load(env["IMAGE_BLOCKLIST"]),
+            env.get("IMAGE_STYLE_ID", ""),
+            env.get("IMAGE_LORA_VERSION", ""),
+            env.get("IMAGE_LORA_TRIGGER", ""),
+            templates,
+            version,
+            int(env.get("IMAGE_DAILY_PER_CALLER", 0)),
+            int(env.get("IMAGE_DAILY_TOTAL", 0)),
+        )
+        if policy.daily_caller < 0 or policy.daily_total < 0:
+            raise ValueError
+        return policy
+
+    def ready(self):
+        return bool(
+            IDENT.fullmatch(self.style_id)
+            and IDENT.fullmatch(self.lora_version)
+            and TRIGGER.fullmatch(self.trigger)
+        )
+
+    digest = staticmethod(digest)
+
+    def blocked(self, request):
+        return self.blocklist.blocks(request.user_text())
+
+    def limits(self):
+        return self.daily_caller, self.daily_total
+
+    @staticmethod
+    def day():
+        return datetime.now(KST).date().isoformat()
+
+    def plan(self, request):
+        """Choose seed and composition once per job; stored for every retry."""
+        seed = secrets.randbelow(2**31)
+        if isinstance(request, TemplateRequest):
+            template = self.templates.get(request.template)
+            if template is None:
+                raise Rejected("unknown_template")
+            # Derive picks from the seed so seed + template version reproduce them.
+            rng = _Seeded(seed)
+            composition = {
+                axis: rng.choice(template.composition[axis]) for axis in AXES
+            }
+            parts = [*template.conditions, *composition.values(), request.text]
+            size, template_id = template.image_size, request.template
+        else:
+            composition, parts = {}, [request.prompt]
+            size, template_id = request.image_size, None
+        meta = {
+            "ai_generated": True,
+            "training_use": "prohibited",
+            "mode": request.mode,
+            "model": MODEL,
+            "style_id": self.style_id,
+            "lora_version": self.lora_version,
+            "seed": seed,
+            "template_id": template_id,
+            "template_version": self.templates_version if template_id else None,
+            "composition": composition,
+        }
+        prompt = ", ".join([self.trigger, *(p for p in parts if p)])
+        return Plan(prompt, size, seed, meta)
+
+    @staticmethod
+    def finish(png, meta):
+        return tag_png(png, meta) if meta else png
+
+    @staticmethod
+    def object_metadata(meta):
+        """ASCII-only R2 user metadata. Free text and picks stay in PNG and DB."""
+        if not meta:
+            return {}
+        return {
+            "ai-generated": "true",
+            "training-use": "prohibited",
+            "mode": meta["mode"],
+            "style-id": meta["style_id"],
+            "lora-version": meta["lora_version"],
+            "seed": str(meta["seed"]),
+            "template-id": meta["template_id"] or "none",
+        }
+
+
+class _Seeded:
+    """Tiny deterministic picker (no global random state)."""
+
+    def __init__(self, seed):
+        self.state = hashlib.sha256(str(seed).encode()).digest()
+
+    def choice(self, values):
+        self.state = hashlib.sha256(self.state).digest()
+        return values[int.from_bytes(self.state[:8], "big") % len(values)]
+
+
+def _chunk(kind, data):
+    return (
+        struct.pack(">I", len(data))
+        + kind
+        + data
+        + struct.pack(">I", zlib.crc32(kind + data))
+    )
+
+
+def _itxt(keyword, text):
+    return _chunk(b"iTXt", keyword.encode("latin-1") + b"\0\0\0\0\0" + text.encode())
+
+
+def tag_png(png, meta):
+    """Insert AI-origin XMP and MN56 metadata iTXt chunks right after IHDR."""
+    if not png.startswith(PNG_SIGNATURE) or png[12:16] != b"IHDR":
+        raise ValueError
+    (length,) = struct.unpack(">I", png[8:12])
+    end = 8 + 12 + length
+    if length != 13 or len(png) < end:
+        raise ValueError
+    extra = _itxt("XML:com.adobe.xmp", XMP) + _itxt(
+        "MN56-Metadata", json.dumps(meta, ensure_ascii=False, sort_keys=True)
+    )
+    return png[:end] + extra + png[end:]

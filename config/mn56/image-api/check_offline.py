@@ -8,6 +8,27 @@ from pathlib import Path
 
 # Keep this independent of discovery so a removed or renamed test cannot disappear silently.
 REQUIRED = (
+    "test_images.BlocklistTests.test_evasion",
+    "test_images.BlocklistTests.test_invalid",
+    "test_images.ParseTests.test_modes",
+    "test_images.ParseTests.test_rejects",
+    "test_images.PlanTests.test_free_plan_and_unknown_template",
+    "test_images.PlanTests.test_object_metadata_ascii",
+    "test_images.PlanTests.test_tag_png",
+    "test_images.PlanTests.test_template_plan",
+    "test_images.TemplateTests.test_example_loads",
+    "test_images.TemplateTests.test_invalid",
+    "test_modes.ModeTests.test_blocked_before_ledger",
+    "test_modes.ModeTests.test_daily_limits",
+    "test_modes.ModeTests.test_failed_and_unsafe_jobs_count",
+    "test_modes.ModeTests.test_fal_safety_report",
+    "test_modes.ModeTests.test_free_has_same_policy",
+    "test_modes.ModeTests.test_lora_only_from_fal",
+    "test_modes.ModeTests.test_old_schema_migrates",
+    "test_modes.ModeTests.test_template_round_trip",
+    "test_modes.ModeTests.test_unknown_template",
+    "test_modes.StartupPolicyTests.test_bad_policy_config_stops",
+    "test_modes.StartupPolicyTests.test_defaults_closed",
     "test_preflight.PreflightTests.test_independent_status",
     "test_preflight.PreflightTests.test_no_config",
     "test_preflight.PreflightTests.test_no_leak",
@@ -104,8 +125,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 33 or len(set(REQUIRED)) != 33:
-        raise SystemExit("Expected 33 distinct baseline test IDs")
+    if len(REQUIRED) != 54 or len(set(REQUIRED)) != 54:
+        raise SystemExit("Expected 54 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)

@@ -1,5 +1,4 @@
 import fcntl
-import hashlib
 import hmac
 import json
 import logging
@@ -11,13 +10,14 @@ from contextlib import closing
 from http import HTTPStatus
 from pathlib import Path
 
-from providers import R2, TTL, Fal, GenerationFailed
+import images
+from providers import R2, TTL, Fal, GenerationFailed, UnsafeContent
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 
 
 class Service:
-    def __init__(self, root, fal, storage, tokens, budget=0, cost=0):
+    def __init__(self, root, fal, storage, tokens, budget=0, cost=0, policy=None):
         if (
             not tokens
             or len(set(tokens.values())) != len(tokens)
@@ -31,11 +31,17 @@ class Service:
         self.root = Path(root)
         self.fal, self.storage = fal, storage
         self.budget, self.cost = budget, cost
+        # None keeps new jobs closed (503); replays of stored jobs still work.
+        self.policy = policy
         with closing(self.connect()) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS jobs(
                 caller TEXT, idem TEXT, digest TEXT, id TEXT UNIQUE, cost INTEGER,
                 state TEXT, fal_id TEXT UNIQUE, image BLOB,
                 PRIMARY KEY(caller, idem))""")
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
+            for column in ("day TEXT", "meta TEXT"):
+                if column.split()[0] not in columns:
+                    db.execute("ALTER TABLE jobs ADD COLUMN " + column)
 
     def connect(self):
         db = sqlite3.connect(self.root / "jobs.db", isolation_level=None)
@@ -43,29 +49,62 @@ class Service:
         db.row_factory = sqlite3.Row
         return db
 
-    def generate(self, caller, key, prompt):
-        digest = hashlib.sha256(prompt.encode()).hexdigest()
+    def generate(self, caller, key, request):
+        """Shared by every entry point (HTTP now, MCP later)."""
+        policy = self.policy
+        if policy is None:
+            return 503, {"error": "model_unavailable"}
+        digest = policy.digest(request)
+        if policy.blocked(request):
+            print("blocked", caller, flush=True)
+            return 400, {"error": "blocked"}
         with closing(self.connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT id,digest FROM jobs WHERE caller=? AND idem=?", (caller, key)
             ).fetchone()
+            plan = None
             if row:
                 if row["digest"] != digest:
                     return 409, {"error": "key_conflict"}
                 job = row["id"]
             else:
-                if not self.fal.ready():
+                if not self.fal.ready() or not policy.ready():
                     return 503, {"error": "model_unavailable"}
+                try:
+                    plan = policy.plan(request)
+                except images.Rejected as exc:
+                    return 400, {"error": exc.code}
                 used = db.execute("SELECT coalesce(sum(cost),0) FROM jobs").fetchone()[
                     0
                 ]
                 if self.cost < 6 or used + self.cost > self.budget:
                     return 403, {"error": "budget_denied"}
+                day = policy.day()
+                per_caller, total = policy.limits()
+                count = "SELECT count(*) FROM jobs WHERE day=?"
+                if (
+                    total is not None
+                    and db.execute(count, (day,)).fetchone()[0] >= total
+                ) or (
+                    per_caller is not None
+                    and db.execute(count + " AND caller=?", (day, caller)).fetchone()[0]
+                    >= per_caller
+                ):
+                    return 429, {"error": "daily_limit"}
                 job = uuid.uuid4().hex
                 db.execute(
-                    "INSERT INTO jobs VALUES(?,?,?,?,?,'submission_unknown',NULL,NULL)",
-                    (caller, key, digest, job, self.cost),
+                    "INSERT INTO jobs(caller,idem,digest,id,cost,state,day,meta)"
+                    " VALUES(?,?,?,?,?,'submission_unknown',?,?)",
+                    (
+                        caller,
+                        key,
+                        digest,
+                        job,
+                        self.cost,
+                        day,
+                        json.dumps(plan.meta, ensure_ascii=False),
+                    ),
                 )
             # Local MN56 filesystem. Process death releases the lock automatically.
             with (self.root / job).open("a") as lock:
@@ -74,14 +113,14 @@ class Service:
                 except BlockingIOError:
                     return 202, {"id": job, "state": "busy"}
                 db.commit()
-                return self.advance(db, job, None if row else prompt)
+                return self.advance(db, job, plan)
 
-    def advance(self, db, job, new_prompt):
+    def advance(self, db, job, plan):
         path = f"illustrations/{job}.png"
         state = "submission_unknown"
         try:
-            if new_prompt is not None:
-                rid = self.fal.submit(new_prompt)
+            if plan is not None:
+                rid = self.fal.submit(plan)
                 if not IDENT.fullmatch(rid) or rid in (".", ".."):
                     raise ValueError
                 db.execute(
@@ -89,38 +128,47 @@ class Service:
                 )
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
             state, image = row["state"], row["image"]
+            meta = json.loads(row["meta"] or "{}")
             if state == "queued":
                 try:
                     image = self.fal.result(row["fal_id"])
                 except GenerationFailed:
                     db.execute("UPDATE jobs SET state='failed' WHERE id=?", (job,))
                     state = "failed"
-            if state == "failed":
+                except UnsafeContent:
+                    db.execute("UPDATE jobs SET state='unsafe' WHERE id=?", (job,))
+                    state = "unsafe"
+            if state in ("failed", "unsafe"):
                 return 422, {"id": job, "state": state}
             if state == "queued":
                 if image is None:
                     return 202, {"id": job, "state": state}
                 if not image.startswith(b"\x89PNG\r\n\x1a\n"):
                     raise ValueError
+                # AI marking and metadata are baked in once; recovery reuses these bytes.
+                image = self.policy.finish(image, meta)
                 db.execute(
                     "UPDATE jobs SET state='storage_pending',image=? WHERE id=?",
                     (image, job),
                 )
                 state = "storage_pending"
             if state == "storage_pending":
-                self.storage.store(path, image)
+                self.storage.store(path, image, self.policy.object_metadata(meta))
                 db.execute(
                     "UPDATE jobs SET state='stored',image=NULL WHERE id=?", (job,)
                 )
                 state = "stored"
             if state == "stored":
-                return 200, {
+                result = {
                     "id": job,
                     "state": state,
                     "path": path,
                     "url": self.storage.sign(path),
                     "expires_in": TTL,
                 }
+                if meta:
+                    result.update(ai_generated=True, metadata=meta)
+                return 200, result
         except Exception:  # noqa: BLE001 - redact all provider and config errors
             # Never expose provider errors, bearer tokens, prompts or signed URLs.
             print("operation_failed", job, state, flush=True)
@@ -152,18 +200,10 @@ class Service:
                 or env.get("CONTENT_TYPE", "").split(";")[0] != "application/json"
             ):
                 raise ValueError
-            body = json.loads(env["wsgi.input"].read(length))
-            prompt = body["prompt"]
-            if (
-                len(body) != 1
-                or not isinstance(prompt, str)
-                or not prompt.strip()
-                or len(prompt.encode()) > 8000
-            ):
-                raise ValueError
+            request = images.parse(json.loads(env["wsgi.input"].read(length)))
         except (ValueError, TypeError, KeyError, RecursionError):
             return 400, {}
-        return self.generate(caller, key, prompt)
+        return self.generate(caller, key, request)
 
     def __call__(self, env, start):
         try:
@@ -188,6 +228,7 @@ def build_app(env):
             "R2_BUCKET",
             "R2_ACCESS_KEY_ID",
             "R2_SECRET_ACCESS_KEY",
+            "IMAGE_BLOCKLIST",
         )
         if any(not env.get(key, "").strip() for key in required):
             raise ValueError
@@ -198,6 +239,7 @@ def build_app(env):
             json.loads(env["IMAGE_CALLERS"]),
             int(env.get("IMAGE_BUDGET_CENTS", 0)),
             int(env.get("IMAGE_COST_CENTS", 0)),
+            images.Policy.from_env(env),
         )
     except Exception:  # noqa: BLE001 - redact all provider and config errors
         raise SystemExit("Invalid service configuration") from None

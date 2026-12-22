@@ -17,6 +17,21 @@ class GenerationFailed(Exception):
     """The queue reported a terminal generation error."""
 
 
+class UnsafeContent(Exception):
+    """fal's safety checker flagged the output, or did not report on it."""
+
+
+def fal_media(url, query=False):
+    parsed = urlsplit(url)
+    return (
+        parsed.scheme == "https"
+        and parsed.username is None
+        and not parsed.port
+        and (query or not parsed.query)
+        and re.fullmatch(r"(?:[a-z0-9-]+\.)*fal\.media", parsed.netloc) is not None
+    )
+
+
 class Fal:
     def __init__(self, env):
         self.model = env.get("IMAGE_MODEL")
@@ -25,12 +40,8 @@ class Fal:
         self.http = urllib3.PoolManager()
 
     def ready(self):
-        return (
-            self.model == MODEL
-            and self.key
-            and self.weights.startswith("https://")
-            and urlsplit(self.weights).hostname
-        )
+        # D64: the LoRA runs only inside fal. The R2 copy is a backup, never a source.
+        return self.model == MODEL and bool(self.key) and fal_media(self.weights)
 
     def read(self, url, payload=None, media=False):
         headers = {} if media else {"Authorization": "Key " + self.key}
@@ -51,15 +62,17 @@ class Fal:
                 raise ValueError
             return data if media else json.loads(data)
 
-    def submit(self, prompt):
-        if not self.ready():
+    def submit(self, plan):
+        if not self.ready() or type(plan.seed) is not int:
             raise ValueError
         return self.read(
             QUEUE + self.model,
             {
-                "prompt": prompt,
+                "prompt": plan.prompt,
                 "loras": [{"path": self.weights, "scale": 1}],
-                "image_size": "square_hd",
+                "image_size": plan.image_size,
+                "seed": plan.seed,
+                "enable_safety_checker": True,
                 "output_format": "png",
                 "num_images": 1,
             },
@@ -74,14 +87,11 @@ class Fal:
             raise GenerationFailed
         if state["status"] != "COMPLETED":
             raise ValueError
-        media = self.read(url)["images"][0]["url"]
-        parsed = urlsplit(media)
-        if (
-            parsed.scheme != "https"
-            or parsed.username is not None
-            or parsed.port
-            or not re.fullmatch(r"(?:[a-z0-9-]+\.)*fal\.media", parsed.netloc)
-        ):
+        output = self.read(url)
+        if output.get("has_nsfw_concepts") != [False]:
+            raise UnsafeContent
+        media = output["images"][0]["url"]
+        if not fal_media(media, query=True):
             raise ValueError
         return self.read(media, media=True)
 
@@ -108,7 +118,7 @@ class R2:
             ),
         )
 
-    def store(self, path, data):
+    def store(self, path, data, metadata=None):
         target = {"Bucket": self.bucket, "Key": path}
         digest = hashlib.sha256(data).hexdigest()
         try:
@@ -120,7 +130,7 @@ class R2:
                 **target,
                 Body=data,
                 ContentType="image/png",
-                Metadata={"sha256": digest},
+                Metadata={**(metadata or {}), "sha256": digest},
                 IfNoneMatch="*",
             )
         else:
