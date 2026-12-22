@@ -269,7 +269,7 @@ def serve(peer, unit, identity, options, values, files):
                 require(intent["steps"] == 1000 and intent["endpoint"] == TRAINERS[action]
                         and intent["attempts"] == 1 and Decimal(intent["usd"]) == Decimal(options["price"]))
             if "rescue_hashes" in options:
-                require([intent["weights"], intent["config"]] == options["rescue_hashes"])
+                require([intent["weights"], intent["source_config"]] == options["rescue_hashes"])
             if action == "upload":
                 require(intent["hashes"] == options["hashes"] and intent["target"] == options["target"])
             state.stage, state.reason = "의도 기록", "ledger"

@@ -329,7 +329,7 @@ class Manual(unittest.TestCase):
         self.enterContext(patch("admin.confirm_target"))
         record = dict(receipt_sha256=manual.digest(ledger.path("train-v2.receipt").read_bytes()))
         model = self.fake("GET", "/model", {}, None, 1000)
-        for name, data in (("model.safetensors", model), ("config.json", b'{"steps":1000}')):
+        for name, data in (("model.safetensors", model), ("config.json", b'{"steps":1000,"nested":["https://example.invalid/?X-Amz-Signature=SECRET"]}')):
             admin.save(root / name, data)
             record[name] = dict(size=len(data), sha256=manual.digest(data))
         admin.save(root / "verified.json", json.dumps(record).encode())
@@ -344,7 +344,11 @@ class Manual(unittest.TestCase):
         self.assertEqual([c.args[0] for c in self.send.call_args_list], ["PUT", "GET"] * 3)
         self.assertTrue(all(".r2.cloudflarestorage.com/" in c.args[1] for c in self.send.call_args_list))
         self.assertEqual(self.send.call_args_list[0].args[3], (root / "model.safetensors").read_bytes())
-        self.assertEqual(self.send.call_args_list[2].args[3], (root / "config.json").read_bytes())
+        config = self.send.call_args_list[2].args[3]
+        self.assertEqual(json.loads(config), {"steps": 1000, "nested": ["[redacted]"]})
+        self.assertIn(b"SECRET", (root / "config.json").read_bytes())
+        self.assertNotIn(b"SECRET", repr(self.send.call_args_list).encode())
+        self.assertEqual(json.loads(self.send.call_args_list[4].args[3])["config"], manual.digest(config))
         self.assertNotIn(b"id-1", self.send.call_args_list[4].args[3])
         self.assertEqual(manual.Ledger().read("archive.receipt"), manual.Ledger().read("archive.intent"))
         for args in (["archive"], ["archive", "--rescue"]):
