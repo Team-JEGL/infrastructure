@@ -159,6 +159,11 @@ class QueueUrlTests(unittest.TestCase):
             "https://queue.fal.run/fal-ai/flux-2/%2e%2e/requests/rid",
             "https://queue.fal.run/fal-ai/flux-2/lora/requests/other",
             "https://queue.fal.run/fal-ai/flux-2/lora/requests/rid/extra",
+            base + "?",
+            base + "#",
+            "https://queue.fal.run/fal-ai/flux-2/lora/requests/r\tid",
+            "https://queue.fal.run/fal-ai/flux-2/lora/requests/rid\n",
+            " " + base,
         )
         cases = [
             None,

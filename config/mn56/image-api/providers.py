@@ -104,6 +104,8 @@ def queue_ticket(data):
         or parsed.netloc != QUEUE_HOST
         or parsed.query
         or parsed.fragment
+        # urlsplit drops tabs/newlines and empty ?/# - require the exact rebuilt form.
+        or response != "https://" + QUEUE_HOST + parsed.path
         or not parsed.path.endswith("/requests/" + rid)
         or not QUEUE_PATH.fullmatch(parsed.path[: -len(rid)])
     ):
