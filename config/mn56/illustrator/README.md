@@ -479,6 +479,55 @@ sudo /usr/bin/python3 -IB manual.py preview --local
 조건부 저장하고 다시 읽어 대조한다. preview.intent 이후 중단되면 두 preview 경로 모두 차단된다.
 원본과 preview.raw는 변경하지 않는다.
 
+### 5. 고정 시드 시험 세트(sample-set)
+
+같은 LoRA의 그림체를 나중 학습본과 같은 조건으로 비교하기 위한 여러 장 생성이다. 세트마다
+별도 유료 승인이 필요하다. 세트 정의(트리거, 프롬프트 원문, 장별 고정 시드, 생성 조건, 요금
+상한)는 저장소의 `sample_sets.json`에만 두며 실행 중 입력받지 않는다. 첫 세트
+`v0001-people-1`은 인물 5장(시드 560101~560105), LoRA scale 1.0, 1024×1024 PNG, num_images 1,
+steps 28, guidance 2.5, acceleration regular, enable_prompt_expansion false, safety checker on이다.
+프롬프트는 `트리거, 원문` 형태로 보내며 트리거는 archive.receipt의 트리거와 같아야 한다.
+
+```bash
+sudo /usr/bin/python3 -IB manual.py sample-set --set v0001-people-1
+```
+
+저장 키는 `--reuse-key`를 덧붙인다. 계정/버킷 지문과 별도 유료 승인 코드 뒤 관리자가
+**실행 직전** 공식 요금 화면을 다시 보고 1장 USD와 세트 합계 USD를 입력한다. 1장이 정의와 코드의
+상한(0.03) 이하, 합계가 상한(0.15) 이하이고 `1장 × 장수`와 정확히 같아야 시작한다. 입력부터 첫 POST
+허가까지 120초, 마지막 POST 허가까지 300초를 넘기면 그 POST 전에 차단한다.
+
+- 첫 장 의도 기록 시 세트 의도(sample-SET.intent: 정의·가중치·데이터셋 해시, 대상, 단가·합계)를
+  남긴다. 이후 같은 세트는 결과와 무관하게 다시 제출하지 않는다.
+- 장마다 관리자가 의도(시드, 프롬프트 해시, 정의 해시, 가중치, 요금, attempts=1)를 직접 다시 만들어
+  작업자 값과 정확히 대조한 뒤 기록하고 POST를 허가한다. 접수 번호는 receipt로 남긴다.
+- fal 큐의 4xx 확정 거절은 그 장만 rejected(사유, HTTP)로 기록하고 재시도 없이 다음 장으로 간다.
+  시간 초과, 통신 실패, 2xx 뒤 접수 번호 없음 등 결과를 알 수 없으면 의도만 남기고 남은 장을 모두
+  제출하지 않는다. 이미 접수된 장은 같은 실행에서 결과를 받아 저장한 뒤 FAIL(1)로 끝난다.
+- 제출 뒤 같은 작업자에서 상태를 5초 간격으로 확인한다(최대 420초). 결과 원본은 **형식 검사 전에**
+  memfd로 넘겨 /var/lib/ggyaal-illustrator/samples/SET/NN.raw(root:root 0600, 디렉터리 0700)에 보관하고
+  원장 NN.raw(SHA-256, 크기, NSFW 표시)를 남긴다. 4절 형식 검사를 통과한 비공개 사본(caBX는
+  바이트 그대로, 텍스트·시간·ICC는 제외)을 조건부 저장하고 다시 읽어 대조한다.
+- 형식 검사에 실패한 장은 원본을 그대로 둔 채 invalid로 기록하고 다음 장을 계속 처리한다.
+  작업자는 시작 후 420초가 지나면 새 결과를 받지 않고, 480초가 지나면 저장 의도를 시작하지 않고
+  PENDING(2)으로 끝낸다(systemd 600초 제한 안에서 PUT·GET 완료). 이미 보관한 원본은 --collect가 이어 저장한다.
+- R2 비공개 경로: `ggyaal-illustrator/styles/first/v0001/samples/SET/01.png`~`05.png`와 `manifest.json`.
+  매니페스트에는 조건 전체, 장별 시드·전체 프롬프트·상태(stored·invalid·rejected·failed·unknown·not_submitted)·
+  접수 번호·원본/사본 해시, 가중치·데이터셋·정의 해시, 단가·합계를 관리자 원장에서 만들어 기록한다.
+- LoRA는 기존처럼 R2 adapter를 장마다 새 15분 서명 URL로 fal-ai/flux-2/lora POST 본문에만 넣는다.
+  키와 서명 URL은 원장·로컬 원본 기록·R2 사본·매니페스트·출력 어디에도 남기지 않는다. MN56은 추론하지 않는다.
+
+상태가 끝나지 않아 PENDING(2)이거나 결과 단계에서 FAIL(1)이면 POST 없이 결과 수집만 다시 한다.
+
+```bash
+sudo /usr/bin/python3 -IB manual.py sample-set --set v0001-people-1 --collect
+```
+
+`--collect`는 접수됐지만 저장되지 않은 장만 처리한다. 이미 보관한 원본은 크기·SHA-256을 대조한 뒤
+fal 요청 없이 그 원본으로 저장한다(형식 검사 수정본 병합 후 등). 저장 의도 뒤 receipt가 없으면
+(사본 PUT 유실) 세트 전체를 차단한다. 매니페스트가 기록되면 두 명령 모두 더 실행되지 않는다.
+X-Fal-Store-IO: 0이므로 결과는 완료 후 수 분 안에 받아야 한다.
+
 ### 중단과 보안 경계
 
 - PASS(0)만 다음 단계로 진행한다. archive 또는 preview의 PENDING(2)은 아직 처리 중이다.

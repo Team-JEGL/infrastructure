@@ -166,7 +166,8 @@ class Storage:
     def signed(self, name, data=None, share=False):
         from botocore.auth import S3SigV4Auth, S3SigV4QueryAuth
         from botocore.awsrequest import AWSRequest
-        require(re.fullmatch(r"dataset/24\.zip|adapter/model\.safetensors|adapter/config\.json|manifest/result\.json|preview/first\.png", name))
+        require(re.fullmatch(r"dataset/24\.zip|adapter/model\.safetensors|adapter/config\.json|manifest/result\.json|preview/first\.png"
+                             r"|samples/v0001-[a-z0-9]+(?:-[a-z0-9]+){0,4}/(?:0[1-9]\.png|manifest\.json)", name))
         put = data is not None
         require(not (share and put))
         req = AWSRequest(method="PUT" if put else "GET", url=self.base + name,

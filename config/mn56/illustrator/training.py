@@ -34,7 +34,9 @@ class Ledger:
     def path(name):
         require(name in ("train.second.intent", "train.third.intent", "train.accepted", "train-v2.accepted",
                          "preview.raw") or
-                re.fullmatch(r"(upload|train|train-v2|generate|archive|preview)\.(intent|receipt)", name))
+                re.fullmatch(r"(upload|train|train-v2|generate|archive|preview)\.(intent|receipt)", name) or
+                re.fullmatch(r"sample-v0001-[a-z0-9]+(?:-[a-z0-9]+){0,4}\.(?:intent|manifest\.(?:intent|receipt)|"
+                             r"0[1-9]\.(?:intent|receipt|rejected|failed|raw|invalid|store\.(?:intent|receipt)))", name))
         return admin.state_directory() / "ledger" / ("starlit-v0001-" + name)
 
     def record(self, name, value):
