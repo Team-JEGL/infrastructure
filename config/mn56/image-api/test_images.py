@@ -47,6 +47,20 @@ class ParseTests(unittest.TestCase):
             images.digest(template), images.digest(images.FreeRequest("모자"))
         )
 
+    def test_direct_construction_validates(self):
+        for build in (
+            lambda: images.FreeRequest("x", {"width": 4096, "height": 4096}),
+            lambda: images.FreeRequest("x", "huge"),
+            lambda: images.FreeRequest(" padded "),
+            lambda: images.FreeRequest("x" * 8001),
+            lambda: images.FreeRequest(3),
+            lambda: images.TemplateRequest("../x"),
+            lambda: images.TemplateRequest("T1", "a\x00b"),
+            lambda: images.TemplateRequest("T1", "x" * 2001),
+        ):
+            with self.assertRaises(images.Rejected):
+                build()
+
     def test_rejects(self):
         for body in (
             [],
@@ -87,6 +101,23 @@ class BlocklistTests(unittest.TestCase):
         for text in ("별빛 서고의 사서", "a child reading a book"):
             self.assertFalse(blocklist.blocks(text))
 
+    def test_review_evasions(self):
+        blocklist = images.Blocklist.load(HERE / "blocklist.example.json")
+        for text in (
+            "nu\u034fde",
+            "nu\ufe0fde",
+            "누\u034f드",
+            "nud\u0301e",
+            "chi\u034fld sexy",
+            "ㄴ ㅜ ㄷ ㅡ",
+            "ㄴ.ㅜ.ㄷ.ㅡ",
+            "ㄴ\u200bㅜ\u200bㄷ\u200bㅡ",
+            "NÜDE",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(blocklist.blocks(text))
+        self.assertFalse(blocklist.blocks("가나다 누리 드라마"))
+
     def test_invalid(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "b.json"
@@ -94,6 +125,11 @@ class BlocklistTests(unittest.TestCase):
                 {"terms": ["..."]},
                 {"combinations": [["one"]]},
                 {"terms": [], "extra": 1},
+                {"terms": "nude"},
+                {"terms": [1]},
+                {"combinations": ["ab"]},
+                {"combinations": [["a", 2]]},
+                {"version": 3},
             ):
                 path.write_text(json.dumps(data))
                 with self.subTest(data=data), self.assertRaises(ValueError):

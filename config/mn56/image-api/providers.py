@@ -11,6 +11,17 @@ from botocore.exceptions import ClientError
 MODEL = "fal-ai/flux-2/lora"
 QUEUE = "https://queue.fal.run/"
 TTL = 300
+# fal presets only. Each is at most 1 MP, so the per-job cost reservation holds.
+SIZES = frozenset(
+    (
+        "square_hd",
+        "square",
+        "portrait_4_3",
+        "portrait_16_9",
+        "landscape_4_3",
+        "landscape_16_9",
+    )
+)
 # D64 (user-approved): an R2 LoRA reaches fal only as a short presigned GET.
 LORA_TTL = 600
 LORA_KEY = re.compile(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.safetensors")
@@ -79,7 +90,12 @@ class Fal:
             return data if media else json.loads(data)
 
     def submit(self, plan):
-        if not self.ready() or type(plan.seed) is not int:
+        if (
+            not self.ready()
+            or type(plan.seed) is not int
+            or not isinstance(plan.image_size, str)
+            or plan.image_size not in SIZES
+        ):
             raise ValueError
         return self.read(
             QUEUE + self.model,
@@ -158,7 +174,7 @@ class R2:
                 raise ValueError
 
     def sign(self, path, ttl=TTL):
-        if not 0 < ttl <= 900:
+        if type(ttl) is not int or not 0 < ttl <= 900:
             raise ValueError
         return self.client.generate_presigned_url(
             "get_object", Params={"Bucket": self.bucket, "Key": path}, ExpiresIn=ttl

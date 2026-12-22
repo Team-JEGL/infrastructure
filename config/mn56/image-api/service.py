@@ -31,7 +31,7 @@ class Service:
         self.root = Path(root)
         self.fal, self.storage = fal, storage
         self.budget, self.cost = budget, cost
-        # None keeps new jobs closed (503); replays of stored jobs still work.
+        # None closes generate() entirely (503 model_unavailable).
         self.policy = policy
         with closing(self.connect()) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS jobs(
@@ -54,10 +54,21 @@ class Service:
         policy = self.policy
         if policy is None:
             return 503, {"error": "model_unavailable"}
+        # Entry points other than route() must still pass known callers and keys.
+        if (
+            caller not in self.tokens
+            or not isinstance(key, str)
+            or not IDENT.fullmatch(key)
+        ):
+            return 400, {}
+        try:
+            if policy.blocked(request):
+                raise images.Rejected("blocked")
+        except images.Rejected as exc:
+            if exc.code == "blocked":
+                print("blocked", caller, flush=True)
+            return 400, {"error": exc.code}
         digest = policy.digest(request)
-        if policy.blocked(request):
-            print("blocked", caller, flush=True)
-            return 400, {"error": "blocked"}
         with closing(self.connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -74,6 +85,8 @@ class Service:
                 try:
                     plan = policy.plan(request)
                 except images.Rejected as exc:
+                    if exc.code == "blocked":
+                        print("blocked", caller, flush=True)
                     return 400, {"error": exc.code}
                 used = db.execute("SELECT coalesce(sum(cost),0) FROM jobs").fetchone()[
                     0

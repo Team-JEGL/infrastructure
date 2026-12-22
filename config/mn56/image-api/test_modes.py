@@ -91,6 +91,60 @@ class ModeTests(unittest.TestCase):
         self.fal.submit.assert_not_called()
         self.fal.ready.assert_not_called()
 
+    def test_combined_template_prompt_blocked(self):
+        templates = {
+            "KID": images.Template(
+                "square_hd",
+                ("a child character portrait",),
+                {axis: (axis + "-a", axis + "-b") for axis in images.AXES},
+            )
+        }
+        app = self.app(
+            blocklist=images.Blocklist(("forbidden",), (("child", "sexy"),)),
+            templates=templates,
+        )
+        with redirect_stdout(io.StringIO()) as out:
+            code, body = request(
+                app, prompt=None, mode="template", template="KID", text="sexy outfit"
+            )
+        self.assertEqual((code, body), (400, {"error": "blocked"}))
+        self.assertNotIn("sexy", out.getvalue())
+        self.assertFalse(self.rows())
+        self.fal.submit.assert_not_called()
+
+    def test_direct_generate_invariants(self):
+        app = self.app()
+
+        class Fake:
+            mode = "free"
+            prompt = "x"
+
+            def __init__(self):
+                self.image_size = {"width": 4096, "height": 4096}
+
+            def user_text(self):
+                return "x"
+
+        for caller, key, req in (
+            ("backend", "k", Fake()),
+            ("backend", "k", "raw prompt"),
+            ("backend\nforged 200", "k", images.FreeRequest("x")),
+            ("nobody", "k", images.FreeRequest("x")),
+            ("backend", "bad key\n", images.FreeRequest("x")),
+            ("backend", None, images.FreeRequest("x")),
+        ):
+            with self.subTest(caller=caller, key=key):
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(app.generate(caller, key, req)[0], 400)
+                self.assertNotIn("forged", out.getvalue())
+        fal = Fal(ENV)
+        fal.http = Mock()
+        with self.assertRaises(ValueError):
+            fal.submit(images.Plan("x", {"width": 4096, "height": 4096}, 1))
+        fal.http.request.assert_not_called()
+        self.assertFalse(self.rows())
+        self.fal.submit.assert_not_called()
+
     def test_unknown_template(self):
         code, body = request(
             self.app(), prompt=None, mode="template", template="IMG-09"
@@ -227,7 +281,7 @@ class ModeTests(unittest.TestCase):
                 self.assertFalse(Fal(env, signer).ready())
         sign.assert_not_called()
         r2 = R2(ENV)
-        for ttl in (0, 901):
+        for ttl in (0, 901, 600.0, True):
             with self.assertRaises(ValueError):
                 r2.sign("adapter/model.safetensors", ttl)
         self.assertLessEqual(LORA_TTL, 900)

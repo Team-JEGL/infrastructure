@@ -17,21 +17,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from providers import MODEL
+from providers import MODEL, SIZES
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 TRIGGER = re.compile(r"[a-z0-9_]{1,64}")
-# fal presets only. Each is at most 1 MP, so the per-job cost reservation holds.
-SIZES = frozenset(
-    (
-        "square_hd",
-        "square",
-        "portrait_4_3",
-        "portrait_16_9",
-        "landscape_4_3",
-        "landscape_16_9",
-    )
-)
 AXES = ("viewpoint", "pose", "distance", "lighting")
 PROMPT_BYTES = 8000
 TEXT_BYTES = 2000
@@ -68,12 +57,22 @@ def _text(value, limit, *, required):
     return value
 
 
+# Requests validate themselves so callers that skip parse() (a future MCP
+# adapter, scripts) cannot construct one that breaks the size or text limits.
 @dataclass(frozen=True)
 class FreeRequest:
     prompt: str
     image_size: str = "square_hd"
 
     mode = "free"
+
+    def __post_init__(self):
+        if (
+            _text(self.prompt, PROMPT_BYTES, required=True) != self.prompt
+            or not isinstance(self.image_size, str)
+            or self.image_size not in SIZES
+        ):
+            raise Rejected("invalid")
 
     def user_text(self):
         return self.prompt
@@ -86,6 +85,14 @@ class TemplateRequest:
 
     mode = "template"
 
+    def __post_init__(self):
+        if (
+            not isinstance(self.template, str)
+            or not IDENT.fullmatch(self.template)
+            or _text(self.text, TEXT_BYTES, required=False) != self.text
+        ):
+            raise Rejected("invalid")
+
     def user_text(self):
         return self.text
 
@@ -96,16 +103,14 @@ def parse(body):
         raise Rejected("invalid")
     mode = body.get("mode", "free")
     if mode == "free" and set(body) <= {"mode", "prompt", "image_size"}:
-        size = body.get("image_size", "square_hd")
-        if not isinstance(size, str) or size not in SIZES:
-            raise Rejected("invalid")
-        return FreeRequest(_text(body.get("prompt"), PROMPT_BYTES, required=True), size)
+        return FreeRequest(
+            _text(body.get("prompt"), PROMPT_BYTES, required=True),
+            body.get("image_size", "square_hd"),
+        )
     if mode == "template" and set(body) <= {"mode", "template", "text"}:
-        template = body.get("template")
-        if not isinstance(template, str) or not IDENT.fullmatch(template):
-            raise Rejected("invalid")
         return TemplateRequest(
-            template, _text(body.get("text", ""), TEXT_BYTES, required=False)
+            body.get("template"),
+            _text(body.get("text", ""), TEXT_BYTES, required=False),
         )
     raise Rejected("invalid")
 
@@ -118,9 +123,15 @@ def digest(request):
 
 
 def normalize(text):
-    """Fold width, case, jamo and spacing tricks before term matching."""
-    folded = unicodedata.normalize("NFKC", text).casefold()
-    return "".join(c for c in folded if unicodedata.category(c)[0] in "LMN")
+    """Fold width, case, accents, jamo and spacing tricks before term matching.
+
+    NFKD splits compatibility forms and Hangul syllables into jamo; dropping
+    everything but letters and digits removes combining marks, variation
+    selectors and separators; NFC then recomposes jamo into syllables.
+    """
+    folded = unicodedata.normalize("NFKD", text).casefold()
+    kept = "".join(c for c in folded if unicodedata.category(c)[0] in "LN")
+    return unicodedata.normalize("NFC", kept)
 
 
 @dataclass(frozen=True)
@@ -131,12 +142,21 @@ class Blocklist:
     @classmethod
     def load(cls, path):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        if set(data) - {"version", "terms", "combinations"}:
+        terms, groups = data.get("terms", []), data.get("combinations", [])
+        if (
+            set(data) - {"version", "terms", "combinations"}
+            or not isinstance(data.get("version", ""), str)
+            or not isinstance(terms, list)
+            or not isinstance(groups, list)
+            or any(not isinstance(t, str) for t in terms)
+            or any(
+                not isinstance(g, list) or any(not isinstance(t, str) for t in g)
+                for g in groups
+            )
+        ):
             raise ValueError
-        terms = tuple(normalize(t) for t in data.get("terms", []))
-        combos = tuple(
-            tuple(normalize(t) for t in group) for group in data.get("combinations", [])
-        )
+        terms = tuple(normalize(t) for t in terms)
+        combos = tuple(tuple(normalize(t) for t in group) for group in groups)
         if any(not t for t in terms) or any(len(g) < 2 or not all(g) for g in combos):
             raise ValueError
         return cls(terms, combos)
@@ -247,6 +267,8 @@ class Policy:
     digest = staticmethod(digest)
 
     def blocked(self, request):
+        if type(request) not in (FreeRequest, TemplateRequest):
+            raise Rejected("invalid")
         return self.blocklist.blocks(request.user_text())
 
     def limits(self):
@@ -286,6 +308,9 @@ class Policy:
             "composition": composition,
         }
         prompt = ", ".join([self.trigger, *(p for p in parts if p)])
+        # Template conditions/picks + user text can form a blocked combination.
+        if self.blocklist.blocks(prompt):
+            raise Rejected("blocked")
         return Plan(prompt, size, seed, meta)
 
     @staticmethod
