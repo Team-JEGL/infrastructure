@@ -30,8 +30,8 @@ User의 칭호 소비자는 `USER_TITLE_AWARD_CONSUMER_ENABLED`(기본 `false`)�
 `scripts/kafka-acls.sh`는 선언을 `kafka-acls.sh` 인자로 출력하고, `--apply`를 주면 지정한 Kafka 컨테이너에 관리자 클라이언트 설정으로 적용합니다. 이미 있는 ACL을 다시 추가해도 바뀌지 않습니다.
 
 ```bash
-scripts/kafka-acls.sh                     # 적용할 ACL 확인
-scripts/kafka-acls.sh --apply --container <kafka 컨테이너> --bootstrap kafka:29092 \
+bash scripts/kafka-acls.sh                     # 적용할 ACL 확인
+bash scripts/kafka-acls.sh --apply --container <kafka 컨테이너> --bootstrap kafka:29092 \
   --command-config /etc/kafka/secrets/<관리자 클라이언트 설정>
 ```
 
@@ -60,7 +60,7 @@ User의 `DeadLetterPublishingRecoverer`는 실패한 레코드의 키와 값을 
 2. 대기 중인 레코드를 확인합니다. 아무것도 보내지 않습니다.
 
    ```bash
-   scripts/kafka-dlt-replay.sh --container <kafka 컨테이너> --bootstrap kafka:29092 \
+   bash scripts/kafka-dlt-replay.sh --container <kafka 컨테이너> --bootstrap kafka:29092 \
      --command-config <재처리 클라이언트 설정> --dlt title.award.events.user-service.dlt
    ```
 

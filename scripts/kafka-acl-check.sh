@@ -84,7 +84,7 @@ done
 for t in "$topic" "$dlt"; do
   kafka admin kafka-topics.sh --create --topic "$t" --partitions 3 --replication-factor 1 >/dev/null
 done
-scripts/kafka-acls.sh --apply --container "$name" --bootstrap localhost:9092 --command-config /tmp/admin.properties
+bash scripts/kafka-acls.sh --apply --container "$name" --bootstrap localhost:9092 --command-config /tmp/admin.properties
 
 failures=0
 pass() { printf 'PASS %s\n' "$1"; }
@@ -149,7 +149,7 @@ expect_read deny reward-service "$dlt" ops-dlt-replay "$record"
 
 echo "CASE DLT replay with scripts/kafka-dlt-replay.sh"
 replay() {
-  scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
+  bash scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
     --command-config /tmp/ops-dlt-replay.properties --dlt "$dlt" "$@"
 }
 before=$(total "$topic")
@@ -180,7 +180,7 @@ else
 fi
 expect_write deny ops-dlt-replay "$dlt" "$other"
 before=$(total "$topic")
-if ! scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
+if ! bash scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
   --command-config /tmp/notification-service.properties --dlt "$dlt" --execute >/dev/null 2>&1 &&
   (( $(total "$topic") == before )); then
   pass 'replay by another service principal fails and sends nothing'
