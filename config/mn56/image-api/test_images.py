@@ -118,6 +118,27 @@ class BlocklistTests(unittest.TestCase):
                 self.assertTrue(blocklist.blocks(text))
         self.assertFalse(blocklist.blocks("가나다 누리 드라마"))
 
+    def test_rereview_evasions(self):
+        blocklist = images.Blocklist.load(HERE / "blocklist.example.json")
+        for text in (
+            "누드 ㄳ",
+            "포르노 ㄳ",
+            "아동 섹시 ㄳ",
+            "어린이 \u11a8 섹시",
+            "섹시 \u11a8 아동",
+            "nu\u3164de",
+            "누\u3164드",
+            "chi\u3164ld sexy",
+            "nu\u115fde",
+            "누\uffa0드",
+            "nu\u1160de",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(blocklist.blocks(text))
+        for text in ("고언", "누득한 하늘", "별빛 서고의 사서 ㄳ"):
+            with self.subTest(text=text):
+                self.assertFalse(blocklist.blocks(text))
+
     def test_invalid(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "b.json"
@@ -130,9 +151,13 @@ class BlocklistTests(unittest.TestCase):
                 {"combinations": ["ab"]},
                 {"combinations": [["a", 2]]},
                 {"version": 3},
+                ["nude"],
             ):
                 path.write_text(json.dumps(data))
-                with self.subTest(data=data), self.assertRaises(ValueError):
+                with (
+                    self.subTest(data=data),
+                    self.assertRaises((ValueError, TypeError)),
+                ):
                     images.Blocklist.load(path)
 
 

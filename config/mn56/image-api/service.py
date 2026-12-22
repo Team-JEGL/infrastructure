@@ -56,7 +56,8 @@ class Service:
             return 503, {"error": "model_unavailable"}
         # Entry points other than route() must still pass known callers and keys.
         if (
-            caller not in self.tokens
+            not isinstance(caller, str)
+            or caller not in self.tokens
             or not isinstance(key, str)
             or not IDENT.fullmatch(key)
         ):

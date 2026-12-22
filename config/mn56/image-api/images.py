@@ -122,16 +122,35 @@ def digest(request):
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def normalize(text):
-    """Fold width, case, accents, jamo and spacing tricks before term matching.
+# Hangul fillers are invisible letters (Lo) and would survive an L/N filter.
+FILLERS = dict.fromkeys(map(ord, "\u115f\u1160\u3164\uffa0"))
 
-    NFKD splits compatibility forms and Hangul syllables into jamo; dropping
-    everything but letters and digits removes combining marks, variation
-    selectors and separators; NFC then recomposes jamo into syllables.
+
+def forms(text):
+    """Two folded views of text; a term matches if it appears in either.
+
+    Both start from NFKD + casefold with combining marks and Hangul fillers
+    removed. "kept" recomposes before dropping separators, so syllables stay
+    as typed ("누드 ㄳ" keeps "누드"). "joined" drops separators first, so
+    spaced jamo recompose ("ㄴ ㅜ ㄷ ㅡ" -> "누드").
     """
-    folded = unicodedata.normalize("NFKD", text).casefold()
-    kept = "".join(c for c in folded if unicodedata.category(c)[0] in "LN")
-    return unicodedata.normalize("NFC", kept)
+    base = "".join(
+        c
+        for c in unicodedata.normalize("NFKD", text).casefold().translate(FILLERS)
+        if unicodedata.category(c)[0] != "M"
+    )
+
+    def letters(value):
+        return "".join(c for c in value if unicodedata.category(c)[0] in "LN")
+
+    return (
+        letters(unicodedata.normalize("NFC", base)),
+        unicodedata.normalize("NFC", letters(base)),
+    )
+
+
+def normalize(text):
+    return forms(text)[0]
 
 
 @dataclass(frozen=True)
@@ -142,6 +161,8 @@ class Blocklist:
     @classmethod
     def load(cls, path):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TypeError
         terms, groups = data.get("terms", []), data.get("combinations", [])
         if (
             set(data) - {"version", "terms", "combinations"}
@@ -162,9 +183,13 @@ class Blocklist:
         return cls(terms, combos)
 
     def blocks(self, text):
-        flat = normalize(text)
-        return any(t in flat for t in self.terms) or any(
-            all(t in flat for t in group) for group in self.combinations
+        views = forms(text)
+
+        def found(term):
+            return any(term in view for view in views)
+
+        return any(map(found, self.terms)) or any(
+            all(map(found, group)) for group in self.combinations
         )
 
 
@@ -280,8 +305,10 @@ class Policy:
 
     def plan(self, request):
         """Choose seed and composition once per job; stored for every retry."""
+        if type(request) not in (FreeRequest, TemplateRequest):
+            raise Rejected("invalid")
         seed = secrets.randbelow(2**31)
-        if isinstance(request, TemplateRequest):
+        if type(request) is TemplateRequest:
             template = self.templates.get(request.template)
             if template is None:
                 raise Rejected("unknown_template")

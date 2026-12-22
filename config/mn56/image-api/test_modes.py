@@ -1,3 +1,4 @@
+import dataclasses
 import io
 import json
 import sqlite3
@@ -110,6 +111,20 @@ class ModeTests(unittest.TestCase):
             )
         self.assertEqual((code, body), (400, {"error": "blocked"}))
         self.assertNotIn("sexy", out.getvalue())
+        korean = self.app(
+            blocklist=images.Blocklist.load(
+                Path(__file__).with_name("blocklist.example.json")
+            ),
+            templates={
+                "KR": dataclasses.replace(
+                    templates["KID"], conditions=("아동 캐릭터 초상",)
+                )
+            },
+        )
+        code, body = request(
+            korean, prompt=None, mode="template", template="KR", text="섹시 \u11a8"
+        )
+        self.assertEqual((code, body), (400, {"error": "blocked"}))
         self.assertFalse(self.rows())
         self.fal.submit.assert_not_called()
 
@@ -133,6 +148,7 @@ class ModeTests(unittest.TestCase):
             ("nobody", "k", images.FreeRequest("x")),
             ("backend", "bad key\n", images.FreeRequest("x")),
             ("backend", None, images.FreeRequest("x")),
+            (["backend"], "k", images.FreeRequest("x")),
         ):
             with self.subTest(caller=caller, key=key):
                 with redirect_stdout(io.StringIO()) as out:

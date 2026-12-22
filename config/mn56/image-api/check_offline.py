@@ -36,6 +36,7 @@ REQUIRED = (
     "test_images.ParseTests.test_direct_construction_validates",
     "test_modes.ModeTests.test_combined_template_prompt_blocked",
     "test_modes.ModeTests.test_direct_generate_invariants",
+    "test_images.BlocklistTests.test_rereview_evasions",
     "test_preflight.PreflightTests.test_independent_status",
     "test_preflight.PreflightTests.test_no_config",
     "test_preflight.PreflightTests.test_no_leak",
@@ -132,8 +133,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 61 or len(set(REQUIRED)) != 61:
-        raise SystemExit("Expected 61 distinct baseline test IDs")
+    if len(REQUIRED) != 62 or len(set(REQUIRED)) != 62:
+        raise SystemExit("Expected 62 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)
