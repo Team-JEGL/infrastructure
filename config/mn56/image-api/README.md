@@ -75,7 +75,7 @@ Idempotency-Key: <stable-operation-id>
 - LoRA 출처는 둘 중 정확히 하나만 설정한다. 둘 다 있거나 둘 다 없으면 새 생성은 503이다.
   - IMAGE_LORA_R2_KEY(현재 ggyaal-illustrator/styles/first/v0001/adapter/model.safetensors): 제출 직전 그 한 번을 위해 600초(상한 900초) R2 서명 GET URL을 만들어 fal의 loras.path로만 넘긴다(사용자 승인). 이 URL은 로그, 응답, DB, PNG·R2 메타데이터, 오류 메시지에 남기지 않으며 Fal 객체에도 보관하지 않는다. 같은 키 재시도는 재제출하지 않으므로 다시 서명하지 않는다. R2 토큰은 이 객체와 illustrations/에 대한 GET·HEAD·PUT 범위만 필요하다.
   - IMAGE_LORA: 쿼리·사용자 정보·포트가 없는 https://*.fal.media URL(fal 학습 결과 URL)만 허용한다.
-- **LoRA R2 키 만드는 법:** illustrator가 가중치를 `styles.prefix(<버전>)` 아래에 저장하므로 키는 `ggyaal-illustrator/styles/first/<스타일 버전>/adapter/model.safetensors`다. v0001은 `ggyaal-illustrator/styles/first/v0001/adapter/model.safetensors`, v0002는 `ggyaal-illustrator/styles/first/v0002/adapter/model.safetensors`다. 접두어 없는 `adapter/model.safetensors`는 버킷에 없는 키라 HEAD가 404이고, 모든 생성이 fal에서 실패한다. 버전을 바꿀 때는 IMAGE_LORA_R2_KEY와 IMAGE_LORA_VERSION을 같은 버전으로 함께 바꾸고, 재시작 전에 preflight의 lora_object가 present인지 확인한다.
+- **LoRA R2 키 만드는 법:** illustrator가 가중치를 `styles.prefix(<버전>)` 아래에 저장하므로 키는 `ggyaal-illustrator/styles/first/<스타일 버전>/adapter/model.safetensors`다. v0001은 `ggyaal-illustrator/styles/first/v0001/adapter/model.safetensors`, v0002는 `ggyaal-illustrator/styles/first/v0002/adapter/model.safetensors`다. 접두어 없는 `adapter/model.safetensors`는 버킷에 없는 키다. preflight의 HEAD는 404(lora_object not_found)이고, 서비스는 HEAD 없이 서명만 하므로 fal이 가중치를 받아오는 단계에서 모든 생성이 실패한다. 버전을 바꿀 때는 IMAGE_LORA_R2_KEY와 IMAGE_LORA_VERSION을 같은 버전으로 함께 바꾸고, 재시작 전에 preflight의 lora_object가 present인지 확인한다.
 - preflight도 IMAGE_LORA_R2_KEY로 해당 객체를 HEAD만 한다. service.env에 fal.media URL을 쓰는 경우 IMAGE_LORA_R2_KEY는 점검 전용 환경에만 둔다.
 - 그림체 ID(IMAGE_STYLE_ID), LoRA 버전(IMAGE_LORA_VERSION), 트리거 단어(IMAGE_LORA_TRIGGER, 현재 ggyaal_starlit)는 설정값이다. 하나라도 없으면 새 생성은 503 model_unavailable이다.
 - fal 키는 서버 환경 파일에만 있고 응답·로그에 나오지 않는다.
@@ -104,7 +104,7 @@ trial.py의 BaseTrial은 fal-ai/flux-2(LoRA 없는 기본 모델)를 호출한�
 
 ## 롤백
 
-- **즉시 차단:** service.env의 IMAGE_DAILY_PER_CALLER와 IMAGE_DAILY_TOTAL을 0/0으로 바꾸고 `systemctl restart mn56-image`한다. 새 작업은 모두 429 daily_limit이 되어 fal 제출이 없다. 같은 키 재시도는 새 작업이 아니므로 진행 중 작업의 조회와 URL 재발급은 계속 동작해 이미 청구된 작업을 정리할 수 있다.
+- **즉시 차단:** service.env의 IMAGE_DAILY_PER_CALLER와 IMAGE_DAILY_TOTAL을 0/0으로 바꾸고 `systemctl restart mn56-image`한다. 새 작업은 fal 제출 전에 거부된다(보통 429 daily_limit, 그보다 먼저 판정되는 400·403·503일 수도 있다). 같은 키 재시도는 새 작업이 아니므로 진행 중 작업의 조회와 URL 재발급은 계속 동작해 이미 청구된 작업을 정리할 수 있다.
 - **완전 제거:** `systemctl disable --now mn56-image`로 중지한 뒤 유닛 파일을 지우고 `systemctl daemon-reload`한다. `/opt/mn56-image` 링크와 `/opt/.mn56-image-<sha>` 디렉터리를 지운다. /etc/mn56-image의 처리는 관리자가 정한다.
 - **jobs.db는 지우지 않는다.** 롤백과 제거 모두 상태 디렉터리(/var/lib/private/mn56-image)를 그대로 둔다. jobs.db는 예산 원장, 멱등 키, fal 요청 ID 기록이라 지우거나 과거 백업으로 되돌리면 같은 작업이 다시 제출되어 중복 청구가 날 수 있다.
 
