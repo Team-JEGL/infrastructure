@@ -48,6 +48,7 @@ kafka() { # TOOL ARGS...: run a Kafka CLI inside the container with the client c
 }
 
 work=$(umask 077 && mktemp -d)
+null_token="NULL-$(cat /proc/sys/kernel/random/uuid)"
 trap 'rm -rf -- "$work"' EXIT
 
 # topic:partition:offset lines for the earliest (-2) and latest (-1) offsets.
@@ -77,6 +78,7 @@ while IFS=: read -r _ partition last; do
   kafka kafka-console-consumer.sh --topic "$dlt" --partition "$partition" --offset "$start" \
     --max-messages "$count" --timeout-ms 30000 \
     --formatter-property print.key=true --formatter-property key.separator=$'\t' \
+    --formatter-property "null.literal=$null_token" \
     >"$work/part" 2>"$work/part.err" || true
   read_count=$(wc -l <"$work/part")
   if (( read_count != count )); then
@@ -85,8 +87,11 @@ while IFS=: read -r _ partition last; do
     exit 1
   fi
   # A key is required (the consumer validates key == awardId); values are single-line JSON.
-  if awk -F'\t' 'NF < 2 || $1 == "" || $1 == "null" || $2 == "" { bad = 1 } END { exit !bad }' "$work/part"; then
-    printf 'Partition %s has a record without a key or value; nothing was sent.\n' "$partition" >&2
+  # The formatter prints a null key or value as the per-run random token, never as "null",
+  # so a null is told apart from a record whose bytes are the text "null".
+  if awk -F'\t' -v nul="$null_token" \
+    'NF < 2 || $1 == "" || $1 == nul || $2 == "" || $2 == nul { bad = 1 } END { exit !bad }' "$work/part"; then
+    printf 'Partition %s has a record with a null or empty key or value; nothing was sent.\n' "$partition" >&2
     exit 1
   fi
   printf 'PARTITION %s offsets=%s..%s pending=%s keys=%s\n' "$partition" "$start" "$((last - 1))" "$count" \
@@ -104,9 +109,11 @@ if (( total > 0 )); then
     --reader-property parse.key=true --reader-property key.separator=$'\t' \
     --producer-property acks=all --producer-property max.block.ms=15000 \
     --producer-property delivery.timeout.ms=30000 --producer-property request.timeout.ms=15000 \
-    <"$work/records" >"$work/produce.out" 2>&1 || true
-  if grep -Eq 'ERROR|Exception' "$work/produce.out"; then
+    <"$work/records" >"$work/produce.out" 2>&1 && produce_status=0 || produce_status=$?
+  # A non-zero exit (timeout, docker exec, the producer) or a logged send error is a failure.
+  if (( produce_status != 0 )) || grep -Eq 'ERROR|Exception' "$work/produce.out"; then
     cat "$work/produce.out" >&2
+    printf 'Producer exit status %s.\n' "$produce_status" >&2
     printf 'Sending to %s failed; DLT offsets were not committed. Re-run after the cause is fixed (records already sent will be sent again).\n' "$source_topic" >&2
     exit 1
   fi

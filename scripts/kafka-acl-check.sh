@@ -28,7 +28,7 @@ jq -e --arg t "$topic" --arg d "$dlt" --arg g "$group" '
   any(.topics[]; .name == $t and any(.consumers[]; .service == "user-service" and .group == $g and .deadLetter == $id))
 ' config/kafka/topic-contracts.json >/dev/null || { echo "FAIL contract: $topic/$group/$dlt not declared" >&2; exit 1; }
 
-users=(admin reward-service user-service notification-service ops-dlt-replay)
+users=(admin reward-service user-service notification-service ops-dlt-replay replay-no-write)
 declare -A password
 jaas="org.apache.kafka.common.security.plain.PlainLoginModule required"
 for user in "${users[@]}"; do
@@ -186,6 +186,61 @@ if ! bash scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:
   pass 'replay by another service principal fails and sends nothing'
 else
   fail 'replay by another service principal was not refused'
+fi
+
+echo 'CASE replay send failures leave the DLT offsets uncommitted'
+pending() { # number of records the replay group still has to send
+  replay | sed -nE 's/^DRY-RUN .* pending=([0-9]+) .*/\1/p'
+}
+second="$(cat /proc/sys/kernel/random/uuid)"
+second_record="$second"$'\t'"{\"type\":\"title.award.granted.v1\",\"data\":{\"awardId\":\"$second\"}}"
+expect_write allow user-service "$dlt" "$second_record"
+# A docker shim that makes only the producer's docker exec fail, silently and with status 1.
+mkdir "$work/shim"
+# shellcheck disable=SC2016 # The shim body is literal.
+printf '#!/usr/bin/env bash\nfor a; do [[ $a == */kafka-console-producer.sh ]] && { cat >/dev/null; exit 1; }; done\nexec %q "$@"\n' \
+  "$(command -v docker)" >"$work/shim/docker"
+chmod 700 "$work/shim/docker"
+before=$(total "$topic")
+if ! PATH="$work/shim:$PATH" replay --execute >/dev/null 2>&1 &&
+  (( $(total "$topic") == before )) && [[ $(pending) == 1 ]]; then
+  pass 'producer exit status 1 without output fails the replay and keeps the record pending'
+else
+  fail 'producer exit status was ignored'
+fi
+# A principal that may read the DLT but not write the source topic: the send itself is refused.
+for acl in "--topic $dlt" "--group ops-dlt-replay"; do
+  # shellcheck disable=SC2086 # acl holds a flag and a name.
+  kafka admin kafka-acls.sh --add --allow-principal User:replay-no-write --operation Read $acl >/dev/null
+done
+if ! bash scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
+  --command-config /tmp/replay-no-write.properties --dlt "$dlt" --execute >/dev/null 2>&1 &&
+  (( $(total "$topic") == before )) && [[ $(pending) == 1 ]]; then
+  pass 'refused send fails the replay and keeps the record pending'
+else
+  fail 'refused send was not reported as a failure'
+fi
+if out=$(replay --execute) && grep -q 'records=1 ' <<<"$out" && (( $(total "$topic") == before + 1 )) &&
+  [[ $(pending) == 0 ]]; then
+  pass 'the pending record is sent once the cause is fixed'
+else
+  fail "retry after failure: ${out:-}"
+fi
+
+echo 'CASE null values are refused'
+marker="MARKER-$(cat /proc/sys/kernel/random/uuid)"
+printf '%s\t%s\n' "$(cat /proc/sys/kernel/random/uuid)" "$marker" |
+  kafka user-service kafka-console-producer.sh --topic "$dlt" \
+    --reader-property parse.key=true --reader-property key.separator=$'\t' \
+    --reader-property "null.marker=$marker" --producer-property acks=all >/dev/null 2>&1
+null_check=$(kafka admin kafka-console-consumer.sh --topic "$dlt" --from-beginning --max-messages 3 --timeout-ms 20000 \
+  --formatter-property print.value=true --formatter-property null.literal=IS-NULL 2>/dev/null || true)
+before=$(total "$topic")
+if grep -qx 'IS-NULL' <<<"$null_check" &&
+  ! replay >/dev/null 2>&1 && ! replay --execute >/dev/null 2>&1 && (( $(total "$topic") == before )); then
+  pass 'a DLT record with a null value stops the replay before anything is sent'
+else
+  fail 'null value was not refused'
 fi
 
 if (( failures )); then
