@@ -624,6 +624,24 @@ class Manual(unittest.TestCase):
         self.assertFalse(manual.Ledger.path("preview.raw").exists())
         self.assertFalse((self.previews / "first.raw").exists())
 
+    def test_preview_intent_schema(self):
+        self.generated()
+        record = manual.RemoteLedger.record
+        for bad in (dict(raw=manual.digest(self.image)), "x",
+                    dict(raw=manual.digest(self.image), stored="not-a-hash"),
+                    dict(raw=manual.digest(self.image), stored="0"*64, extra="1")):
+            def forged(ledger, name, value, bad=bad):
+                return record(ledger, name, bad if name == "preview.intent" else value)
+            with self.subTest(bad=bad), patch("manual.RemoteLedger.record", forged), \
+                    self.assertRaises((ValueError, TypeError)):
+                manual.main(["preview"])
+            self.assertFalse(manual.Ledger.path("preview.intent").exists())
+            self.assertTrue(manual.Ledger.path("preview.raw").exists())
+            # Test-only reset so each forged intent reaches the administrator check.
+            manual.Ledger.path("preview.raw").unlink()
+            (self.previews / "first.raw").unlink()
+        self.assertFalse(any(k.endswith("preview/first.png") for k in self.objects))
+
     def test_generate_requires_private_preview_folder(self):
         self.rescue_fixture()
         manual.main(["archive", "--rescue"])

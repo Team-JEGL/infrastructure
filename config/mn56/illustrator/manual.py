@@ -297,6 +297,8 @@ def serve(peer, unit, identity, options, values, files):
                                      weights=archive["weights"], endpoint=GENERATE,
                                      steps=GENERATION_STEPS, seed=SEED, attempts=1))
             if action == "preview":
+                require(type(intent) is dict and set(intent) == {"raw", "stored"})
+                require(all(type(v) is str and re.fullmatch("[0-9a-f]{64}", v) for v in intent.values()))
                 require(intent["raw"] == ledger.read("preview.raw")["sha256"])
             if "rescue_hashes" in options:
                 require([intent["weights"], intent["source_config"]] == options["rescue_hashes"])
@@ -360,9 +362,10 @@ def keep(peer, ledger, state, check):
         kind, sha, size = check(json.loads(data))
         require(kind == "raw" and len(fds) == 1 and type(size) is int and 0 < size <= RAW_LIMIT)
         fd, = fds
+        # Seals first: only then is the size observed by fstat final.
+        require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) & SEALS == SEALS)
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_size == size)
-        require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) & SEALS == SEALS)
         chunks, offset = [], 0
         while offset < size:
             piece = os.pread(fd, min(1 << 20, size - offset), offset)

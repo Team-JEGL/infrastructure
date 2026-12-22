@@ -327,6 +327,8 @@ class PreviewChunks(unittest.TestCase):
             "bad CRC": self.png(self.srgb[:-1] + b"\x00"),
             "before IHDR": b"\x89PNG\r\n\x1a\n" + self.srgb + self.png()[8:],
             "after IEND": self.png() + self.text,
+            "short tIME": self.png(chunk(b"tIME", bytes(6))),
+            "too many chunks": self.png(chunk(b"tEXt", b"k\x00") * 4096),
         }
         for name, data in cases.items():
             with self.subTest(name), self.assertRaises((ValueError, struct.error)):

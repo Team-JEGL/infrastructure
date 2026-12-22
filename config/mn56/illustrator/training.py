@@ -62,6 +62,11 @@ def preview_folder():
     admin.trusted(PREVIEWS.parent.lstat(), stat.S_IFDIR | 0o700)
     if not os.path.lexists(PREVIEWS):
         PREVIEWS.mkdir(mode=0o700)
+        fd = os.open(PREVIEWS.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     admin.trusted(PREVIEWS.lstat(), stat.S_IFDIR | 0o700)
     return PREVIEWS
 
@@ -71,6 +76,7 @@ def preview_folder():
 # chunks are still rejected. Fixed-size colour and density chunks are kept in the
 # stored copy; text, time and ICC data may carry prompts or URLs and are dropped.
 KEPT = {b"sRGB": 1, b"gAMA": 4, b"cHRM": 32, b"pHYs": 9}
+LENGTHS = KEPT | {b"tIME": 7}
 DROPPED = {b"tEXt", b"zTXt", b"iTXt", b"tIME", b"iCCP"}
 # 5.6 ordering: colour space and pHYs precede IDAT. These appear at most once.
 BEFORE_IDAT = {b"sRGB", b"gAMA", b"cHRM", b"pHYs", b"iCCP"}
@@ -81,11 +87,13 @@ def check_preview(data):
     """Validate the PNG and return the copy to store, without metadata chunks."""
     # Encoders commonly split PNG scanlines across multiple IDAT chunks.
     require(data[:8] == b"\x89PNG\r\n\x1a\n")
-    pos, blocks, idat, kept, seen = 8, [], [], [], set()
+    pos, blocks, idat, kept, seen, count = 8, [], [], [], set(), 0
     while pos < len(data):
         length, kind = struct.unpack_from(">I4s", data, pos)
         end = pos + 8 + length
-        require(end + 4 <= len(data) and len(seen) + len(blocks) + len(kept) < 4096)
+        # Count every chunk, including repeatable text chunks.
+        count += 1
+        require(end + 4 <= len(data) and count <= 4096)
         require(zlib.crc32(data[pos+4:end]) == struct.unpack_from(">I", data, end)[0])
         whole, body = data[pos:end+4], data[pos+8:end]
         if kind == b"IHDR":
@@ -107,8 +115,8 @@ def check_preview(data):
             require(pos >= 33 and (kind in KEPT or kind in DROPPED))
             require(kind not in SINGLE or kind not in seen)
             require(kind not in BEFORE_IDAT or not blocks)
+            require(kind not in LENGTHS or length == LENGTHS[kind])
             if kind in KEPT:
-                require(length == KEPT[kind])
                 require(kind != b"sRGB" or body[0] <= 3)
                 require(kind != b"pHYs" or body[8] <= 1)
                 kept.append(whole)
