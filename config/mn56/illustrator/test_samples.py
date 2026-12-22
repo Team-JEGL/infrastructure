@@ -61,7 +61,7 @@ class Definition(unittest.TestCase):
             change(definition)
             with self.subTest(), self.assertRaises(ValueError):
                 samples.validate(SET, definition)
-        for name in ("v0002-people-1", "people-1", "v0001-People", "v0001-a/b"):
+        for name in ("v0002-people-1", "v0003-people-1", "people-1", "v0001-People", "v0001-a/b"):
             with self.assertRaises(ValueError):
                 samples.validate(name, base)
 

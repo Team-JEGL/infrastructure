@@ -12,16 +12,19 @@ from time import monotonic, sleep
 import struct
 import zlib
 
+import styles
 from starlit import digest, require
 from training import RAW_LIMIT, check_preview
-from transfer import GENERATE, PREFIX, Pending, progress
+from transfer import GENERATE, Pending, progress
 
 DEFINITIONS = Path(__file__).resolve().parent / "sample_sets.json"
-SET_ID = r"v0001-[a-z0-9]+(?:-[a-z0-9]+){0,4}"
+# The set id starts with the LoRA version it samples (v0001-people-1, v0002-people-1).
+SET_ID = "(?:" + "|".join(styles.VERSIONS) + r")-[a-z0-9]+(?:-[a-z0-9]+){0,4}"
 IMAGE_ID = r"0[1-9]"
 # Hard caps independent of the configuration file: USD 0.03 per image, 0.15 per set.
 UNIT_LIMIT = Decimal("0.03")
 TOTAL_LIMIT = Decimal("0.15")
+# v0001 style. Each set must name the style of its own version (styles.style()).
 STYLE = "styles/first/v0001"
 CONDITIONS = {
     "lora_scale": float, "width": int, "height": int, "output_format": str, "num_images": int,
@@ -48,9 +51,11 @@ def price(text):
 
 def validate(set_id, definition):
     require(type(set_id) is str and len(set_id) <= 40 and re.fullmatch(SET_ID, set_id))
+    # A set runs only under the selected version: its ledger names, folder and R2 prefix.
+    require(set_id.split("-")[0] == styles.version())
     require(type(definition) is dict and set(definition) == {
         "style", "trigger", "endpoint", "conditions", "price_limit_usd", "images"})
-    require(definition["style"] == STYLE and definition["endpoint"] == GENERATE)
+    require(definition["style"] == styles.style() and definition["endpoint"] == GENERATE)
     require(type(definition["trigger"]) is str
             and re.fullmatch(r"[\w-]{1,64}", definition["trigger"], re.ASCII))
     conditions = definition["conditions"]
@@ -99,7 +104,7 @@ def full_prompt(definition, image):
 
 
 def name(set_id, image=None, kind="intent"):
-    require(re.fullmatch(SET_ID, set_id))
+    require(re.fullmatch(SET_ID, set_id) and set_id.split("-")[0] == styles.version())
     if image is None:
         require(kind in ("intent", "manifest.intent", "manifest.receipt"))
         return f"sample-{set_id}.{kind}"
@@ -109,7 +114,7 @@ def name(set_id, image=None, kind="intent"):
 
 
 def key(set_id, image=None):
-    # R2 object under PREFIX = ggyaal-illustrator/styles/first/v0001/.
+    # R2 object under styles.prefix(), e.g. ggyaal-illustrator/styles/first/v0001/.
     return f"samples/{set_id}/" + (f"{image}.png" if image else "manifest.json")
 
 
@@ -154,7 +159,7 @@ def manifest(set_id, definition, records):
         receipt, stored = get("receipt"), get("store.receipt")
         if receipt is not None and stored is not None:
             raw = get("raw")
-            item.update(status="stored", request_id=receipt, key=PREFIX + key(set_id, image["id"]),
+            item.update(status="stored", request_id=receipt, key=styles.prefix() + key(set_id, image["id"]),
                         raw_sha256=stored["raw"], stored_sha256=stored["stored"],
                         nsfw_flagged=raw["nsfw"])
         elif receipt is not None and get("invalid") is not None:
@@ -171,12 +176,12 @@ def manifest(set_id, definition, records):
         else:
             item.update(status="not_submitted")
         images.append(item)
-    return dict(set=set_id, style=STYLE, endpoint=GENERATE, trigger=definition["trigger"],
+    return dict(set=set_id, style=styles.style(), endpoint=GENERATE, trigger=definition["trigger"],
                 definition_sha256=started["definition"], weights_sha256=started["weights"],
                 dataset_sha256=started["dataset"], conditions=definition["conditions"],
                 pricing=dict(unit_usd=started["unit_usd"], total_usd=started["total_usd"],
                              limit=definition["price_limit_usd"]),
-                prefix=PREFIX + f"samples/{set_id}/", images=images)
+                prefix=styles.prefix() + f"samples/{set_id}/", images=images)
 
 
 def encode(document):
