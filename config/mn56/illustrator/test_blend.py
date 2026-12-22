@@ -298,6 +298,14 @@ class BlendSet(test_samples.SampleSet):
         self.assertEqual(len(self.posts), 10)
         self.assertEqual([item["scale"] for item in self.posts[-1][1]["loras"]], [1.0, 0.3])
 
+    def test_changed_scales_never_reopen_a_set(self):
+        self.run_set()
+        definitions = json.loads(samples.DEFINITIONS.read_bytes())
+        definitions[self.SET]["loras"][1]["scale"] = 0.5
+        samples.DEFINITIONS.write_text(json.dumps(definitions))
+        self.assert_blocked()
+        self.assertEqual(len(self.posts), 5)
+
     def test_style_version_refused(self):
         for version in ("v0001", "v0002", "blend"):
             with self.subTest(version=version), self.assertRaises(ValueError):

@@ -629,6 +629,11 @@ def sample_operator(set_id, *, reuse=False, collect=False):
     if blend:
         # The ledger names of a blend carry its versions and scales (starlit-blend-v0001s080-...).
         styles.select(styles.BLEND, samples.tag(definition))
+        # A set id runs under one combination only: editing its scales never reopens it.
+        for path in (admin.state_directory() / "ledger").iterdir():
+            require(not (path.name.startswith(f"starlit-{styles.BLEND}-")
+                         and f"-sample-{set_id}." in path.name
+                         and not path.name.startswith(styles.ledger_prefix())))
     ledger = Ledger()
     count = len(definition["images"])
     if blend:
@@ -920,6 +925,8 @@ def serve_samples(peer, unit, identity, options, values, files):
 
 
 def sample_work(peer, options, storage, queue):
+    blend = samples.blended(options["definition"])
+    require(options.get("combination") == (samples.tag(options["definition"]) if blend else None))
     plan = options["plan"] if options["mode"] == "collect" else []
     kept = {}
     expected = [item for item in plan if item["raw"] is not None]
