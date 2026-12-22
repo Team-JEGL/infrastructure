@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Kafka ACL declaration for brokers with StandardAuthorizer and allow.everyone.if.no.acl.found=false. Every entry is a literal ALLOW; anything not listed is denied.",
+  "scope": [
+    "title.award.events"
+  ],
+  "principals": {
+    "reward-service": "User:reward-service",
+    "user-service": "User:user-service",
+    "ops-dlt-replay": "User:ops-dlt-replay"
+  },
+  "acls": [
+    {
+      "principal": "reward-service",
+      "resourceType": "topic",
+      "name": "title.award.events",
+      "operations": ["Write"],
+      "reason": "Reward outbox relay publishes title.award.granted.v1."
+    },
+    {
+      "principal": "user-service",
+      "resourceType": "topic",
+      "name": "title.award.events",
+      "operations": ["Read"],
+      "reason": "User title ownership read model."
+    },
+    {
+      "principal": "user-service",
+      "resourceType": "group",
+      "name": "user-service-title",
+      "operations": ["Read"],
+      "reason": "Consumer group of the title ownership listener."
+    },
+    {
+      "principal": "user-service",
+      "resourceType": "topic",
+      "name": "title.award.events.user-service.dlt",
+      "operations": ["Write"],
+      "reason": "DeadLetterPublishingRecoverer of the title listener."
+    },
+    {
+      "principal": "ops-dlt-replay",
+      "resourceType": "topic",
+      "name": "title.award.events.user-service.dlt",
+      "operations": ["Read"],
+      "reason": "scripts/kafka-dlt-replay.sh reads dead letters."
+    },
+    {
+      "principal": "ops-dlt-replay",
+      "resourceType": "group",
+      "name": "ops-dlt-replay",
+      "operations": ["Read"],
+      "reason": "scripts/kafka-dlt-replay.sh records the replayed DLT offsets."
+    },
+    {
+      "principal": "ops-dlt-replay",
+      "resourceType": "topic",
+      "name": "title.award.events",
+      "operations": ["Write"],
+      "reason": "scripts/kafka-dlt-replay.sh sends dead letters back to the source topic."
+    }
+  ]
+}

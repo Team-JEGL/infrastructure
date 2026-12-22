@@ -22,4 +22,6 @@ D-V3-05의 소비자 그룹별 패턴을 적용하면 User 예시는 `auth.accou
 
 Community 입력 토픽에도 D-V3-05의 `<topic>.<consumer-group>.dlt` 패턴을 적용한다. 토픽별 형태는 `community.space.events.<consumer-group>.dlt`, `community.membership.events.<consumer-group>.dlt`, `community.policy.events.<consumer-group>.dlt`다. 실제 소비자 그룹을 정할 때 구체적인 DLT 이름을 선언한다.
 
+`title.award.events`의 User 소비 그룹은 `user-service-title`, DLT는 기존 User 규칙에 따라 `title.award.events.user-service.dlt`다. DLT의 `declared`는 인프라 선언만 있고 User 코드(`ProfileKafka.kt`)의 DLT 라우팅은 아직 확인되지 않았다는 뜻이다. 이 토픽은 처음으로 [ACL 선언](../config/kafka/acls.json)과 [DLT 재처리 도구](../scripts/kafka-dlt-replay.sh)를 갖는다. 토픽의 `relay` 값은 Reward 릴레이를 켜기 전에 [런북](title-award-events.md)의 권한·재처리 확인이 필요하다는 뜻이다.
+
 이 목록은 선언 전용이다. 브로커 자동 생성은 현재 Compose 구성에서 꺼져 있다. 토픽을 프로비저닝하는 후속 작업은 환경별 이름, 파티션 수, 복제 계수, 보존 정책과 ACL을 확인한 뒤 별도로 진행한다.

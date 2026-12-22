@@ -127,6 +127,8 @@ bash scripts/postgres-provision.sh /path/to/protected/secrets \
 
 Kafka 서비스 계약 인계는 [Topic·DLT 선언 문서](docs/topic-contracts.md)를 참고합니다.
 
+칭호 지급 이벤트(`title.award.events`)의 소비 그룹, DLT, ACL과 재처리 절차는 [칭호 이벤트 런북](docs/title-award-events.md)에 있습니다. Reward의 칭호 릴레이는 런북의 권한 확인과 DLT 재처리 확인이 끝난 뒤에만 켭니다.
+
 Local과 Development는 `compose.data.yaml`을 사용하고, Production은 `compose.data.production.yaml`을 추가합니다. 데이터 스택에는 `platform-data-local`처럼 Kafka와 별도의 프로젝트 이름을 사용합니다. Kafka는 기존 Compose 파일과 기동 명령을 사용하며 PostgreSQL·Redis 비밀 파일 없이 시작할 수 있습니다.
 
 데이터 서비스에는 호스트 포트 매핑이 없습니다. 같은 Docker 호스트의 승인된 서비스는 `<데이터 프로젝트 이름>_data`를 외부 네트워크로 선언해 `postgres:5432`, `redis:6379`에 연결합니다. 데이터 네트워크는 `internal: true`입니다.

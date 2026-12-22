@@ -119,8 +119,16 @@
       "eventTypes": [
         "title.award.granted.v1"
       ],
-      "consumers": [],
+      "consumers": [
+        {
+          "service": "user-service",
+          "group": "user-service-title",
+          "deadLetter": "user-title"
+        }
+      ],
       "decision": "D-V41-45",
+      "relay": "blocked-until-acl-and-replay-verified",
+      "runbook": "docs/title-award-events.md",
       "envelope": {
         "source": "/reward-service",
         "dataschema": "urn:team-jegl:contracts:reward-service:event:title.award.granted.v1",
@@ -431,6 +439,11 @@
       "id": "user-badge",
       "status": "hardcoded",
       "name": "badge.award.events.user-service.dlt"
+    },
+    {
+      "id": "user-title",
+      "status": "declared",
+      "name": "title.award.events.user-service.dlt"
     }
   ],
   "proposedDeadLetterNaming": {
