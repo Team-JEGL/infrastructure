@@ -24,6 +24,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import admin
+import training
 from starlit import LIMIT, digest, require
 from training import (CHECKS, CONFIG_FILE, DATA, GENERATION_LIMIT, GENERATION_STEPS, MODEL,
                       RAW_LIMIT, RAW_NAME, SEED, Ledger, Run, preview_folder)
@@ -31,6 +32,8 @@ from transfer import GENERATE, MAX_MODEL, TRAIN, TRAIN_V2, Pending, Queue, Stora
 
 ACTIONS = ("upload", "train", "train-v2", "archive", "generate", "preview")
 REUSABLE = ("upload", "train", "train-v2", "archive", "preview")
+LOCAL = (["preview", "--local"], ["preview", "--local", "--reuse-key"],
+         ["preview", "--reuse-key", "--local"])
 APPROVED = (["generate", "--generation-approved"], ["generate", "--generation-approved", "--reuse-key"],
             ["generate", "--reuse-key", "--generation-approved"])
 SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
@@ -99,6 +102,28 @@ def rescue_inputs(stack, options):
     return files
 
 
+def local_inputs(stack, options):
+    # Only the root-only original kept by an earlier preview, never a fal download.
+    admin.trusted(training.PREVIEWS.parent.lstat(), stat.S_IFDIR | 0o700)
+    admin.trusted(training.PREVIEWS.lstat(), stat.S_IFDIR | 0o700)
+    expected = options["local"]
+    fd = os.open(training.PREVIEWS / RAW_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    admin.trusted(info, stat.S_IFREG | 0o600)
+    require(info.st_nlink == 1 and 0 < info.st_size == expected["size"] <= RAW_LIMIT)
+    chunks, offset = [], 0
+    while offset <= info.st_size:
+        piece = os.pread(fd, 1 << 20, offset)
+        if not piece:
+            break
+        chunks.append(piece)
+        offset += len(piece)
+    # A changed original is refused before any worker or R2 request starts.
+    require(offset == expected["size"] and digest(b"".join(chunks)) == expected["sha256"])
+    return [fd]
+
+
 def challenge(message):
     token = secrets.token_hex(4)
     require(input(f"{message} [{token}] ") == token)
@@ -127,7 +152,7 @@ def train_slot(attempt):
     return [admin.read_record(Ledger.path(name)) for name in TRAIN_INTENTS[:attempt-1]]
 
 
-def operator(action, *, reuse=False, attempt=1, rescue=False):
+def operator(action, *, reuse=False, attempt=1, rescue=False, local=False):
     require(action in ACTIONS and sys.stdin.isatty() and sys.stdout.isatty())
     warnings.simplefilter("error", getpass.GetPassWarning)
     require(not os.path.lexists(admin.BASE / ".installing") and not os.path.lexists(admin.RUN))
@@ -151,7 +176,18 @@ def operator(action, *, reuse=False, attempt=1, rescue=False):
             challenge("제공자 화면에서 요청 0건, 청구 0 확인 및 두 번째 시도 별도 승인?")
     else:
         require(not os.path.lexists(Ledger.path(action + ".intent")))
-    if action in ("generate", "preview"):
+    if local:
+        # Only the R2 copy of an original that an earlier preview already kept.
+        require(action == "preview" and attempt == 1 and not rescue)
+        require(not os.path.lexists(Ledger.path("preview.receipt")))
+        admin.trusted(training.PREVIEWS.parent.lstat(), stat.S_IFDIR | 0o700)
+        admin.trusted(training.PREVIEWS.lstat(), stat.S_IFDIR | 0o700)
+        require(os.path.lexists(training.PREVIEWS / RAW_NAME))
+        kept = Ledger().read("preview.raw")
+        require(type(kept) is dict and set(kept) == {"sha256", "size"}
+                and type(kept["sha256"]) is str and re.fullmatch("[0-9a-f]{64}", kept["sha256"])
+                and type(kept["size"]) is int and 0 < kept["size"] <= RAW_LIMIT)
+    elif action in ("generate", "preview"):
         # Refuse to pay or fetch unless the private original can still be kept once.
         require(not os.path.lexists(Ledger.path("preview.raw")))
         require(not os.path.lexists(preview_folder() / RAW_NAME))
@@ -161,12 +197,12 @@ def operator(action, *, reuse=False, attempt=1, rescue=False):
     if reuse:
         require(action in (*REUSABLE, "generate"))
         # Rescue stores local files only and never needs the provider key.
-        kinds = ("r2",) if action == "upload" or rescue else ("r2", "fal")
+        kinds = ("r2",) if action == "upload" or rescue or local else ("r2", "fal")
         challenge(f"Approve reading stored {' and '.join(kinds)} credentials once for {action}?")
         values = admin.existing(*kinds)
     else:
         values = admin.environment("r2", getpass.getpass)
-        if action != "upload" and not rescue:
+        if action != "upload" and not rescue and not local:
             values.update(admin.environment("fal", getpass.getpass))
     storage = Storage(values["R2_ACCOUNT_ID"], values["R2_BUCKET"], None, None)
     records = {}
@@ -184,12 +220,15 @@ def operator(action, *, reuse=False, attempt=1, rescue=False):
         require(previous == "train-v2")
         receipt_hash = digest(admin.read_record(Ledger.path("train-v2.receipt")))
         del records["train-v2.receipt"]
-    if rescue or reuse or attempt > 1 or action in ("train-v2", "generate"):
+    if rescue or local or reuse or attempt > 1 or action in ("train-v2", "generate"):
         scope = digest(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode())
         admin.confirm_target(action, scope, manual=True)
     challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
     options = dict(action=action, records=records, target=storage.scope)
-    if rescue:
+    if local:
+        challenge("Store the kept local preview original as the private R2 copy once, no fal request?")
+        options["local"] = kept
+    elif rescue:
         challenge("Store verified local rescue weights and configuration in private R2 once?")
         options["receipt_sha256"] = receipt_hash
     elif action == "upload":
@@ -238,6 +277,8 @@ def steps(options):
         return [["POST", TRAINERS.get(action, GENERATE)]]
     if action == "upload":
         return [["PUT", DATA], ["GET", DATA]]
+    if "local" in options:
+        return [["PUT", "preview/first.png"], ["GET", "preview/first.png"]]
     if "rescue_hashes" in options:
         return [[method, name] for name in (MODEL, CONFIG_FILE, "manifest/result.json")
                 for method in ("PUT", "GET")]
@@ -256,7 +297,8 @@ def serve(peer, unit, identity, options, values, files):
     require((uid, gid) == identity and pid > 0 and admin.prop(unit, "MainPID") == str(pid))
     send(peer, [options, values])
     if files:
-        socket.send_fds(peer, [b"rescue" if "rescue_hashes" in options else b"zip"], files)
+        label = b"rescue" if "rescue_hashes" in options else b"local" if "local" in options else b"zip"
+        socket.send_fds(peer, [label], files)
     action = options["action"]
     ledger = Ledger()
     state = progress.get() or Progress()
@@ -277,7 +319,7 @@ def serve(peer, unit, identity, options, values, files):
     # Downloads are read-only. Consume the write slot just before the first mutation.
     paid = action in (*TRAINERS, "generate")
     for index, (method, path) in enumerate(steps(options)):
-        if action == "preview" and index == 3:
+        if action == "preview" and index == 3 and "local" not in options:
             keep(peer, ledger, state, next_packet)
             send(peer, True)
         if method in ("PUT", "POST") and path not in (CONFIG_FILE, "manifest/result.json"):
@@ -320,7 +362,8 @@ def serve(peer, unit, identity, options, values, files):
             send(peer, True)
             state.stage, state.reason = "전송 준비", "worker"
         packet = next_packet()
-        if index == 1 and action in ("archive", "preview") and packet == ["pending"]:
+        if index == 1 and action in ("archive", "preview") and "local" not in options \
+                and packet == ["pending"]:
             send(peer, True)
             return False
         require(packet == [method, path])
@@ -443,6 +486,13 @@ def work(peer):
             require(all(0 < len(blob) <= limit for blob, (_, limit) in zip(blobs, RESCUE_FILES)))
             require([digest(blob) for blob in blobs] == options["rescue_hashes"])
             run.archive_rescue(*blobs)
+    elif "local" in options:
+        message, fds, flags, _ = socket.recv_fds(peer, 8, 1)
+        with ExitStack() as stack:
+            files = [stack.enter_context(os.fdopen(fd, "rb")) for fd in fds]
+            require(action == "preview" and message == b"local" and len(files) == 1
+                    and not flags & socket.MSG_CTRUNC)
+            run.preview_local(files[0].read(RAW_LIMIT + 1), options["local"])
     elif action == "upload":
         message, fds, flags, _ = socket.recv_fds(peer, 8, len(FILES))
         with ExitStack() as stack:
@@ -469,7 +519,7 @@ def host_check():
     require(os.geteuid() == 0 and Path("/sys/class/dmi/id/product_name").read_text().strip() == "MN56")
 
 
-def launch(action, *, reuse=False, attempt=1, rescue=False):
+def launch(action, *, reuse=False, attempt=1, rescue=False, local=False):
     host_check()
     os.umask(0o077)
     with ExitStack() as stack:
@@ -479,11 +529,13 @@ def launch(action, *, reuse=False, attempt=1, rescue=False):
         identity = admin.identity()
         state = progress.get()
         state.stage = "승인 및 입력 검사"
-        options, values = operator(action, reuse=reuse, attempt=attempt, rescue=rescue)
+        options, values = operator(action, reuse=reuse, attempt=attempt, rescue=rescue, local=local)
         state.stage = "작업자 시작"
         files = inputs(stack) if action == "upload" else []
         if rescue:
             files = rescue_inputs(stack, options)
+        if local:
+            files = local_inputs(stack, options)
         nonce = secrets.token_hex(24)
         unit = "ggill-starlit-" + nonce + ".service"
         listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
@@ -533,6 +585,9 @@ def main(args):
                 ["archive", "--reuse-key", "--rescue"]):
         return launch("archive", reuse="--reuse-key" in args, rescue=True)
     require("--rescue" not in args)
+    if args in LOCAL:
+        return launch("preview", reuse="--reuse-key" in args, local=True)
+    require("--local" not in args)
     if len(args) == 2 and args[0] in REUSABLE and args[1] == "--reuse-key":
         return launch(args[0], reuse=True)
     if args in APPROVED:

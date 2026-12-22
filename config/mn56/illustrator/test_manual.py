@@ -684,6 +684,135 @@ class Manual(unittest.TestCase):
         self.send.assert_not_called()
         self.assertEqual((self.previews / "first.raw").read_bytes(), self.image)
 
+    def kept_with_provenance(self):
+        # The provider PNG carries C2PA provenance, which the earlier preview rejected.
+        self.prepare()
+        self.cabx = chunk(b"caBX", b"\x00\x00\x00\x10jumbopaque")
+        self.image = self.image[:33] + self.cabx + self.image[33:]
+        with patch("training.OPAQUE", set()):
+            self.generated(reuse=True, prepared=True)
+            with self.assertRaises(ValueError):
+                manual.main(["preview", "--reuse-key"])
+        self.assertTrue(manual.Ledger.path("preview.raw").exists())
+        self.assertFalse(manual.Ledger.path("preview.intent").exists())
+        self.assertFalse(any(k.endswith("preview/first.png") for k in self.objects))
+        self.send.reset_mock()
+        admin.confirm_target.reset_mock()
+        return self.previews / "first.raw"
+
+    def test_local_preview_stores_kept_original(self):
+        raw = self.kept_with_provenance()
+        posts = len(self.posts)
+        with patch("admin.existing", wraps=admin.existing) as read, \
+                patch("admin.environment", side_effect=AssertionError):
+            manual.main(["preview", "--reuse-key", "--local"])
+        read.assert_called_once_with("r2")
+        admin.confirm_target.assert_called_once()
+        self.assertEqual(len(self.posts), posts)
+        # Only the R2 PUT and read-back: no fal status, result or media request.
+        self.assertFalse(any("fal" in str(c.args[1]) for c in self.send.call_args_list))
+        stored = next(v for k, v in self.objects.items() if k.endswith("preview/first.png"))
+        self.assertEqual(stored, self.image)
+        self.assertIn(self.cabx, stored)
+        self.assertEqual(raw.read_bytes(), self.image)
+        self.assertEqual(manual.Ledger().read("preview.receipt"),
+                         dict(raw=manual.digest(self.image), stored=manual.digest(stored)))
+        self.assertEqual(manual.Ledger().read("preview.intent"), manual.Ledger().read("preview.receipt"))
+        count = self.send.call_count
+        with patch("admin.existing") as read:
+            for args in (["preview", "--local"], ["preview", "--local", "--reuse-key"],
+                         ["preview"], ["preview", "--reuse-key"]):
+                with self.assertRaises(ValueError, msg=args):
+                    manual.main(args)
+            read.assert_not_called()
+        self.assertEqual(self.send.call_count, count)
+
+    def test_local_preview_manual_keys(self):
+        self.kept_with_provenance()
+        with patch("admin.existing", side_effect=AssertionError):
+            manual.main(["preview", "--local"])
+        self.assertTrue(manual.Ledger.path("preview.receipt").exists())
+
+    def test_local_preview_rejects_changed_original(self):
+        raw = self.kept_with_provenance()
+        original = raw.read_bytes()
+        changed = original[:-13] + bytes([original[-13] ^ 1]) + original[-12:]
+        raw.chmod(0o600)
+        with open(raw, "r+b") as file:
+            file.write(changed)
+        manual.subprocess.Popen.reset_mock()
+        with self.assertRaises(ValueError):
+            manual.main(["preview", "--local"])
+        manual.subprocess.Popen.assert_not_called()
+        self.send.assert_not_called()
+        self.assertFalse(manual.Ledger.path("preview.intent").exists())
+        self.assertFalse(any(k.endswith("preview/first.png") for k in self.objects))
+        # A different size is refused as well, still before any worker starts.
+        raw.write_bytes(original + b"x")
+        with self.assertRaises(ValueError):
+            manual.main(["preview", "--local"])
+        manual.subprocess.Popen.assert_not_called()
+
+    def test_local_preview_worker_rejects_mismatch(self):
+        self.kept_with_provenance()
+        record = manual.Run.preview_local
+
+        def tampered(run, image, expected):
+            return record(run, image[:-1] + b"x", expected)
+
+        with patch("manual.Run.preview_local", tampered), self.assertRaises(ValueError):
+            manual.main(["preview", "--local"])
+        self.send.assert_not_called()
+        self.assertFalse(manual.Ledger.path("preview.intent").exists())
+
+    def test_local_preview_run_checks_hash_first(self):
+        storage, ledger = MagicMock(), MagicMock()
+        ledger.read.side_effect = lambda name: (dict(hashes=["0"*64]*3, target=storage.scope)
+                                               if name == "upload.receipt" else "id-1")
+        run = manual.Run(storage, MagicMock(), ledger, None)
+        expected = dict(sha256=manual.digest(self.image), size=len(self.image))
+        # A valid PNG that differs from the kept record is still refused.
+        for wrong in (dict(expected, sha256="0"*64), dict(expected, size=len(self.image) + 1)):
+            with self.assertRaises(ValueError):
+                run.preview_local(self.image, wrong)
+        with self.assertRaises(ValueError):
+            run.preview_local(b"", expected)
+        ledger.record.assert_not_called()
+        storage.store.assert_not_called()
+        run.queue.assert_not_called()
+        run.preview_local(self.image, expected)
+        storage.store.assert_called_once_with("preview/first.png", self.image)
+
+    def test_local_preview_requirements(self):
+        self.prepare()
+        manual.main(["archive", "--rescue"])
+        manual.subprocess.Popen.reset_mock()
+        # No kept original yet: refused before keys or worker.
+        with patch("admin.existing", side_effect=AssertionError), \
+                patch("getpass.getpass", side_effect=AssertionError), \
+                self.assertRaises((ValueError, FileNotFoundError)):
+            manual.main(["preview", "--local"])
+        manual.subprocess.Popen.assert_not_called()
+        for args in (["preview", "--local", "--local"], ["--local", "preview"],
+                     ["archive", "--local"], ["generate", "--generation-approved", "--local"],
+                     ["preview", "--local", "--rescue"], ["upload", "--local"],
+                     ["preview", "--local", "--reuse-key", "--reuse-key"]):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                manual.main(args)
+        manual.subprocess.Popen.assert_not_called()
+
+    def test_local_preview_lost_put_blocks_retry(self):
+        self.kept_with_provenance()
+        self.send.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            manual.main(["preview", "--local"])
+        self.assertTrue(manual.Ledger.path("preview.intent").exists())
+        self.send.reset_mock()
+        for args in (["preview", "--local"], ["preview"]):
+            with self.assertRaises(ValueError):
+                manual.main(args)
+        self.send.assert_not_called()
+
     def test_preview_rejects_unsealed_original(self):
         self.generated()
 
