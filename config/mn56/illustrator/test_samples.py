@@ -85,6 +85,8 @@ class SampleSet(unittest.TestCase):
         self.behaviour = {}
         self.status = {}
         self.media = []
+        self.images = {}
+        self.clock = [0.0]
         self.prepare()
         manual.main(["archive", "--rescue"])
         self.send.reset_mock()
@@ -134,7 +136,7 @@ class SampleSet(unittest.TestCase):
                                "has_nsfw_concepts": [False]}).encode()
         if "fal.media" in url:
             self.media.append(url)
-            return self.image
+            return self.images.get(url.rsplit("/", 1)[1][:2], self.image)
         return self.fake(method, url, headers, body, limit)
 
     def run_set(self, *extra):
@@ -314,21 +316,38 @@ class SampleSet(unittest.TestCase):
         self.assertEqual([i["status"] for i in self.manifest()["images"]],
                          ["unknown"] + ["not_submitted"] * 4)
 
+    def fake_clock(self):
+        # Worker time advances only through the patched sleep.
+        self.enterContext(patch("samples.monotonic", lambda: self.clock[0]))
+        self.enterContext(patch("samples.sleep", lambda seconds: self.clock.__setitem__(0, self.clock[0] + seconds)))
+
     def test_pending_then_collect(self):
+        self.fake_clock()
         self.status["02"] = "IN_QUEUE"
-        with patch("samples.POLL_BUDGET", 0), self.assertRaises(manual.Pending):
+        with self.assertRaises(manual.Pending):
             self.run_set()
+        self.assertEqual(self.clock[0], samples.POLL_BUDGET)
         self.assertEqual(len(self.posts), 5)
         self.assertTrue(self.object("01.png"))
         self.assertIsNone(self.object("02.png"))
         self.assertIsNone(self.object("manifest.json"))
         self.assert_blocked()
         del self.status["02"]
+        self.clock[0] = 0.0
         self.run_set("--collect")
         self.assertEqual(len(self.posts), 5)
         self.assertEqual([i["status"] for i in self.manifest()["images"]], ["stored"] * 5)
         self.assertEqual(len(self.media), 5)
         self.assert_blocked("--collect")
+
+    def test_no_new_fetch_after_poll_budget(self):
+        self.fake_clock()
+        with patch("samples.POLL_BUDGET", -1), self.assertRaises(manual.Pending):
+            self.run_set()
+        self.assertEqual(len(self.posts), 5)
+        self.assertFalse(self.media)
+        self.run_set("--collect")
+        self.assertEqual([i["status"] for i in self.manifest()["images"]], ["stored"] * 5)
 
     def test_provider_failure_recorded(self):
         self.status["04"] = "ERROR"
@@ -337,10 +356,26 @@ class SampleSet(unittest.TestCase):
         self.assertEqual([i["status"] for i in self.manifest()["images"]],
                          ["stored", "stored", "stored", "failed", "stored"])
 
-    def test_format_failure_keeps_original_then_collect_from_local(self):
+    def test_invalid_image_skips_only_that_image(self):
+        bad = self.image[:-12] + chunk(b"zzZz", b"unknown") + self.image[-12:]
+        self.images["01"] = bad
+        self.run_set()
+        folder = self.previews.parent / "samples" / SET
+        self.assertEqual((folder / "01.raw").read_bytes(), bad)
+        self.assertTrue(self.ledger("01", "invalid").exists())
+        self.assertFalse(self.ledger("01", "store.intent").exists())
+        self.assertIsNone(self.object("01.png"))
+        images = self.manifest()["images"]
+        self.assertEqual([i["status"] for i in images], ["invalid"] + ["stored"] * 4)
+        self.assertEqual(images[0]["raw_sha256"], manual.digest(bad))
+        self.assertEqual(len(self.posts), 5)
+        self.assert_blocked("--collect")
+
+    def stopped_before_store(self):
+        # The store budget ends right after 01's original is kept.
         cabx = chunk(b"caBX", b"\x00\x00\x00\x10jumbopaque")
         self.image = self.image[:33] + cabx + self.image[33:]
-        with patch("training.OPAQUE", set()), self.assertRaises(ValueError):
+        with patch("samples.STORE_BUDGET", -1), self.assertRaises(manual.Pending):
             self.run_set()
         self.assertEqual(len(self.posts), 5)
         folder = self.previews.parent / "samples" / SET
@@ -348,6 +383,10 @@ class SampleSet(unittest.TestCase):
         self.assertTrue(self.ledger("01", "raw").exists())
         self.assertFalse(self.ledger("01", "store.intent").exists())
         self.assertEqual(self.media, ["https://v3.fal.media/files/01.png"])
+        return folder / "01.raw"
+
+    def test_collect_from_kept_original(self):
+        self.stopped_before_store()
         # Resume: 01 comes from the root-only original, the rest from fal. No POST.
         with patch("admin.existing", wraps=admin.existing) as read:
             self.run_set("--collect", "--reuse-key")
@@ -358,11 +397,7 @@ class SampleSet(unittest.TestCase):
         self.assertEqual([i["status"] for i in self.manifest()["images"]], ["stored"] * 5)
 
     def test_collect_rejects_changed_original(self):
-        cabx = chunk(b"caBX", b"\x00\x00\x00\x10jumbopaque")
-        self.image = self.image[:33] + cabx + self.image[33:]
-        with patch("training.OPAQUE", set()), self.assertRaises(ValueError):
-            self.run_set()
-        raw = self.previews.parent / "samples" / SET / "01.raw"
+        raw = self.stopped_before_store()
         data = raw.read_bytes()
         with open(raw, "r+b") as file:
             file.write(data[:-13] + bytes([data[-13] ^ 1]) + data[-12:])
@@ -370,6 +405,27 @@ class SampleSet(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_set("--collect")
         manual.subprocess.Popen.assert_not_called()
+
+    def test_collection_failure_reports_own_status(self):
+        def lost(method, url, headers, body, limit):
+            if url.endswith("/02.png") and "fal.media" in url:
+                transfer.progress.get().set("timeout", "불명", 0)
+                raise TimeoutError
+            return self.transport(method, url, headers, body, limit)
+        self.send.side_effect = lost
+        printed = []
+        with self.assertRaises((ValueError, TimeoutError)), patch("builtins.print", side_effect=printed.append):
+            try:
+                self.run_set()
+            except (ValueError, TimeoutError):
+                with patch("os.geteuid", return_value=0):
+                    manual.failure()
+                raise
+        self.assertIn("단계=sample/02/다운로드", printed[0])
+        self.assertIn("원인=시간 초과", printed[0])
+        self.send.side_effect = self.transport
+        self.run_set("--collect")
+        self.assertEqual([i["status"] for i in self.manifest()["images"]], ["stored"] * 5)
 
     def test_lost_store_blocks_collect(self):
         def lost(method, url, headers, body, limit):

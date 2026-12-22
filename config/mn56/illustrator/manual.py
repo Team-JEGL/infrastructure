@@ -566,7 +566,7 @@ def sample_plan(set_id, definition, ledger):
         nn = image["id"]
         exists = lambda kind: os.path.lexists(Ledger.path(samples.name(set_id, nn, kind)))
         require(not exists("store.intent") or exists("store.receipt"))
-        if not exists("receipt") or exists("failed") or exists("store.receipt"):
+        if not exists("receipt") or exists("failed") or exists("invalid") or exists("store.receipt"):
             continue
         raw = ledger.read(samples.name(set_id, nn, "raw")) if exists("raw") else None
         if raw is not None:
@@ -608,7 +608,8 @@ def sample_operator(set_id, *, reuse=False, collect=False):
         # The same set is submitted at most once, whatever happened before.
         require(not started)
         for image in definition["images"]:
-            for kind in ("intent", "receipt", "rejected", "failed", "raw", "store.intent", "store.receipt"):
+            for kind in ("intent", "receipt", "rejected", "failed", "raw", "invalid", "store.intent",
+                         "store.receipt"):
                 require(not os.path.lexists(Ledger.path(samples.name(set_id, image["id"], kind))))
             require(not os.path.lexists(folder / (image["id"] + ".raw")))
         plan = None
@@ -742,6 +743,8 @@ def sample_flow(options, ledger):
                 break
             packet, fds = yield True
         require(packet == ["submitted"] and not fds)
+        # Collection failures report their own status, not the last accepted POST.
+        state.set("worker", "전송 전", 0)
         packet, fds = yield True
     else:
         plan = options["plan"]
@@ -750,6 +753,8 @@ def sample_flow(options, ledger):
     for item in plan:
         nn = item["id"]
         raw = item["raw"]
+        if packet == ["pending"] and not fds:
+            break
         if raw is None:
             path = samples.request_path(item["request_id"])
             polls = 0
@@ -764,14 +769,20 @@ def sample_flow(options, ledger):
                 write(samples.name(set_id, nn, "failed"), True)
                 packet, fds = yield True
                 continue
-            for step in (["GET", path], ["GET", "media"]):
+            for step, label in ((["GET", path], "결과"), (["GET", "media"], "다운로드")):
                 require(packet == step and not fds)
-                state.stage = f"sample/{nn}/{step[1][:5]}"
+                state.stage = f"sample/{nn}/{label}"
                 packet, fds = yield True
             state.stage, state.reason = f"sample/{nn}/원본 보관", "ledger"
             raw = keep_sample(ledger, set_id, nn, packet, fds)
             state.reason = "worker"
             packet, fds = yield True
+        if packet == ["pending"] and not fds:
+            break
+        if packet == ["invalid", nn] and not fds:
+            write(samples.name(set_id, nn, "invalid"), True)
+            packet, fds = yield True
+            continue
         name = samples.name(set_id, nn, "store.intent")
         require(not fds and len(packet) == 3 and packet[:2] == ["intent", name])
         record = packet[2]

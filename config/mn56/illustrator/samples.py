@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 import re
 from time import monotonic, sleep
+import struct
+import zlib
 
 from starlit import digest, require
 from training import RAW_LIMIT, check_preview
@@ -29,9 +31,12 @@ CONDITIONS = {
 # fal queue status polling inside one worker (RuntimeMaxSec=600).
 POLL_SECONDS = 5
 POLL_BUDGET = 420
+# No new result fetch after POLL_BUDGET and no store intent after STORE_BUDGET, so a
+# store PUT and GET (60 s each) still finish before systemd stops the worker.
+STORE_BUDGET = 480
 MAX_POLLS = 120
 APP = "/".join(GENERATE.split("/")[:2])
-FINAL = ("stored", "failed", "rejected", "unknown", "not_submitted")
+FINAL = ("stored", "invalid", "failed", "rejected", "unknown", "not_submitted")
 
 
 def price(text):
@@ -99,7 +104,7 @@ def name(set_id, image=None, kind="intent"):
         require(kind in ("intent", "manifest.intent", "manifest.receipt"))
         return f"sample-{set_id}.{kind}"
     require(re.fullmatch(IMAGE_ID, image) and kind in (
-        "intent", "receipt", "rejected", "failed", "raw", "store.intent", "store.receipt"))
+        "intent", "receipt", "rejected", "failed", "raw", "invalid", "store.intent", "store.receipt"))
     return f"sample-{set_id}.{image}.{kind}"
 
 
@@ -152,6 +157,9 @@ def manifest(set_id, definition, records):
             item.update(status="stored", request_id=receipt, key=PREFIX + key(set_id, image["id"]),
                         raw_sha256=stored["raw"], stored_sha256=stored["stored"],
                         nsfw_flagged=raw["nsfw"])
+        elif receipt is not None and get("invalid") is not None:
+            # Paid and kept root-only, but not a PNG the private copy accepts.
+            item.update(status="invalid", request_id=receipt, raw_sha256=get("raw")["sha256"])
         elif receipt is not None:
             require(get("failed") is not None)
             item.update(status="failed", request_id=receipt)
@@ -190,7 +198,8 @@ class Worker:
         self.ask, self.fetch, self.keep, self.accepted = ask, fetch, keep, accepted
         self.set_id = options["sample_set"]
         self.definition = validate(self.set_id, options["definition"])
-        self.deadline = monotonic() + POLL_BUDGET
+        self.started = monotonic()
+        self.deadline = self.started + POLL_BUDGET
 
     def submit(self, weights, unit, model):
         definition, done = self.definition, []
@@ -232,6 +241,9 @@ class Worker:
             if item["raw"] is not None:
                 data = kept[nn]
             else:
+                if monotonic() > self.deadline:
+                    self.ask(["pending"])
+                    return False
                 outcome = self.result(nn, item["request_id"])
                 if outcome is Pending:
                     self.ask(["pending"])
@@ -241,9 +253,18 @@ class Worker:
                 data, nsfw = outcome
                 state.stage = f"sample/{nn}/원본 보관"
                 self.keep(nn, data, nsfw)
+            if monotonic() > self.started + STORE_BUDGET:
+                # The original is kept; --collect stores it without a fal request.
+                self.ask(["pending"])
+                return False
             state.stage = f"sample/{nn}/저장"
             # Validates before any write; caBX stays byte for byte in the private copy.
-            stored = check_preview(data)
+            try:
+                stored = check_preview(data)
+            except (ValueError, struct.error, zlib.error):
+                # Only this image. The root-only original stays for manual review.
+                self.ask(["invalid", nn])
+                continue
             record = dict(raw=digest(data), stored=digest(stored))
             self.ask(["intent", name(self.set_id, nn, "store.intent"), record])
             self.storage.store(key(self.set_id, nn), stored)
