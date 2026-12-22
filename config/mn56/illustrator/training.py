@@ -78,8 +78,11 @@ def preview_folder():
 KEPT = {b"sRGB": 1, b"gAMA": 4, b"cHRM": 32, b"pHYs": 9}
 LENGTHS = KEPT | {b"tIME": 7}
 DROPPED = {b"tEXt", b"zTXt", b"iTXt", b"tIME", b"iCCP"}
+# Provenance (C2PA caBX) is kept byte for byte in the private copy. Its content is
+# never parsed or printed; only its CRC, position and single occurrence are checked.
+OPAQUE = {b"caBX"}
 # 5.6 ordering: colour space and pHYs precede IDAT. These appear at most once.
-BEFORE_IDAT = {b"sRGB", b"gAMA", b"cHRM", b"pHYs", b"iCCP"}
+BEFORE_IDAT = {b"sRGB", b"gAMA", b"cHRM", b"pHYs", b"iCCP", b"caBX"}
 SINGLE = BEFORE_IDAT | {b"tIME"}
 
 
@@ -112,10 +115,12 @@ def check_preview(data):
             pixels(header + merged + data[pos:])
             return header + b"".join(kept + idat) + data[pos:]
         else:
-            require(pos >= 33 and (kind in KEPT or kind in DROPPED))
+            require(pos >= 33 and (kind in KEPT or kind in OPAQUE or kind in DROPPED))
             require(kind not in SINGLE or kind not in seen)
             require(kind not in BEFORE_IDAT or not blocks)
             require(kind not in LENGTHS or length == LENGTHS[kind])
+            if kind in OPAQUE:
+                kept.append(whole)
             if kind in KEPT:
                 require(kind != b"sRGB" or body[0] <= 3)
                 require(kind != b"pHYs" or body[8] <= 1)
@@ -275,6 +280,17 @@ class Run:
         image = self.queue.download(result["images"][0], RAW_LIMIT)
         # X-Fal-Store-IO: 0 means the result expires. Keep the original before checking it.
         self.ledger.keep(image)
+        self.store_preview(image)
+
+    def preview_local(self, image, expected):
+        """Store the already kept root-only original. No fal request is made."""
+        self.scope()
+        self.ledger.read("generate.receipt")
+        require(type(image) is bytes and 0 < len(image) <= RAW_LIMIT)
+        require(dict(sha256=digest(image), size=len(image)) == expected)
+        self.store_preview(image)
+
+    def store_preview(self, image):
         stored = check_preview(image)
         receipt = dict(raw=digest(image), stored=digest(stored))
         self.ledger.record("preview.intent", receipt)

@@ -310,9 +310,22 @@ class PreviewChunks(unittest.TestCase):
         self.assertEqual(cleaned, self.png(self.srgb, self.gama, self.phys))
         self.assertNotIn(b"SECRET", cleaned)
 
+    def test_provenance_kept_opaque(self):
+        from training import check_preview
+        cabx = chunk(b"caBX", b"\x00\x00\x00\x10jumbopaque-provenance")
+        with patch("builtins.print", side_effect=AssertionError), \
+                patch("json.loads", side_effect=AssertionError):
+            kept = check_preview(self.ihdr + cabx + self.text + b"".join(self.idat) + self.iend)
+        self.assertEqual(kept, self.png(cabx))
+        self.assertEqual(check_preview(self.png(self.srgb, cabx)), self.png(self.srgb, cabx))
+
     def test_rejected(self):
         from training import check_preview
+        cabx = chunk(b"caBX", b"opaque")
         cases = {
+            "duplicate caBX": self.png(cabx, cabx),
+            "caBX after IDAT": self.ihdr + b"".join(self.idat) + cabx + self.iend,
+            "bad caBX CRC": self.png(cabx[:-1] + bytes([cabx[-1] ^ 1])),
             "unknown ancillary": self.png(chunk(b"zzZz", b"x")),
             "unknown critical": self.png(chunk(b"ABCD", b"x")),
             "palette": self.png(chunk(b"PLTE", bytes(3))),

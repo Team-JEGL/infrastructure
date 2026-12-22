@@ -455,9 +455,29 @@ preview 디렉터리는 없으면 0700으로 만든다. generate와 preview는 �
 - PLTE와 그 밖의 핵심 청크, 모르는 보조 청크, 순서·중복·CRC 오류, IDAT 분리, IEND 뒤 데이터는 거부한다. 반복 가능한 텍스트를 포함해 청크는 모두 4,096개까지다.
   관리자는 봉인 여부를 먼저 확인한 뒤 크기를 본다. intent는 raw·stored 두 SHA-256만 받는다.
 
+- caBX(C2PA 출처 정보)는 첫 IDAT 앞에서 1회만 허용하고 비공개 저장 사본에 바이트 그대로 유지한다.
+  내용은 해석·출력하지 않으며 CRC·위치·횟수만 검사한다. 공개 사본 처리는 별도 범위다.
+
 통과하면 정리한 사본을 preview/first.png에 조건부 저장하고 다시 읽어 대조한다.
 preview.intent와 preview.receipt에는 원본과 저장 사본의 SHA-256을 함께 기록한다.
 관리자가 결과의 스타일과 품질을 직접 비교한다.
+
+#### 이미 보관한 원본으로 R2 사본만 저장
+
+형식 검사 실패 등으로 원본과 preview.raw만 남고 preview.intent가 없을 때, 수정본 병합과
+별도 R2 쓰기 승인 후에만 사용한다. fal에 요청하지 않으며 유료 재생성·재제출이 아니다.
+
+```bash
+sudo /usr/bin/python3 -IB manual.py preview --local
+```
+
+저장 키는 `--reuse-key`를 덧붙인다(순서 무관). R2 네 필드만 읽고 FAL_KEY는 읽지 않는다.
+키를 읽기 전에 preview 디렉터리(root:root 0700)와 원본 존재, preview.raw 기록 형식을 확인한다.
+매번 계정/버킷 지문을 확인하고 새 코드로 승인한다. 관리자는 first.raw(root:root 0600, 단일
+링크)를 링크를 따라가지 않고 열어 크기와 SHA-256을 preview.raw와 대조하며, 다르면 작업자를
+시작하지 않는다. 작업자도 같은 값을 다시 대조한 뒤 위 형식 검사를 거쳐 preview/first.png에
+조건부 저장하고 다시 읽어 대조한다. preview.intent 이후 중단되면 두 preview 경로 모두 차단된다.
+원본과 preview.raw는 변경하지 않는다.
 
 ### 중단과 보안 경계
 
