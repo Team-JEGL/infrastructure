@@ -24,6 +24,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import admin
+import samples
 import training
 from starlit import LIMIT, digest, require
 from training import (CHECKS, CONFIG_FILE, DATA, GENERATION_LIMIT, GENERATION_STEPS, MODEL,
@@ -39,7 +40,7 @@ APPROVED = (["generate", "--generation-approved"], ["generate", "--generation-ap
 SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
 FILES = ("Ggyaal_Illustrator_Starter.zip", "Ggyaal_Starlit_24.zip",
          "Ggyaal_Starlit_24_clean.zip")
-SOURCES = ("manual.py", "admin.py", "training.py", "transfer.py", "starlit.py")
+SOURCES = ("manual.py", "admin.py", "training.py", "transfer.py", "starlit.py", "samples.py")
 PROPERTIES = (
     "User=ggill", "Group=ggill", "UMask=0077", "NoNewPrivileges=yes",
     "CapabilityBoundingSet=", "ProtectSystem=strict", "ProtectHome=yes",
@@ -403,22 +404,39 @@ def keep(peer, ledger, state, check):
         require(0 < len(data) < 8192 and not flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC))
         kind, sha, size = check(json.loads(data))
         require(kind == "raw" and len(fds) == 1 and type(size) is int and 0 < size <= RAW_LIMIT)
-        fd, = fds
-        # Seals first: only then is the size observed by fstat final.
-        require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) & SEALS == SEALS)
-        info = os.fstat(fd)
-        require(stat.S_ISREG(info.st_mode) and info.st_size == size)
-        chunks, offset = [], 0
-        while offset < size:
-            piece = os.pread(fd, min(1 << 20, size - offset), offset)
-            require(piece)
-            chunks.append(piece)
-            offset += len(piece)
-        raw = b"".join(chunks)
-        require(digest(raw) == sha)
+        raw = sealed(fds[0], sha, size)
         state.stage, state.reason = "원본 보관", "ledger"
         ledger.keep(raw)
         state.stage, state.reason = "원본 보관 완료", "worker"
+
+
+def sealed(fd, sha, size):
+    # Seals first: only then is the size observed by fstat final.
+    require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) & SEALS == SEALS)
+    info = os.fstat(fd)
+    require(stat.S_ISREG(info.st_mode) and info.st_size == size)
+    chunks, offset = [], 0
+    while offset < size:
+        piece = os.pread(fd, min(1 << 20, size - offset), offset)
+        require(piece)
+        chunks.append(piece)
+        offset += len(piece)
+    raw = b"".join(chunks)
+    require(digest(raw) == sha)
+    return raw
+
+
+def memfd(data):
+    fd = os.memfd_create("sample", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 class RemoteLedger:
@@ -476,6 +494,8 @@ def work(peer):
                         "train-v2": "admin_train_once",
                         "generate": "separate_generation_approval"}[action]
 
+    if action == "sample-set":
+        return sample_work(peer, options, storage, queue)
     run = Run(storage, queue, ledger, confirm)
     if "rescue_hashes" in options:
         message, fds, flags, _ = socket.recv_fds(peer, 8, len(RESCUE_FILES))
@@ -515,11 +535,369 @@ def work(peer):
             require(receive(peer) is True)
 
 
+HEX = "[0-9a-f]{64}"
+
+
+def sample_folder(set_id):
+    # Root-only originals: /var/lib/ggyaal-illustrator/samples/<set>/NN.raw, prepared like preview.
+    folder = training.PREVIEWS.parent
+    admin.trusted(folder.lstat(), stat.S_IFDIR | 0o700)
+    for part in ("samples", set_id):
+        parent, folder = folder, folder / part
+        if not os.path.lexists(folder):
+            folder.mkdir(mode=0o700)
+            fd = os.open(parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        admin.trusted(folder.lstat(), stat.S_IFDIR | 0o700)
+    return folder
+
+
+def sample_records(ledger):
+    return lambda name: ledger.read(name) if os.path.lexists(Ledger.path(name)) else None
+
+
+def sample_plan(set_id, definition, ledger):
+    """Collect plan from the ledger. A store intent without receipt blocks the whole set."""
+    plan = []
+    for image in definition["images"]:
+        nn = image["id"]
+        exists = lambda kind: os.path.lexists(Ledger.path(samples.name(set_id, nn, kind)))
+        require(not exists("store.intent") or exists("store.receipt"))
+        if not exists("receipt") or exists("failed") or exists("store.receipt"):
+            continue
+        raw = ledger.read(samples.name(set_id, nn, "raw")) if exists("raw") else None
+        if raw is not None:
+            require(type(raw) is dict and set(raw) == {"sha256", "size", "nsfw"}
+                    and type(raw["sha256"]) is str and re.fullmatch(HEX, raw["sha256"])
+                    and type(raw["size"]) is int and 0 < raw["size"] <= RAW_LIMIT
+                    and type(raw["nsfw"]) is bool)
+            raw = dict(sha256=raw["sha256"], size=raw["size"])
+        plan.append(dict(id=nn, request_id=ledger.read(samples.name(set_id, nn, "receipt")), raw=raw))
+    return plan
+
+
+def sample_operator(set_id, *, reuse=False, collect=False):
+    require(sys.stdin.isatty() and sys.stdout.isatty())
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    require(not os.path.lexists(admin.BASE / ".installing") and not os.path.lexists(admin.RUN))
+    admin.state_directory()
+    for unit in admin.UNITS.values():
+        admin.validate(unit)
+        require(admin.prop(unit, "ActiveState") in ("inactive", "failed"))
+    # Only the reviewed checkout's definition. Prompts and seeds are never typed in.
+    definition = samples.load(set_id)
+    ledger = Ledger()
+    count = len(definition["images"])
+    records = {name: ledger.read(name) for name in ("upload.receipt", "archive.receipt")}
+    weights = records["archive.receipt"]["weights"]
+    require(type(weights) is str and re.fullmatch(HEX, weights))
+    require(records["archive.receipt"]["trigger"] == definition["trigger"])
+    folder = sample_folder(set_id)
+    started = os.path.lexists(Ledger.path(samples.name(set_id)))
+    for kind in ("manifest.intent", "manifest.receipt"):
+        require(not os.path.lexists(Ledger.path(samples.name(set_id, kind=kind))))
+    if collect:
+        require(started)
+        plan = sample_plan(set_id, definition, ledger)
+        for item in plan:
+            require(item["raw"] is not None or not os.path.lexists(folder / (item["id"] + ".raw")))
+    else:
+        # The same set is submitted at most once, whatever happened before.
+        require(not started)
+        for image in definition["images"]:
+            for kind in ("intent", "receipt", "rejected", "failed", "raw", "store.intent", "store.receipt"):
+                require(not os.path.lexists(Ledger.path(samples.name(set_id, image["id"], kind))))
+            require(not os.path.lexists(folder / (image["id"] + ".raw")))
+        plan = None
+    fal = not collect or any(item["raw"] is None for item in plan)
+    kinds = ("r2", "fal") if fal else ("r2",)
+    if reuse:
+        challenge(f"Approve reading stored {' and '.join(kinds)} credentials once for sample-set?")
+        values = admin.existing(*kinds)
+    else:
+        values = admin.environment("r2", getpass.getpass)
+        if fal:
+            values.update(admin.environment("fal", getpass.getpass))
+    storage = Storage(values["R2_ACCOUNT_ID"], values["R2_BUCKET"], None, None)
+    require(records["upload.receipt"]["target"] == storage.scope)
+    scope = digest(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode())
+    admin.confirm_target("sample-set", scope, manual=True)
+    challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
+    options = dict(action="sample-set", sample_set=set_id, definition=definition, records=records,
+                   target=storage.scope)
+    if collect:
+        challenge(f"Fetch {set_id} results and store private copies once, no fal POST?")
+        options.update(mode="collect", plan=plan)
+        return options, values
+    seeds = [image["seed"] for image in definition["images"]]
+    challenge(f"Separate paid approval obtained for {set_id}: {count} FLUX.2 LoRA images, no retry?")
+    limits = definition["price_limit_usd"]
+    unit = input(f"Official {GENERATE} 1024x1024 one image USD now: ")
+    total = input(f"Official total USD for {count} images now: ")
+    unit_usd, total_usd = samples.price(unit), samples.price(total)
+    require(unit_usd <= min(samples.price(limits["per_image"]), samples.UNIT_LIMIT))
+    require(total_usd <= min(samples.price(limits["total"]), samples.TOTAL_LIMIT))
+    require(total_usd == unit_usd * count)
+    options.update(mode="submit", unit=unit, total=total, checked=monotonic())
+    c = definition["conditions"]
+    challenge(f"{count} images, seeds {seeds[0]}-{seeds[-1]}, {c['num_inference_steps']} steps, "
+              f"guidance {c['guidance_scale']}, LoRA {c['lora_scale']}, no retry, submit now?")
+    return options, values
+
+
+def sample_inputs(stack, options):
+    # Originals kept by an earlier run, opened without following links, never a fal download.
+    folder = sample_folder(options["sample_set"])
+    files = []
+    for item in options["plan"]:
+        if item["raw"] is None:
+            continue
+        fd = os.open(folder / (item["id"] + ".raw"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        admin.trusted(info, stat.S_IFREG | 0o600)
+        require(info.st_nlink == 1 and info.st_size == item["raw"]["size"])
+        data = os.pread(fd, RAW_LIMIT + 1, 0)
+        require(len(data) == item["raw"]["size"] and digest(data) == item["raw"]["sha256"])
+        files.append(fd)
+    return files
+
+
+def keep_sample(ledger, set_id, nn, packet, fds):
+    require(len(packet) == 5 and packet[:2] == ["raw", nn] and len(fds) == 1)
+    sha, size, nsfw = packet[2:]
+    require(type(sha) is str and re.fullmatch(HEX, sha) and type(size) is int
+            and 0 < size <= RAW_LIMIT and type(nsfw) is bool)
+    raw = sealed(fds[0], sha, size)
+    name = samples.name(set_id, nn, "raw")
+    require(not os.path.lexists(Ledger.path(name)))
+    path = sample_folder(set_id) / (nn + ".raw")
+    # Kept before any format check. A later failure never removes it.
+    admin.save(path, raw)
+    info = path.lstat()
+    admin.trusted(info, stat.S_IFREG | 0o600)
+    require(info.st_nlink == 1 and info.st_size == size)
+    ledger.record(name, dict(sha256=sha, size=size, nsfw=nsfw))
+    return dict(sha256=sha, size=size)
+
+
+def sample_flow(options, ledger):
+    """Administrator generator: receives (packet, fds), yields the reply to send."""
+    set_id, definition = options["sample_set"], options["definition"]
+    state = progress.get() or Progress()
+    packet, fds = yield None
+    outcome, abandoned = "complete", None
+
+    def write(name, value):
+        state.stage, state.reason = "의도 기록" if name.endswith("intent") else "접수 기록", "ledger"
+        ledger.record(name, value)
+        state.reason = "worker"
+
+    if options["mode"] == "submit":
+        upload, archive = options["records"]["upload.receipt"], options["records"]["archive.receipt"]
+        weights, unit = archive["weights"], options["unit"]
+        require(0 <= monotonic() - options["checked"] <= 120)
+        write(samples.name(set_id), samples.set_intent(set_id, definition, upload, weights,
+                                                       unit, options["total"]))
+        plan = []
+        for index, image in enumerate(definition["images"]):
+            nn = image["id"]
+            # The first POST within 120 s of the price check, the whole set within 300 s.
+            window = 120 if index == 0 else 300
+            expected = samples.image_intent(set_id, definition, image, weights, unit)
+            require(not fds and packet == ["intent", samples.name(set_id, nn), expected])
+            require(0 <= monotonic() - options["checked"] <= window)
+            write(samples.name(set_id, nn), expected)
+            packet, fds = yield True
+            if packet == ["POST", GENERATE] and not fds:
+                state.stage = f"sample/{nn}/전송 승인"
+                require(0 <= monotonic() - options["checked"] <= window)
+                state.stage = f"sample/{nn}/POST"
+                state.set("worker", "불명", 0)
+                packet, fds = yield True
+            accepted = False
+            if packet[:1] == ["accepted"]:
+                require(len(packet) == 2 and type(packet[1]) is int and 200 <= packet[1] < 300)
+                accepted = True
+                state.set("ledger", "전송됨", packet[1])
+                packet, fds = yield True
+            if accepted and packet[:2] == ["receipt", samples.name(set_id, nn, "receipt")]:
+                require(len(packet) == 3 and type(packet[2]) is str)
+                samples.request_path(packet[2])
+                write(packet[1], packet[2])
+                plan.append(dict(id=nn, request_id=packet[2], raw=None))
+            elif not accepted and packet[:2] == ["rejected", nn]:
+                require(len(packet) == 4 and packet[2] in REASONS and type(packet[3]) is int
+                        and 400 <= packet[3] < 500)
+                write(samples.name(set_id, nn, "rejected"), dict(reason=packet[2], status=packet[3]))
+            else:
+                # Unknown outcome. The intent alone stays; nothing after it is submitted.
+                require(packet[:2] == ["abandon", nn] and len(packet) == 5)
+                state.set(*packet[2:])
+                outcome, abandoned = "aborted", (nn, packet[2:])
+                packet, fds = yield True
+                break
+            packet, fds = yield True
+        require(packet == ["submitted"] and not fds)
+        packet, fds = yield True
+    else:
+        plan = options["plan"]
+
+    records = sample_records(ledger)
+    for item in plan:
+        nn = item["id"]
+        raw = item["raw"]
+        if raw is None:
+            path = samples.request_path(item["request_id"])
+            polls = 0
+            while packet == ["GET", path + "/status"] and polls < samples.MAX_POLLS and not fds:
+                polls += 1
+                state.stage = f"sample/{nn}/상태"
+                packet, fds = yield True
+            require(polls)
+            if packet == ["pending"]:
+                break
+            if packet == ["failed", nn]:
+                write(samples.name(set_id, nn, "failed"), True)
+                packet, fds = yield True
+                continue
+            for step in (["GET", path], ["GET", "media"]):
+                require(packet == step and not fds)
+                state.stage = f"sample/{nn}/{step[1][:5]}"
+                packet, fds = yield True
+            state.stage, state.reason = f"sample/{nn}/원본 보관", "ledger"
+            raw = keep_sample(ledger, set_id, nn, packet, fds)
+            state.reason = "worker"
+            packet, fds = yield True
+        name = samples.name(set_id, nn, "store.intent")
+        require(not fds and len(packet) == 3 and packet[:2] == ["intent", name])
+        record = packet[2]
+        require(type(record) is dict and set(record) == {"raw", "stored"}
+                and all(type(v) is str and re.fullmatch(HEX, v) for v in record.values())
+                and record["raw"] == raw["sha256"])
+        write(name, record)
+        for method in ("PUT", "GET"):
+            packet, fds = yield True
+            require(packet == [method, samples.key(set_id, nn)] and not fds)
+        packet, fds = yield True
+        require(packet == ["receipt", samples.name(set_id, nn, "store.receipt"), record])
+        write(packet[1], record)
+        packet, fds = yield True
+
+    else:
+        require(packet == ["manifest"] and not fds)
+        yield from sample_manifest(set_id, definition, records, ledger, write)
+        state.stage = "sample/완료"
+    if abandoned:
+        # Report the submission that stopped the set, not the later collection.
+        state.stage = f"sample/{abandoned[0]}/POST"
+        state.set(*abandoned[1])
+        return "aborted"
+    return outcome if packet != ["pending"] else "pending"
+
+
+def sample_manifest(set_id, definition, records, ledger, write):
+    document = samples.manifest(set_id, definition, records)
+    require(all(item["status"] in samples.FINAL for item in document["images"]))
+    packet, fds = yield document
+    record = dict(sha256=digest(samples.encode(document)))
+    require(packet == ["intent", samples.name(set_id, kind="manifest.intent"), record] and not fds)
+    write(packet[1], record)
+    for method in ("PUT", "GET"):
+        packet, fds = yield True
+        require(packet == [method, samples.key(set_id)] and not fds)
+    packet, fds = yield True
+    require(packet == ["receipt", samples.name(set_id, kind="manifest.receipt"), record])
+    write(packet[1], record)
+
+
+def serve_samples(peer, unit, identity, options, values, files):
+    peer.settimeout(300)
+    pid, uid, gid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require((uid, gid) == identity and pid > 0 and admin.prop(unit, "MainPID") == str(pid))
+    send(peer, [options, values])
+    if files:
+        socket.send_fds(peer, [b"samples"], files)
+    state = progress.get() or Progress()
+    state.stage, state.reason = "작업자 준비", "worker"
+    flow = sample_flow(options, Ledger())
+    next(flow)
+    while True:
+        with ExitStack() as owned:
+            data, fds, flags, _ = socket.recv_fds(peer, 8192, 1)
+            for fd in fds:
+                owned.callback(os.close, fd)
+            require(0 < len(data) < 8192 and not flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC))
+            packet = json.loads(data)
+            require(type(packet) is list and packet)
+            if packet[0] == "failure":
+                require(len(packet) == 4)
+                if 200 <= state.status < 300:
+                    require(packet[3] == state.status and packet[2] == "전송됨")
+                state.set(*packet[1:])
+                raise ValueError
+            try:
+                reply = flow.send((packet, fds))
+            except StopIteration as stop:
+                send(peer, True)
+                return stop.value
+        send(peer, reply)
+
+
+def sample_work(peer, options, storage, queue):
+    plan = options["plan"] if options["mode"] == "collect" else []
+    kept = {}
+    expected = [item for item in plan if item["raw"] is not None]
+    if expected:
+        message, fds, flags, _ = socket.recv_fds(peer, 16, len(expected))
+        with ExitStack() as stack:
+            files = [stack.enter_context(os.fdopen(fd, "rb")) for fd in fds]
+            require(message == b"samples" and len(files) == len(expected) and not flags & socket.MSG_CTRUNC)
+            for item, file in zip(expected, files):
+                data = file.read(RAW_LIMIT + 1)
+                require(len(data) == item["raw"]["size"] and digest(data) == item["raw"]["sha256"])
+                kept[item["id"]] = data
+    state = progress.get()
+    accepted, hook = [], state.accepted
+
+    def note(status):
+        accepted.append(status)
+        if hook:
+            hook(status)
+
+    state.accepted = note
+
+    def ask(packet):
+        send(peer, packet)
+        require(receive(peer) is True)
+
+    def fetch(packet):
+        send(peer, packet)
+        return receive(peer)
+
+    def keep(nn, data, nsfw):
+        fd = memfd(data)
+        try:
+            packet = json.dumps(["raw", nn, digest(data), len(data), nsfw]).encode()
+            require(socket.send_fds(peer, [packet], [fd]) == len(packet))
+        finally:
+            os.close(fd)
+        require(receive(peer) is True)
+
+    worker = samples.Worker(storage, queue, options, ask, fetch, keep, accepted)
+    if options["mode"] == "submit":
+        plan = worker.submit(options["records"]["archive.receipt"]["weights"], options["unit"], MODEL)
+    worker.collect(plan, kept)
+
+
 def host_check():
     require(os.geteuid() == 0 and Path("/sys/class/dmi/id/product_name").read_text().strip() == "MN56")
 
 
-def launch(action, *, reuse=False, attempt=1, rescue=False, local=False):
+def launch(action, *, reuse=False, attempt=1, rescue=False, local=False, sample=None):
     host_check()
     os.umask(0o077)
     with ExitStack() as stack:
@@ -529,9 +907,14 @@ def launch(action, *, reuse=False, attempt=1, rescue=False, local=False):
         identity = admin.identity()
         state = progress.get()
         state.stage = "승인 및 입력 검사"
-        options, values = operator(action, reuse=reuse, attempt=attempt, rescue=rescue, local=local)
+        if sample:
+            options, values = sample_operator(sample[0], reuse=reuse, collect=sample[1])
+        else:
+            options, values = operator(action, reuse=reuse, attempt=attempt, rescue=rescue, local=local)
         state.stage = "작업자 시작"
         files = inputs(stack) if action == "upload" else []
+        if sample and sample[1]:
+            files = sample_inputs(stack, options)
         if rescue:
             files = rescue_inputs(stack, options)
         if local:
@@ -559,9 +942,17 @@ def launch(action, *, reuse=False, attempt=1, rescue=False, local=False):
             try:
                 peer, _ = listener.accept()
                 with peer:
-                    complete = serve(peer, unit, identity, options, values, files)
-                state.stage, state.reason = "작업자 종료", "worker"
+                    if sample:
+                        outcome = serve_samples(peer, unit, identity, options, values, files)
+                        complete = outcome == "complete"
+                    else:
+                        complete = serve(peer, unit, identity, options, values, files)
+                if not sample or outcome != "aborted":
+                    state.stage, state.reason = "작업자 종료", "worker"
                 require(proc.wait(timeout=30) == 0)
+                if sample and outcome == "aborted":
+                    # Submission stopped on an unknown outcome. Results already accepted were kept.
+                    raise ValueError("sample submission stopped")
                 if not complete:
                     raise Pending
             finally:
@@ -584,6 +975,12 @@ def main(args):
     if args in (["archive", "--rescue"], ["archive", "--rescue", "--reuse-key"],
                 ["archive", "--reuse-key", "--rescue"]):
         return launch("archive", reuse="--reuse-key" in args, rescue=True)
+    if args[:1] == ["sample-set"]:
+        flags = args[3:]
+        require(len(args) >= 3 and args[1] == "--set" and len(set(flags)) == len(flags)
+                and set(flags) <= {"--reuse-key", "--collect"})
+        return launch("sample-set", reuse="--reuse-key" in flags,
+                      sample=(args[2], "--collect" in flags))
     require("--rescue" not in args)
     if args in LOCAL:
         return launch("preview", reuse="--reuse-key" in args, local=True)
