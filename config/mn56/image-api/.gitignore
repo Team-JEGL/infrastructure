@@ -1,3 +1,6 @@
 __pycache__/
 .venv/
 .ruff_cache/
+# Operating blocklist lives only on MN56 (root-owned); never commit it or drafts.
+blocklist.json
+blocklist.draft.json

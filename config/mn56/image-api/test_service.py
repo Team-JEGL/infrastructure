@@ -35,6 +35,16 @@ ENV = {
 }
 
 
+def ticket(rid, app="fal-ai/flux-2/lora"):
+    """What fal's queue submit returns: id plus its own status/result URLs."""
+    response = f"https://queue.fal.run/{app}/requests/{rid}"
+    return {
+        "request_id": rid,
+        "status_url": response + "/status",
+        "response_url": response,
+    }
+
+
 def policy(**overrides):
     templates = {
         "T1": images.Template(
@@ -116,10 +126,10 @@ def worker(root, endpoint, pipe):
         def submit(self, plan):
             with open(Path(root) / "submissions", "a") as f:
                 f.write("submit\n")
-            return "fal-123"
+            return ticket("fal-123")
 
-        def result(self, rid):
-            assert rid == "fal-123"
+        def result(self, queued):
+            assert queued == ticket("fal-123")
             return PNG
 
     from unittest.mock import patch
@@ -143,7 +153,7 @@ class Tests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
         self.fal, self.r2 = Mock(), Mock()
-        self.fal.submit.side_effect = ["id1", "id2"]
+        self.fal.submit.side_effect = [ticket("id1"), ticket("id2")]
         self.fal.result.return_value = PNG
         self.r2.sign.return_value = "private-url"
         self.app = service(self.root, self.fal, self.r2, 12, 6)
@@ -287,7 +297,7 @@ class Tests(unittest.TestCase):
             return r
 
         fal.http.request.side_effect = [
-            response(b'{"request_id":"abc"}', 202),
+            response(json.dumps(ticket("abc")).encode(), 202),
             response(b'{"status":"COMPLETED"}'),
             response(
                 b'{"images":[{"url":"https://v3.fal.media/file"}],'
@@ -308,7 +318,11 @@ class Tests(unittest.TestCase):
         self.assertIs(post.kwargs["json"]["enable_safety_checker"], True)
         self.assertFalse(post.kwargs["retries"])
         self.assertEqual(
-            status.args[1], "https://queue.fal.run/fal-ai/flux-2/requests/abc/status"
+            status.args[1],
+            "https://queue.fal.run/fal-ai/flux-2/lora/requests/abc/status",
+        )
+        self.assertEqual(
+            _result.args[1], "https://queue.fal.run/fal-ai/flux-2/lora/requests/abc"
         )
         self.assertEqual(media.kwargs["headers"], {})
         self.assertFalse(media.kwargs["redirect"])
@@ -320,7 +334,7 @@ class Tests(unittest.TestCase):
             started.set()
             if not resume.wait(4):
                 raise RuntimeError
-            return "unique"
+            return ticket("unique")
 
         self.fal.submit.side_effect = submit
         with ThreadPoolExecutor(1) as pool:
@@ -384,7 +398,7 @@ class Tests(unittest.TestCase):
         fal = Fal(ENV)
         fal.read = Mock(
             side_effect=[
-                {"request_id": "fake"},
+                ticket("fake"),
                 {"status": "COMPLETED", "error": "private"},
             ]
         )
@@ -414,5 +428,5 @@ class Tests(unittest.TestCase):
         fal = Fal(ENV)
         fal.read = Mock(return_value={"status": "FAILED"})
         with self.assertRaises(GenerationFailed):
-            fal.result("fake")
+            fal.result(ticket("fake"))
         fal.read.assert_called_once()

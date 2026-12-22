@@ -7,7 +7,7 @@ from contextlib import closing
 from urllib.parse import parse_qs, urlsplit
 
 import images
-from providers import QUEUE, TTL, Fal
+from providers import QUEUE, TTL, Fal, queue_ticket
 from service import Service
 
 CALLER = "initial-validation"
@@ -23,7 +23,7 @@ class BaseTrial(Fal):
     def submit(self, plan):
         if not self.ready() or plan.prompt != PROMPT:
             raise ValueError
-        return self.read(
+        return queue_ticket(self.read(
             QUEUE + self.model,
             {
                 "prompt": plan.prompt,
@@ -31,7 +31,7 @@ class BaseTrial(Fal):
                 "image_size": {"width": 512, "height": 512},
                 "output_format": "png",
             },
-        )["request_id"]
+        ))
 
 
 class TrialPolicy:

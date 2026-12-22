@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import trial
-from test_service import PNG
+from test_service import PNG, ticket
 
 CHECKS = {
     "fal_auth": "authenticated",
@@ -23,7 +23,7 @@ class TrialTests(unittest.TestCase):
     def setUp(self):
         self.root = self.enterContext(tempfile.TemporaryDirectory())
         self.fal = trial.BaseTrial({"FAL_KEY": "fake", "IMAGE_MODEL": "fal-ai/flux-2"})
-        self.fal.read = Mock(return_value={"request_id": "prior"})
+        self.fal.read = Mock(return_value=ticket("prior", "fal-ai/flux-2"))
         self.fal.result = Mock(return_value=PNG)
         self.storage = Mock(bucket="private")
         self.storage.client.meta.endpoint_url = "https://storage.invalid"

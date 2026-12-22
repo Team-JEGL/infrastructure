@@ -11,14 +11,14 @@ from unittest.mock import Mock, patch
 import images
 from providers import LORA_TTL, R2, Fal, UnsafeContent
 from service import Service, build_app
-from test_service import ENV, PNG, TOKENS, request, service
+from test_service import ENV, PNG, TOKENS, request, service, ticket
 
 
 class ModeTests(unittest.TestCase):
     def setUp(self):
         self.root = self.enterContext(tempfile.TemporaryDirectory())
         self.fal, self.r2 = Mock(), Mock()
-        self.fal.submit.side_effect = (f"id{i}" for i in range(100))
+        self.fal.submit.side_effect = (ticket(f"id{i}") for i in range(100))
         self.fal.result.return_value = PNG
         self.r2.sign.return_value = "private-url"
 
@@ -207,7 +207,7 @@ class ModeTests(unittest.TestCase):
         ):
             fal.read = Mock(side_effect=[{"status": "COMPLETED"}, output])
             with self.subTest(output=output), self.assertRaises(UnsafeContent):
-                fal.result("rid")
+                fal.result(ticket("rid"))
 
     def test_lora_only_from_fal(self):
         for url in (
@@ -238,11 +238,12 @@ class ModeTests(unittest.TestCase):
         fal = Fal(env, signer)
         self.assertTrue(fal.ready())
         sent = []
+        TICKET = json.dumps(ticket("rid1")).encode()
 
         def http(method, url, json=None, **kwargs):
             sent.append(json)
             data = {
-                0: b'{"request_id":"rid1"}',
+                0: TICKET,
                 1: b'{"status":"COMPLETED"}',
                 2: b'{"images":[{"url":"https://v3.fal.media/o"}],"has_nsfw_concepts":[false]}',
             }.get(len(sent) - 1, PNG)

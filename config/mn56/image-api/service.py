@@ -39,7 +39,7 @@ class Service:
                 state TEXT, fal_id TEXT UNIQUE, image BLOB,
                 PRIMARY KEY(caller, idem))""")
             columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
-            for column in ("day TEXT", "meta TEXT"):
+            for column in ("day TEXT", "meta TEXT", "fal_queue TEXT"):
                 if column.split()[0] not in columns:
                     db.execute("ALTER TABLE jobs ADD COLUMN " + column)
 
@@ -134,18 +134,23 @@ class Service:
         state = "submission_unknown"
         try:
             if plan is not None:
-                rid = self.fal.submit(plan)
+                # request_id plus fal's own status/response URLs (queue.fal.run only).
+                ticket = self.fal.submit(plan)
+                rid = ticket["request_id"]
                 if not IDENT.fullmatch(rid) or rid in (".", ".."):
                     raise ValueError
                 db.execute(
-                    "UPDATE jobs SET state='queued',fal_id=? WHERE id=?", (rid, job)
+                    "UPDATE jobs SET state='queued',fal_id=?,fal_queue=? WHERE id=?",
+                    (rid, json.dumps(ticket), job),
                 )
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
             state, image = row["state"], row["image"]
             meta = json.loads(row["meta"] or "{}")
             if state == "queued":
                 try:
-                    image = self.fal.result(row["fal_id"])
+                    # A row without stored queue URLs is never polled by guesswork.
+                    queued = json.loads(row["fal_queue"] or "null")
+                    image = self.fal.result(queued)
                 except GenerationFailed:
                     db.execute("UPDATE jobs SET state='failed' WHERE id=?", (job,))
                     state = "failed"
