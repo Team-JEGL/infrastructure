@@ -178,6 +178,9 @@ class Service:
                     "path": path,
                     "url": self.storage.sign(path),
                     "expires_in": TTL,
+                    # Internal: only the Asset service fetches the new image with
+                    # it. Never shown on the site. Public delivery is separate work.
+                    "url_use": "asset_ingest_only",
                 }
                 if meta:
                     result.update(ai_generated=True, metadata=meta)

@@ -55,6 +55,7 @@ class ModeTests(unittest.TestCase):
             self.app(), prompt=None, mode="template", template="T1", text="모자"
         )[1]
         self.assertEqual(again["metadata"], meta)
+        self.assertEqual(body["url_use"], "asset_ingest_only")
         code, _ = request(
             app, prompt=None, mode="template", template="T1", text="다른 모자"
         )

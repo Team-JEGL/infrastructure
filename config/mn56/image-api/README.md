@@ -29,6 +29,8 @@ Idempotency-Key: <stable-operation-id>
 
 키는 영숫자와 _.:- 로 된 1~128자다. 키는 호출자 단위로 영속 보관한다. 모델·LoRA·시드·가격·버킷 재정의나 정의되지 않은 필드는 400이다. 멱등 지문은 호출자가 보낸 요청(mode와 입력값)으로 계산하므로, 같은 키로 재시도하면 처음 고른 시드와 구도를 그대로 쓴다. 200 응답은 id, state=stored, path=illustrations/<id>.png, url, expires_in=300, ai_generated=true, metadata(mode, model, style_id, lora_version, seed, template_id, template_version, composition, training_use=prohibited)를 담는다. 서명 URL은 소지자가 접근할 수 있어 공유와 로그 기록을 금한다.
 
+**url은 내부용이다.** 응답의 url(5분 서명 GET)은 Asset 서비스가 새 그림을 가져갈 때만 쓴다. 응답에도 url_use=asset_ingest_only로 표시한다. 사이트 화면에 넣거나 사용자·브라우저·외부에 전달하지 않는다. 사이트 표시용 공개 제공(공개 버킷, CDN, 공개 도메인)은 이 서비스 범위가 아니다. 별도 설계 작업에서 다루며, 그때까지 R2 버킷은 비공개로 둔다.
+
 두 방식 모두 다음을 같은 순서로 거친다.
 
 1. 금지 요청 검사: 사용자 입력(prompt 또는 text)과, 템플릿·트리거를 합친 최종 프롬프트를 각각 NFKD, 대소문자 접기, 문자·숫자 외(결합 기호·이체 선택자·구분자 포함) 제거, NFC 재조합으로 정규화한 뒤 금지 목록의 단어(terms)와 동시 출현 조합(combinations)을 찾는다. 걸리면 400 blocked이며 원장·fal 호출이 없고 로그에는 호출자 이름만 남는다. 전각 문자, 악센트·결합 기호, 띄어쓰기·구두점·폭 없는 문자 끼우기, 띄어 쓴 호환 자모(ㄴ ㅜ ㄷ ㅡ)는 잡는다. 템플릿 조건과 자유 문장이 합쳐져 조합 금지어가 되는 경우도 최종 프롬프트 검사에서 막는다. FreeRequest·TemplateRequest는 생성 시점에 스스로 검증하므로 parse()를 거치지 않는 진입점(MCP 등)도 크기·길이 제한을 우회할 수 없다. 철자 바꾸기·은어·외국어 우회는 규칙으로 막지 못하므로 2단계가 필요하다.
