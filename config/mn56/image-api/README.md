@@ -12,6 +12,8 @@ timeout 60 .venv/bin/python -B -m unittest -v
 
 시스템 AI, AI 유저, 백엔드는 각각 다른 서비스 토큰을 사용한다. 외부에 포트를 공개하지 않는다. 원격 호출은 별도로 승인된 내부 TLS 경로에서만 허용한다. 프록시도 Authorization, 요청 본문, 응답 URL을 기록하지 않아야 한다.
 
+**운영 규칙: Cloudflare 터널(cloudflared)에 127.0.0.1:8787을 연결하지 않는다. 이미지 API는 같은 호스트의 내부 호출 전용이다.** 터널 ingress, 공개 호스트 이름, 역방향 프록시 어느 것으로도 8787을 노출하지 않는다.
+
 ```http
 POST /v1/images HTTP/1.1
 Content-Type: application/json
@@ -71,8 +73,9 @@ Idempotency-Key: <stable-operation-id>
 - 모델은 fal FLUX.2 [dev] LoRA 엔드포인트(fal-ai/flux-2/lora) 하나다. 현재 fal 키의 허용 모델은 fal-ai/flux-2-trainer-v2와 fal-ai/flux-2/lora뿐이다.
 - 생성(추론)은 fal에서만 한다. MN56이나 다른 GPU에서 LoRA로 직접 추론하는 코드는 없고 만들지 않는다. 가중치는 키 형식 검사(.safetensors, 상대 경로, .. 금지)까지만 한다.
 - LoRA 출처는 둘 중 정확히 하나만 설정한다. 둘 다 있거나 둘 다 없으면 새 생성은 503이다.
-  - IMAGE_LORA_R2_KEY(현재 adapter/model.safetensors): 제출 직전 그 한 번을 위해 600초(상한 900초) R2 서명 GET URL을 만들어 fal의 loras.path로만 넘긴다(사용자 승인). 이 URL은 로그, 응답, DB, PNG·R2 메타데이터, 오류 메시지에 남기지 않으며 Fal 객체에도 보관하지 않는다. 같은 키 재시도는 재제출하지 않으므로 다시 서명하지 않는다. R2 토큰은 이 객체와 illustrations/에 대한 GET·HEAD·PUT 범위만 필요하다.
+  - IMAGE_LORA_R2_KEY(현재 ggyaal-illustrator/styles/first/v0001/adapter/model.safetensors): 제출 직전 그 한 번을 위해 600초(상한 900초) R2 서명 GET URL을 만들어 fal의 loras.path로만 넘긴다(사용자 승인). 이 URL은 로그, 응답, DB, PNG·R2 메타데이터, 오류 메시지에 남기지 않으며 Fal 객체에도 보관하지 않는다. 같은 키 재시도는 재제출하지 않으므로 다시 서명하지 않는다. R2 토큰은 이 객체와 illustrations/에 대한 GET·HEAD·PUT 범위만 필요하다.
   - IMAGE_LORA: 쿼리·사용자 정보·포트가 없는 https://*.fal.media URL(fal 학습 결과 URL)만 허용한다.
+- **LoRA R2 키 만드는 법:** illustrator가 가중치를 `styles.prefix(<버전>)` 아래에 저장하므로 키는 `ggyaal-illustrator/styles/first/<스타일 버전>/adapter/model.safetensors`다. v0001은 `ggyaal-illustrator/styles/first/v0001/adapter/model.safetensors`, v0002는 `ggyaal-illustrator/styles/first/v0002/adapter/model.safetensors`다. 접두어 없는 `adapter/model.safetensors`는 버킷에 없는 키라 HEAD가 404이고, 모든 생성이 fal에서 실패한다. 버전을 바꿀 때는 IMAGE_LORA_R2_KEY와 IMAGE_LORA_VERSION을 같은 버전으로 함께 바꾸고, 재시작 전에 preflight의 lora_object가 present인지 확인한다.
 - preflight도 IMAGE_LORA_R2_KEY로 해당 객체를 HEAD만 한다. service.env에 fal.media URL을 쓰는 경우 IMAGE_LORA_R2_KEY는 점검 전용 환경에만 둔다.
 - 그림체 ID(IMAGE_STYLE_ID), LoRA 버전(IMAGE_LORA_VERSION), 트리거 단어(IMAGE_LORA_TRIGGER, 현재 ggyaal_starlit)는 설정값이다. 하나라도 없으면 새 생성은 503 model_unavailable이다.
 - fal 키는 서버 환경 파일에만 있고 응답·로그에 나오지 않는다.
@@ -86,9 +89,24 @@ trial.py의 BaseTrial은 fal-ai/flux-2(LoRA 없는 기본 모델)를 호출한�
 
 1. [fal FLUX.2 dev LoRA](https://fal.ai/models/fal-ai/flux-2/lora)와 [스키마](https://fal.ai/models/fal-ai/flux-2/lora/api)의 loras.path, scale=1, image_size 프리셋, seed, enable_safety_checker, num_inference_steps, guidance_scale, acceleration, enable_prompt_expansion, PNG 1장을 사용한다. 2026-12-22 공개 OpenAPI(queue/openapi.json?endpoint_id=fal-ai/flux-2/lora)에서 입력 이름과 기본값(steps 28, guidance 2.5, acceleration regular, prompt expansion false, safety checker true)과 has_nsfw_concepts(array[bool]) 출력을 확인했다. 기본값이 바뀌어도 같은 시드 결과가 유지되도록 명시해서 보낸다. [Queue](https://docs.fal.ai/model-apis/model-endpoints/queue) 제출은 한 번만 한다. fal 내부 재시도는 별개다. 결과 다운로드는 HTTPS fal.media 하위 도메인까지 허용한다. 운영 전 실제 Ggyaal 가중치의 기반 모델, 해시, 크기, 접근 가능 기간과 학습 완료 상태를 확인한다.
 2. 운영 공급 제안(미적용) — 관리자 승인 후 필요한 FAL_KEY, R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET만 선별해 아래 서비스 전용 필수 파일에 함께 공급한다. 상위 디렉터리와 파일은 root 소유로 각각 0700, 0600을 권장한다. systemd가 시작할 때마다 읽으며 파일이나 필수 인증값이 없으면 기동하지 않는다. 점검 종료 시 삭제되는 /run/ggill-check 파일을 복사하거나 관리자 환경 전체를 공유하지 않는다. 재부팅 시 파일 공급 여부와 전용 비공개 버킷의 GET/HEAD/PUT 범위를 확인한다. 공개 도메인은 사용하지 않는다. [R2 조건부 PUT](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)과 [SigV4 GET](https://developers.cloudflare.com/r2/api/s3/presigned-urls/)을 사용한다.
-3. 보호된 /etc/mn56-image/service.env에 IMAGE_CALLERS(고정 호출자 이름에서 서로 다른 무작위 32자 이상 ASCII 토큰으로 매핑한 JSON), IMAGE_MODEL(정확히 fal-ai/flux-2/lora), IMAGE_LORA(검증된 fal.media 가중치 URL) 또는 IMAGE_LORA_R2_KEY(R2 상대 경로, 둘 중 하나만), IMAGE_STYLE_ID, IMAGE_LORA_VERSION, IMAGE_LORA_TRIGGER, IMAGE_BLOCKLIST, IMAGE_TEMPLATES(선택), IMAGE_DAILY_PER_CALLER, IMAGE_DAILY_TOTAL을 설정한다. 생성 설정은 선택이며 비우면 기본값을 쓴다: IMAGE_STEPS(정수 4–50, 기본 28), IMAGE_GUIDANCE(0–20, 소수 3자리까지, 기본 2.5), IMAGE_ACCELERATION(none/regular/high, 기본 regular), IMAGE_PROMPT_EXPANSION(true/false, 기본 false). 범위를 벗어나면 서비스가 기동하지 않는다. 프롬프트 확장을 켜면 fal이 금지어 검사 이후에 프롬프트를 바꾸므로 끈 상태를 유지한다. 이름 변경은 멱등 범위를 바꾼다. 설정·학습·키 변경은 관리자만 수행한다.
+3. 보호된 /etc/mn56-image/service.env에 IMAGE_CALLERS(고정 호출자 이름에서 서로 다른 무작위 32자 이상 ASCII 토큰으로 매핑한 JSON), IMAGE_MODEL(정확히 fal-ai/flux-2/lora), IMAGE_LORA(검증된 fal.media 가중치 URL) 또는 IMAGE_LORA_R2_KEY(R2 버킷 상대 경로, 예: ggyaal-illustrator/styles/first/v0001/adapter/model.safetensors, 둘 중 하나만), IMAGE_STYLE_ID, IMAGE_LORA_VERSION, IMAGE_LORA_TRIGGER, IMAGE_BLOCKLIST, IMAGE_TEMPLATES(선택), IMAGE_DAILY_PER_CALLER, IMAGE_DAILY_TOTAL을 설정한다. 생성 설정은 선택이며 비우면 기본값을 쓴다: IMAGE_STEPS(정수 4–50, 기본 28), IMAGE_GUIDANCE(0–20, 소수 3자리까지, 기본 2.5), IMAGE_ACCELERATION(none/regular/high, 기본 regular), IMAGE_PROMPT_EXPANSION(true/false, 기본 false). 범위를 벗어나면 서비스가 기동하지 않는다. 프롬프트 확장을 켜면 fal이 금지어 검사 이후에 프롬프트를 바꾸므로 끈 상태를 유지한다. 이름 변경은 멱등 범위를 바꾼다. 설정·학습·키 변경은 관리자만 수행한다.
 4. IMAGE_BUDGET_CENTS와 IMAGE_COST_CENTS는 기본 0이다. 각각 DB 전체 누적 승인 한도와 건별 보수적 예약액(USD 센트 정수)이다. 문서 조회 시 MP당 $0.021에 2GB 초과 LoRA 할증이 있어 최소 6센트로 제한했다. 실제 과금 단위·반올림·가중치 할증을 재확인하고 상한 이상으로 설정한다. 이 원장은 실제 청구 조회를 대체하지 않는다. 기존 승인·요청 ID를 대조하고 기존 작업을 신규 키로 재입력하지 않는다. 초과분은 별도 승인 전까지 차단한다.
-5. 배포 승인 후 /opt/mn56-image에 service.py, providers.py, images.py, requirements.txt, templates.json, blocklist.json 및 전용 .venv를 준비한다. 별도 운영자 점검 환경에는 preflight.py도 포함한다. mn56-image.service를 설치한다. 127.0.0.1:8787만 수신한다. /var/lib/mn56-image의 SQLite와 파일 잠금은 단일 로컬 디스크 전용이다. 디스크 용량과 접근을 보호하고 DB 삭제·과거 백업 복원·버킷 변경 시 중복 청구나 경로 유실 위험이 있으므로 먼저 중지하고 원장을 대조한다. 롤백은 서비스 중지 후 상태를 보존한다. 실검증은 별도 승인된 한 건으로 완료 및 URL 만료, 동일 키 재조회, 청구를 확인한다.
+5. 배포 승인 후 아래 "배포 절차"대로 설치한다. 127.0.0.1:8787만 수신한다. 상태 디렉터리(DynamicUser라 실제 경로는 /var/lib/private/mn56-image, jobs.db가 있다)의 SQLite와 파일 잠금은 단일 로컬 디스크 전용이다. 디스크 용량과 접근을 보호하고 DB 삭제·과거 백업 복원·버킷 변경 시 중복 청구나 경로 유실 위험이 있으므로 먼저 중지하고 원장을 대조한다. 롤백은 아래 "롤백"을 따르며 상태를 보존한다. 실검증은 별도 승인된 한 건으로 완료 및 URL 만료, 동일 키 재조회, 청구를 확인한다.
+
+## 배포 절차 (MN56 실제 구조)
+
+- **설치 디렉터리:** 커밋마다 `/opt/.mn56-image-<sha>`(커밋 해시 앞 12자리)를 새로 만들고, 그 안에 service.py, providers.py, images.py, requirements.txt, templates.json, blocklist.json과 전용 .venv를 준비한다. 모두 root 소유이고 서비스가 읽을 수 있어야 한다. 별도 운영자 점검 환경에는 preflight.py도 포함한다.
+- **링크:** `/opt/mn56-image`는 현재 디렉터리를 가리키는 심볼릭 링크다. 유닛 파일(WorkingDirectory, ExecStart)과 IMAGE_BLOCKLIST·IMAGE_TEMPLATES는 링크 경로만 쓴다. 새 버전은 새 디렉터리를 다 준비한 뒤 링크만 바꾸고 `systemctl restart mn56-image`로 적용한다. 이전 디렉터리는 코드 롤백용으로 남겨 두며, 링크를 되돌리고 재시작하면 이전 버전으로 돌아간다. blocklist.json과 templates.json은 저장소에 없으므로 새 디렉터리에 직접 복사한다.
+- **유닛:** 저장소의 mn56-image.service를 설치하고 `systemctl enable --now mn56-image`로 시작한다. 시작 후 `ss -ltn`에서 127.0.0.1:8787만 열렸는지 확인한다.
+- **비밀 값:** /etc/mn56-image(0700)의 service.env(0600)에만 둔다. R2 값을 넣을 때 쓰는 임시 입력 스크립트 `set-r2.sh`는 입력을 마친 즉시 삭제한다. 값을 명령 인자, 셸 기록, 로그, 다른 파일에 남기지 않는다.
+- 비밀 값이 필요한 점검 코드는 값을 출력하지 않도록 `sudo systemd-run --pipe --wait --collect -p EnvironmentFile=/etc/mn56-image/service.env /opt/mn56-image/.venv/bin/python -IB <스크립트>`처럼 환경 파일을 프로세스에만 주입해 실행한다.
+- 한도(IMAGE_DAILY_PER_CALLER, IMAGE_DAILY_TOTAL, IMAGE_BUDGET_CENTS)는 기본 0이라 설정 전에는 새 생성이 닫혀 있다. 승인된 값으로만 올린다.
+
+## 롤백
+
+- **즉시 차단:** service.env의 IMAGE_DAILY_PER_CALLER와 IMAGE_DAILY_TOTAL을 0/0으로 바꾸고 `systemctl restart mn56-image`한다. 새 작업은 모두 429 daily_limit이 되어 fal 제출이 없다. 같은 키 재시도는 새 작업이 아니므로 진행 중 작업의 조회와 URL 재발급은 계속 동작해 이미 청구된 작업을 정리할 수 있다.
+- **완전 제거:** `systemctl disable --now mn56-image`로 중지한 뒤 유닛 파일을 지우고 `systemctl daemon-reload`한다. `/opt/mn56-image` 링크와 `/opt/.mn56-image-<sha>` 디렉터리를 지운다. /etc/mn56-image의 처리는 관리자가 정한다.
+- **jobs.db는 지우지 않는다.** 롤백과 제거 모두 상태 디렉터리(/var/lib/private/mn56-image)를 그대로 둔다. jobs.db는 예산 원장, 멱등 키, fal 요청 ID 기록이라 지우거나 과거 백업으로 되돌리면 같은 작업이 다시 제출되어 중복 청구가 날 수 있다.
 
 ## 배포 전 읽기 전용 점검 준비
 
