@@ -9,9 +9,12 @@ import zlib
 from decimal import Decimal
 
 import admin
+import dataset
+import styles
 from starlit import digest, inventory, pixels, require, verify_copy
 from transfer import GENERATE, MAX_MODEL, TRAIN, TRAIN_V2, progress
 
+# v0001 names. Run and manual use styles.data() and previews() for the selected version.
 DATA = "dataset/24.zip"
 MODEL = "adapter/model.safetensors"
 CONFIG_FILE = "adapter/config.json"
@@ -35,9 +38,10 @@ class Ledger:
         require(name in ("train.second.intent", "train.third.intent", "train.accepted", "train-v2.accepted",
                          "preview.raw") or
                 re.fullmatch(r"(upload|train|train-v2|generate|archive|preview)\.(intent|receipt)", name) or
-                re.fullmatch(r"sample-v0001-[a-z0-9]+(?:-[a-z0-9]+){0,4}\.(?:intent|manifest\.(?:intent|receipt)|"
+                re.fullmatch(r"sample-" + styles.version() + r"-[a-z0-9]+(?:-[a-z0-9]+){0,4}\.(?:intent|manifest\.(?:intent|receipt)|"
                              r"0[1-9]\.(?:intent|receipt|rejected|failed|raw|invalid|store\.(?:intent|receipt)))", name))
-        return admin.state_directory() / "ledger" / ("starlit-v0001-" + name)
+        # starlit-v0001-* stays as recorded; every later version has its own names.
+        return admin.state_directory() / "ledger" / (styles.ledger_prefix() + name)
 
     def record(self, name, value):
         data = json.dumps(value, sort_keys=True).encode()
@@ -59,18 +63,24 @@ class Ledger:
         self.record("preview.raw", dict(sha256=digest(data), size=len(data)))
 
 
+def previews():
+    """v0001 keeps /var/lib/ggyaal-illustrator/preview; later versions use preview-vNNNN beside it."""
+    return PREVIEWS if styles.version() == "v0001" else PREVIEWS.with_name("preview-" + styles.version())
+
+
 def preview_folder():
     # The parent is prepared by the administrator like the rescue directory.
-    admin.trusted(PREVIEWS.parent.lstat(), stat.S_IFDIR | 0o700)
-    if not os.path.lexists(PREVIEWS):
-        PREVIEWS.mkdir(mode=0o700)
-        fd = os.open(PREVIEWS.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    folder = previews()
+    admin.trusted(folder.parent.lstat(), stat.S_IFDIR | 0o700)
+    if not os.path.lexists(folder):
+        folder.mkdir(mode=0o700)
+        fd = os.open(folder.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
-    admin.trusted(PREVIEWS.lstat(), stat.S_IFDIR | 0o700)
-    return PREVIEWS
+    admin.trusted(folder.lstat(), stat.S_IFDIR | 0o700)
+    return folder
 
 
 # PNG 3rd ed. 5.4: ancillary chunks never change decoded pixels and may be ignored.
@@ -185,16 +195,26 @@ class Run:
         self.ledger = ledger
         self.confirm = confirm
 
-    def upload(self, starter, dataset, copy, reviewed_hashes, checks):
-        meta = inventory(starter, dataset)
-        hashes = [meta["starter_sha256"], meta["dataset_sha256"], digest(copy)]
-        require(hashes == reviewed_hashes and set(checks) == CHECKS
-                and all(value is True for value in checks.values()))
-        verify_copy(dataset, copy)
-        scope = dict(hashes=hashes, target=self.storage.scope, trigger=meta["trigger"])
+    def upload(self, first, second, third, reviewed_hashes, checks):
+        require(set(checks) == CHECKS and all(value is True for value in checks.values()))
+        if styles.version() == "v0001":
+            # starter, delivered 24 pairs, reviewed clean copy
+            meta = inventory(first, second)
+            hashes = [meta["starter_sha256"], meta["dataset_sha256"], digest(third)]
+            require(hashes == reviewed_hashes)
+            verify_copy(second, third)
+            copy, trigger = third, meta["trigger"]
+        else:
+            # source ZIP, manifest, built training ZIP: rebuilt here and compared byte for byte.
+            # As in v0001, hashes[2] is the uploaded training ZIP.
+            hashes = [digest(first), digest(second), digest(third)]
+            require(hashes == reviewed_hashes)
+            meta = dataset.verify(first, third, second)
+            copy, trigger = third, meta["trigger"]
+        scope = dict(hashes=hashes, target=self.storage.scope, trigger=trigger)
         require(self.confirm("upload", scope.copy()) is True)
         self.ledger.record("upload.intent", scope)
-        require(self.storage.store(DATA, copy) == hashes[2])
+        require(self.storage.store(styles.data(), copy) == digest(copy))
         self.ledger.record("upload.receipt", scope)
 
     def scope(self):
@@ -222,7 +242,7 @@ class Run:
             require(self.confirm("separate_generation_approval", scope.copy()) is True)
         else:
             operation, endpoint = ("train-v2", TRAIN_V2) if v2 else ("train", TRAIN)
-            name = DATA
+            name = styles.data()
             payload = dict(steps=1000, output_lora_format="fal", enable_safety_checker=True)
             scope.update(endpoint=endpoint, steps=1000, attempts=1)
             quote = self.confirm("official_usd_now", scope.copy())

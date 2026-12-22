@@ -25,9 +25,10 @@ if __name__ == "__main__":
 
 import admin
 import samples
+import styles
 import training
 from starlit import LIMIT, digest, require
-from training import (CHECKS, CONFIG_FILE, DATA, GENERATION_LIMIT, GENERATION_STEPS, MODEL,
+from training import (CHECKS, CONFIG_FILE, GENERATION_LIMIT, GENERATION_STEPS, MODEL,
                       RAW_LIMIT, RAW_NAME, SEED, Ledger, Run, preview_folder)
 from transfer import GENERATE, MAX_MODEL, TRAIN, TRAIN_V2, Pending, Queue, Storage, Progress, progress, REASONS
 
@@ -38,9 +39,11 @@ LOCAL = (["preview", "--local"], ["preview", "--local", "--reuse-key"],
 APPROVED = (["generate", "--generation-approved"], ["generate", "--generation-approved", "--reuse-key"],
             ["generate", "--reuse-key", "--generation-approved"])
 SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+# v0001 upload inputs. styles.inputs() gives the selected version's names (datasets.json).
 FILES = ("Ggyaal_Illustrator_Starter.zip", "Ggyaal_Starlit_24.zip",
          "Ggyaal_Starlit_24_clean.zip")
-SOURCES = ("manual.py", "admin.py", "training.py", "transfer.py", "starlit.py", "samples.py")
+SOURCES = ("manual.py", "admin.py", "training.py", "transfer.py", "starlit.py", "samples.py",
+           "styles.py", "dataset.py", "datasets.json")
 PROPERTIES = (
     "User=ggill", "Group=ggill", "UMask=0077", "NoNewPrivileges=yes",
     "CapabilityBoundingSet=", "ProtectSystem=strict", "ProtectHome=yes",
@@ -62,15 +65,27 @@ def receive(peer):
     return json.loads(data)
 
 
+INCOMING = ("/home", "ggyaal", "ggyaal-illustrator", "incoming")
+
+
+def input_folders():
+    """Folder of each upload input. v0001: all three in incoming. Later versions: the
+    delivered source in incoming, the built manifest and ZIP in the private prep folder."""
+    if styles.version() == "v0001":
+        return [INCOMING] * 3
+    prep = ("/home", "ggyaal", ".local", "share", "ggyaal-illustrator", styles.version() + "-prep", "dataset")
+    return [INCOMING, prep, prep]
+
+
 def inputs(stack):
     # Never follow a user-controlled link, read a device or parse ZIP data as root.
     owner = pwd.getpwnam("ggyaal").pw_uid
-    parent = None
-    for name in ("/home", "ggyaal", "ggyaal-illustrator", "incoming"):
-        parent = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
-        stack.callback(os.close, parent)
     files = []
-    for name in FILES:
+    for folder, name in zip(input_folders(), styles.inputs()):
+        parent = None
+        for part in folder:
+            parent = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+            stack.callback(os.close, parent)
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         stack.callback(os.close, fd)
         info = os.fstat(fd)
@@ -84,14 +99,20 @@ RESCUE = Path("/var/lib/ggyaal-illustrator/rescue")
 RESCUE_FILES = (("model.safetensors", MAX_MODEL), ("config.json", 10_000_000))
 
 
+def rescue_folder():
+    # v0001 keeps rescue/; later versions use rescue-vNNNN beside it.
+    return RESCUE if styles.version() == "v0001" else RESCUE.with_name("rescue-" + styles.version())
+
+
 def rescue_inputs(stack, options):
-    admin.trusted(RESCUE.parent.lstat(), stat.S_IFDIR | 0o700)
-    admin.trusted(RESCUE.lstat(), stat.S_IFDIR | 0o700)
-    record = json.loads(admin.read_record(RESCUE / "verified.json"))
+    folder = rescue_folder()
+    admin.trusted(folder.parent.lstat(), stat.S_IFDIR | 0o700)
+    admin.trusted(folder.lstat(), stat.S_IFDIR | 0o700)
+    record = json.loads(admin.read_record(folder / "verified.json"))
     require(record["receipt_sha256"] == options["receipt_sha256"])
     files, hashes = [], []
     for name, limit in RESCUE_FILES:
-        fd = os.open(RESCUE / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(folder / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         stack.callback(os.close, fd)
         info = os.fstat(fd)
         admin.trusted(info, stat.S_IFREG | 0o600)
@@ -105,10 +126,11 @@ def rescue_inputs(stack, options):
 
 def local_inputs(stack, options):
     # Only the root-only original kept by an earlier preview, never a fal download.
-    admin.trusted(training.PREVIEWS.parent.lstat(), stat.S_IFDIR | 0o700)
-    admin.trusted(training.PREVIEWS.lstat(), stat.S_IFDIR | 0o700)
+    folder = training.previews()
+    admin.trusted(folder.parent.lstat(), stat.S_IFDIR | 0o700)
+    admin.trusted(folder.lstat(), stat.S_IFDIR | 0o700)
     expected = options["local"]
-    fd = os.open(training.PREVIEWS / RAW_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(folder / RAW_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     stack.callback(os.close, fd)
     info = os.fstat(fd)
     admin.trusted(info, stat.S_IFREG | 0o600)
@@ -140,6 +162,10 @@ def v2_slot():
     for name in ("train.receipt", "train.accepted", "train-v2.intent",
                  "train-v2.accepted", "train-v2.receipt"):
         require(not os.path.lexists(Ledger.path(name)))
+    if styles.version() != "v0001":
+        # Later versions use train-v2 only, once, with no earlier attempt of any trainer.
+        require(not any(os.path.lexists(Ledger.path(name)) for name in TRAIN_INTENTS))
+        return []
     require(all(os.path.lexists(Ledger.path(name)) for name in TRAIN_INTENTS))
     return [admin.read_record(Ledger.path(name)) for name in TRAIN_INTENTS]
 
@@ -162,9 +188,15 @@ def operator(action, *, reuse=False, attempt=1, rescue=False, local=False):
         admin.validate(unit)
         require(admin.prop(unit, "ActiveState") in ("inactive", "failed"))
     require(attempt == 1 or action == "train")
+    version = styles.version()
+    # The first trainer and its retries belong to the v0001 history only.
+    require(action != "train" or version == "v0001")
     if action == "train-v2":
         prior = v2_slot()
-        challenge("제공자 화면에서 기존 세 시도 합계 요청 0건, 청구 0 확인?")
+        if version == "v0001":
+            challenge("제공자 화면에서 기존 세 시도 합계 요청 0건, 청구 0 확인?")
+        else:
+            challenge(f"제공자 화면에서 {version} 학습 요청 0건, 청구 0 확인?")
         challenge("조직과 키 모두 v2 API 접근 허용 확인?")
         challenge("train-v2 단 한 번 별도 유료 승인 확인?")
     elif action == "train":
@@ -181,9 +213,10 @@ def operator(action, *, reuse=False, attempt=1, rescue=False, local=False):
         # Only the R2 copy of an original that an earlier preview already kept.
         require(action == "preview" and attempt == 1 and not rescue)
         require(not os.path.lexists(Ledger.path("preview.receipt")))
-        admin.trusted(training.PREVIEWS.parent.lstat(), stat.S_IFDIR | 0o700)
-        admin.trusted(training.PREVIEWS.lstat(), stat.S_IFDIR | 0o700)
-        require(os.path.lexists(training.PREVIEWS / RAW_NAME))
+        folder = training.previews()
+        admin.trusted(folder.parent.lstat(), stat.S_IFDIR | 0o700)
+        admin.trusted(folder.lstat(), stat.S_IFDIR | 0o700)
+        require(os.path.lexists(folder / RAW_NAME))
         kept = Ledger().read("preview.raw")
         require(type(kept) is dict and set(kept) == {"sha256", "size"}
                 and type(kept["sha256"]) is str and re.fullmatch("[0-9a-f]{64}", kept["sha256"])
@@ -225,7 +258,7 @@ def operator(action, *, reuse=False, attempt=1, rescue=False, local=False):
         scope = digest(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode())
         admin.confirm_target(action, scope, manual=True)
     challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
-    options = dict(action=action, records=records, target=storage.scope)
+    options = dict(action=action, records=records, target=storage.scope, style_version=version)
     if local:
         challenge("Store the kept local preview original as the private R2 copy once, no fal request?")
         options["local"] = kept
@@ -233,9 +266,10 @@ def operator(action, *, reuse=False, attempt=1, rescue=False, local=False):
         challenge("Store verified local rescue weights and configuration in private R2 once?")
         options["receipt_sha256"] = receipt_hash
     elif action == "upload":
-        hashes = [getpass.getpass(name + " reviewed SHA-256: ") for name in FILES]
+        hashes = [getpass.getpass(name + " reviewed SHA-256: ") for name in styles.inputs()]
         require(all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes))
-        challenge("24 pairs visually reviewed, metadata cleared for transfer, upload once?")
+        count = styles.dataset()["count"]
+        challenge(f"{count} pairs visually reviewed, metadata cleared for transfer, upload once?")
         options.update(hashes=hashes, checks=dict.fromkeys(CHECKS, True))
     elif action in TRAINERS:
         links = {}
@@ -258,7 +292,7 @@ def operator(action, *, reuse=False, attempt=1, rescue=False, local=False):
         require(re.fullmatch(r"[0-6](?:\.[0-9]{1,6})?", price))
         require(0 < Decimal(price) <= Decimal("6.40"))
         options.update(price=price, checked=monotonic())
-        challenge("Starlit v0001 1000 steps once, no top-up or extras, submit now?")
+        challenge(f"Starlit {version} 1000 steps once, no top-up or extras, submit now?")
     elif action == "generate":
         challenge("Separate paid approval obtained for one FLUX.2 LoRA 1024x1024 image?")
         price = input(f"Official {GENERATE} 1024x1024 one image total USD now: ")
@@ -277,7 +311,7 @@ def steps(options):
     if action in (*TRAINERS, "generate"):
         return [["POST", TRAINERS.get(action, GENERATE)]]
     if action == "upload":
-        return [["PUT", DATA], ["GET", DATA]]
+        return [["PUT", styles.data()], ["GET", styles.data()]]
     if "local" in options:
         return [["PUT", "preview/first.png"], ["GET", "preview/first.png"]]
     if "rescue_hashes" in options:
@@ -477,6 +511,8 @@ def work(peer):
     peer.settimeout(60)
     require(struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1:] == (0, 0))
     options, values = receive(peer)
+    # Every name below (R2 prefix, dataset key, sample keys) follows the administrator's version.
+    styles.select(options["style_version"])
     action = options["action"]
     ledger = RemoteLedger(peer, options)
     creds = Credentials(values["R2_ACCESS_KEY_ID"], values["R2_SECRET_ACCESS_KEY"])
@@ -514,10 +550,10 @@ def work(peer):
                     and not flags & socket.MSG_CTRUNC)
             run.preview_local(files[0].read(RAW_LIMIT + 1), options["local"])
     elif action == "upload":
-        message, fds, flags, _ = socket.recv_fds(peer, 8, len(FILES))
+        message, fds, flags, _ = socket.recv_fds(peer, 8, len(styles.inputs()))
         with ExitStack() as stack:
             files = [stack.enter_context(os.fdopen(fd, "rb")) for fd in fds]
-            require(message == b"zip" and len(files) == len(FILES) and not flags & socket.MSG_CTRUNC)
+            require(message == b"zip" and len(files) == len(styles.inputs()) and not flags & socket.MSG_CTRUNC)
             blobs = [file.read(LIMIT + 1) for file in files]
             require(all(len(blob) <= LIMIT for blob in blobs))
             require([digest(blob) for blob in blobs] == options["hashes"])
@@ -628,7 +664,7 @@ def sample_operator(set_id, *, reuse=False, collect=False):
     admin.confirm_target("sample-set", scope, manual=True)
     challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
     options = dict(action="sample-set", sample_set=set_id, definition=definition, records=records,
-                   target=storage.scope)
+                   target=storage.scope, style_version=styles.version())
     if collect:
         challenge(f"Fetch {set_id} results and store private copies once, no fal POST?")
         options.update(mode="collect", plan=plan)
@@ -976,11 +1012,26 @@ def launch(action, *, reuse=False, attempt=1, rescue=False, local=False, sample=
                         proc.kill()
 
 
+def style_option(args):
+    """Remove --style-version vNNNN (default v0001) and select it for this process."""
+    version = styles.DEFAULT
+    if "--style-version" in args:
+        index = args.index("--style-version")
+        require(args.count("--style-version") == 1 and index + 1 < len(args))
+        version = args[index + 1]
+        args = args[:index] + args[index+2:]
+    styles.select(version)
+    return args
+
+
 def main(args):
     # botocore DEBUG records include canonical signed requests. Never emit any record.
     logging.disable(logging.CRITICAL)
     state = Progress()
     progress.set(state)
+    if not (len(args) == 1 and re.fullmatch(r"ggill-starlit-[0-9a-f]{48}\.service", args[0])):
+        # The worker takes its version from the administrator's options instead.
+        args = style_option(args)
     for attempt, flag in ((2, "--second-attempt"), (3, "--third-attempt")):
         if args in (["train", flag], ["train", flag, "--reuse-key"], ["train", "--reuse-key", flag]):
             return launch("train", reuse="--reuse-key" in args, attempt=attempt)

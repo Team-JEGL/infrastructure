@@ -23,5 +23,30 @@
       {"id": "04", "seed": 560104, "prompt": "a fox explorer in a travel cloak reading a map in a flower meadow, afternoon sunlight"},
       {"id": "05", "seed": 560105, "prompt": "a cat-eared girl and a friendly stone golem sharing tea under festival lanterns at night"}
     ]
+  },
+  "v0002-people-1": {
+    "style": "styles/first/v0002",
+    "trigger": "ggyaal_starlit",
+    "endpoint": "fal-ai/flux-2/lora",
+    "conditions": {
+      "lora_scale": 1.0,
+      "width": 1024,
+      "height": 1024,
+      "output_format": "png",
+      "num_images": 1,
+      "num_inference_steps": 28,
+      "guidance_scale": 2.5,
+      "acceleration": "regular",
+      "enable_prompt_expansion": false,
+      "enable_safety_checker": true
+    },
+    "price_limit_usd": {"per_image": "0.03", "total": "0.15"},
+    "images": [
+      {"id": "01", "seed": 560101, "prompt": "head-and-shoulders portrait of a young wizard girl with wavy brown hair and big sparkling eyes, warm scarf, holding a small lantern, night library background"},
+      {"id": "02", "seed": 560102, "prompt": "a small green goblin with white hair running through a sunny fantasy village market, blue sky, daytime"},
+      {"id": "03", "seed": 560103, "prompt": "full-body tall elf scholar in layered robes standing on a spiral staircase in a starlit library"},
+      {"id": "04", "seed": 560104, "prompt": "a fox explorer in a travel cloak reading a map in a flower meadow, afternoon sunlight"},
+      {"id": "05", "seed": 560105, "prompt": "a cat-eared girl and a friendly stone golem sharing tea under festival lanterns at night"}
+    ]
   }
 }

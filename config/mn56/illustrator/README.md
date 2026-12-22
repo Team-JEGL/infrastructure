@@ -545,6 +545,73 @@ X-Fal-Store-IO: 0이므로 결과는 완료 후 수 분 안에 받아야 한다.
 - 모의 검사는 일반 사용자 테스트 환경에서 `timeout 60 python3 -B -m unittest discover`로
   실행한다. 실제 소켓과 파일 디스크립터를 쓰되 관리자 권한·systemd·HTTPS는 대역이다.
 
+## 별빛 서고 v0002 (33장, `--style-version v0002`)
+
+v0002는 같은 트리거(`ggyaal_starlit`)로 학습하는 다음 LoRA 버전이다. 버전은 LoRA 버전으로만
+구분한다. `manual.py`의 모든 명령은 `--style-version v0001|v0002`를 받고 **기본값은 v0001**이다.
+옵션이 없으면 v0001의 이름·경로·원장·확인 문구가 이전과 같다. 작업자는 관리자가 넘긴 버전만 쓴다.
+
+| 항목 | v0001 (기본) | v0002 |
+| --- | --- | --- |
+| R2 경로 | `ggyaal-illustrator/styles/first/v0001/` | `ggyaal-illustrator/styles/first/v0002/` |
+| 데이터 | `dataset/24.zip` | `dataset/33.zip` |
+| 원장 | `state/ledger/starlit-v0001-*` | `state/ledger/starlit-v0002-*` |
+| 미리보기 원본 | `/var/lib/ggyaal-illustrator/preview` | `/var/lib/ggyaal-illustrator/preview-v0002` |
+| 복구 입력 | `/var/lib/ggyaal-illustrator/rescue` | `/var/lib/ggyaal-illustrator/rescue-v0002` |
+| 시험 세트 | `v0001-people-1` | `v0002-people-1` (같은 프롬프트·시드 560101~560105·조건) |
+| 학습 | train(최대 3회) 이력 뒤 train-v2 | **train-v2 1회만**. train과 재시도 옵션은 거부 |
+
+데이터 묶음 정의는 `datasets.json`에 버전별로 둔다. 저장소에는 원본 ZIP SHA-256, 장별 원본 PNG
+SHA-256, 제외 장과 사유, RGBA 변환 허용 장 같은 해시와 형식 규칙만 있다. 이미지, 캡션, 33장 ZIP,
+manifest는 저장소와 git worktree에 두지 않는다(공개 저장소).
+
+- 원본: `~/ggyaal-illustrator/incoming/main.zip`(sha256 `9abf5883…f5a2`)의 34장 중 04번(v0001 017과 같은
+  그림)을 뺀 33장. 원래 순서대로 01~33으로 다시 매기고 대응을 manifest에 남긴다(05→04 …).
+- PNG: IHDR, caBX(선택), 연속 IDAT 여러 개, IEND만 받는다. 8비트 비인터레이스 RGB만 받고 RGBA는
+  `flatten_alpha`에 적힌 장(07)만 흰 배경에 합쳐 단일 IDAT RGB로 다시 쓴다. 변환한 장은
+  manifest `converted`와 장별 `converted: "rgba-on-white"`로 남는다. 설정에 없는 RGBA, 설정에 있는
+  RGB는 모두 FAIL이다.
+- 메타데이터: v0001과 같이 C2PA(caBX)를 지운다. 다른 보조 청크(텍스트·ICC·시간 등)가 있으면 FAIL이다.
+  나머지 RGB 장의 IDAT 바이트는 그대로 둔다.
+- 캡션: 준비 작업 초안 `~/.local/share/ggyaal-illustrator/v0002-prep/captions/NN.txt`(원래 번호)를 그대로
+  쓴다. 줄바꿈 하나로 끝나는 한 줄 ASCII, `ggyaal_starlit, `로 시작, 트리거 1회, 중복 없음.
+- 중복 검사는 v0001처럼 필터 적용 스캔라인 기준이다. 재인코딩·유사 구도는 육안 검수로 본다.
+
+### 1. 일반 사용자: 33장 ZIP과 manifest 만들기
+
+```bash
+timeout 300 python3 -IB dataset.py build
+```
+
+v0002-prep 폴더 기준으로 동작한다. 네트워크와 관리자 권한을 쓰지 않는다. 고정 해시와 대조한 원본과
+캡션 초안으로 `~/.local/share/ggyaal-illustrator/v0002-prep/dataset/`(0700)에 `33.zip`과
+`manifest.json`(0600)을 만든다. 기존 파일은 덮어쓰지 않는다. 다시 만들려면 사용자가 직접 옮긴 뒤 실행한다.
+ZIP 생성은 결정적이며 같은 입력이면 같은 바이트다. 출력되는 세 SHA-256(main.zip, manifest.json, 33.zip)을
+검수 기록으로 남긴다. manifest에는 장별 새 번호, 원래 번호, 원본·학습 PNG·TXT SHA-256, 크기, 변환 여부,
+캡션 원문이 있다. 33장 육안 검수와 캡션 확인은 이 manifest와 ZIP으로 한다.
+
+### 2. 관리자: 업로드, 학습, 보관
+
+v0001 절차와 같이 리뷰한 HEAD의 깨끗한 체크아웃에서 각 명령을 따로 실행한다. `--reuse-key`도 같다.
+
+```bash
+sudo /usr/bin/python3 -IB manual.py upload --style-version v0002
+sudo /usr/bin/python3 -IB manual.py train-v2 --style-version v0002
+sudo /usr/bin/python3 -IB manual.py archive --style-version v0002
+sudo /usr/bin/python3 -IB manual.py sample-set --set v0002-people-1 --style-version v0002
+```
+
+- upload: main.zip은 incoming에서, manifest.json과 33.zip은 prep의 dataset 폴더에서 링크 없이 연다
+  (ggyaal 소유 일반 파일, 링크 수 1). 세 SHA-256을 main.zip, manifest.json, 33.zip 순으로 숨김 입력한다.
+  확인 문구는 `33 pairs visually reviewed…`다. ggill 작업자가 원본과 manifest 캡션으로 ZIP과 manifest를
+  메모리에서 다시 만들고 두 파일이 바이트 단위로 같을 때만 33.zip을 `styles/first/v0002/dataset/33.zip`에
+  조건부 PUT한다. 원본과 manifest는 전송하지 않는다.
+- train-v2: fal-ai/flux-2-trainer-v2 1,000스텝, 총 USD 6.40 이하, **1회만**. v0002 원장에 학습 기록이
+  하나라도 있으면 차단한다. 제공자 화면의 v0002 학습 요청 0건, v2 접근, 별도 유료 승인을 각각 확인하고
+  **제출 직전 사용자 재승인**을 따로 받는다.
+- archive, generate, preview, sample-set은 v0001과 같은 절차를 v0002 이름으로 수행한다.
+  v0002 세트는 `--style-version v0002`에서만, v0001 세트는 기본값에서만 실행된다.
+
 ## 선택 기능 · 브라우저에서 fal 무료 확인 1회 승인
 
 기존 TTY 명령과 설치기는 그대로 유지한다. 이 경로는 설치·권한 부여·자동 실행을 하지 않는다.
