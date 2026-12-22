@@ -372,6 +372,28 @@ sudo /usr/bin/python3 -IB manual.py archive
 safetensors 헤더, F16·BF16·F32 텐서의 형상과 실제 바이트 수 및 범위를 확인한다. 다른 자료형은 거부한다. adapter/model.safetensors와 manifest/result.json을
 동일 버전 아래 조건부 저장하고 다시 읽어 대조한다. 형식 검사로 모델 호환성을 보증하지 않는다.
 
+상태 GET의 202는 요청 번호가 일치하고 오류 없이 IN_QUEUE 또는 IN_PROGRESS인 경우에만
+PENDING(2)으로 종료한다. 자동 재시도는 없다. 200 COMPLETED에서만 결과 GET을 진행하며
+실패·취소도 COMPLETED일 수 있어 결과 오류를 확인한다. 결과 GET의 202는 거부한다.
+현재 X-Fal-Store-IO: 0은 요청 이력에 입출력을 보관하지 않는다. 완료 후 큐에서
+결과를 받을 수 있는 시간은 1시간(10 KB 이상은 6분)이다. 만료 시 404가 될 수 있다.
+향후 제출 전 즉시 수집할 운영자와 시간을 확보한다. 장기 보존은 별도 개인정보 검토가 필요하다.
+
+#### 이미 확보한 v2 결과 보관
+
+별도 R2 쓰기 승인 후에만 `sudo /usr/bin/python3 -IB manual.py archive --rescue`를 사용한다.
+root 소유 /var/lib/ggyaal-illustrator/rescue 및 상위 ggyaal-illustrator는 0700,
+파일은 root 소유 0600 단일 링크여야 한다. verified.json에는 train-v2.receipt 원본 바이트의
+SHA-256인 receipt_sha256과 model.safetensors, config.json 각 이름을 키로 한
+{"size": 바이트수, "sha256": 소문자 SHA-256}을 기록한다. 확보 시 검증한 기록을 사용한다.
+가중치는 기존 1 GB, 설정 JSON은 10 MB 이하만 허용한다. 설정 원본의 해시를 검증한 뒤 URL이나 X-Amz-가 포함된 문자열 값을
+[redacted]로 바꾼 사본만 전송한다. 원본은 변경하지 않고 manifest에는 전송 사본의 해시를
+기록한다. 그 밖의 민감 정보는 사전 검토한다. 결과 원문과 fal 키는 사용하지 않는다. R2 자격 증명은 직접 입력한다.
+작업자가 해시와 형식을 확인한 후 adapter/model.safetensors, adapter/config.json,
+manifest/result.json 순서로 조건부 저장하고 각 객체를 다시 읽어 대조한다.
+일반 archive와 같은 archive.intent를 첫 PUT 전에 기록하므로 중간 실패 시 두 경로 모두
+차단된다. 원장을 지우거나 학습을 다시 제출하지 않는다.
+
 ### 4. 별도 유료 생성 승인 후에만
 
 현재 승인에는 [첫 생성](https://fal.ai/models/fal-ai/flux-2/lora/api)이 포함되지 않는다.

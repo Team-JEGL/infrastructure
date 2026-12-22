@@ -11,6 +11,7 @@ from transfer import GENERATE, MAX_MODEL, TRAIN, TRAIN_V2, progress
 
 DATA = "dataset/24.zip"
 MODEL = "adapter/model.safetensors"
+CONFIG_FILE = "adapter/config.json"
 CHECKS = {"install", "fal", "r2", "visual_review", "metadata",
           "private_bucket", "exclusive_writer", "free_storage_and_requests",
           "reviewed_and_merged"}
@@ -56,6 +57,24 @@ def check_preview(data):
             return
         pos = end + 4
     raise ValueError("missing PNG end")
+
+
+def private_config(data):
+    # Training settings may embed the signed dataset URL, even inside lists.
+    def redact(value):
+        if isinstance(value, dict):
+            return {key: redact(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, str) and re.search(r"://|x-amz-", value, re.I):
+            return "[redacted]"
+        return value
+
+    settings = json.loads(data)
+    require(isinstance(settings, dict))
+    cleaned = json.dumps(redact(settings), allow_nan=False).encode()
+    require(not re.search(rb"://|x-amz-", cleaned, re.I))
+    return cleaned
 
 
 def check_weights(data):
@@ -159,6 +178,20 @@ class Run:
         self.storage.store(MODEL, weights)
         manifest = dict(dataset=scope["hashes"][2], weights=receipt["weights"],
                         endpoint=endpoint, steps=1000, request_id=request_id)
+        self.storage.store("manifest/result.json", json.dumps(manifest).encode())
+        self.ledger.record("archive.receipt", receipt)
+
+    def archive_rescue(self, weights, config):
+        scope = self.scope()
+        check_weights(weights)
+        cleaned = private_config(config)
+        receipt = dict(weights=digest(weights), source_config=digest(config),
+                       config=digest(cleaned), trigger=scope["trigger"])
+        self.ledger.record("archive.intent", receipt)
+        self.storage.store(MODEL, weights)
+        self.storage.store(CONFIG_FILE, cleaned)
+        manifest = dict(dataset=scope["hashes"][2], weights=receipt["weights"],
+                        config=receipt["config"], endpoint=TRAIN_V2, steps=1000)
         self.storage.store("manifest/result.json", json.dumps(manifest).encode())
         self.ledger.record("archive.receipt", receipt)
 

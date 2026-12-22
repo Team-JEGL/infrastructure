@@ -120,7 +120,10 @@ def exchange(method, url, headers, body, limit):
             raise ValueError
         if method == "POST" and 200 <= response.status < 300 and state.accepted:
             state.accepted(response.status)
-        require(response.status in ((200, 201, 202) if method == "POST" else (200,)))
+        pending_status = (method == "GET" and response.status == 202
+                          and parts.hostname == "queue.fal.run"
+                          and re.fullmatch(r"/[^/]+/[^/]+/requests/[a-zA-Z0-9_-]{1,128}/status", parts.path))
+        require(pending_status or response.status in ((200, 201, 202) if method == "POST" else (200,)))
         state.reason = "length"
         lengths = response.headers.get_all("Content-Length", [])
         if lengths:
@@ -130,6 +133,9 @@ def exchange(method, url, headers, body, limit):
         require(not lengths or len(data) == int(lengths[0]))
         require(len(data) <= limit)
         state.reason = "format"
+        if pending_status:
+            # A contradictory 202 must never authorize the result GET.
+            require(json.loads(data)["status"] in ("IN_QUEUE", "IN_PROGRESS"))
         return data
     except TimeoutError:
         state.reason = "timeout"
@@ -160,7 +166,7 @@ class Storage:
     def signed(self, name, data=None, share=False):
         from botocore.auth import S3SigV4Auth, S3SigV4QueryAuth
         from botocore.awsrequest import AWSRequest
-        require(re.fullmatch(r"dataset/24\.zip|adapter/model\.safetensors|manifest/result\.json|preview/first\.png", name))
+        require(re.fullmatch(r"dataset/24\.zip|adapter/model\.safetensors|adapter/config\.json|manifest/result\.json|preview/first\.png", name))
         put = data is not None
         require(not (share and put))
         req = AWSRequest(method="PUT" if put else "GET", url=self.base + name,
