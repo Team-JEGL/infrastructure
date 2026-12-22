@@ -148,10 +148,12 @@ def operator(action, *, reuse=False, attempt=1, rescue=False):
     else:
         require(not os.path.lexists(Ledger.path(action + ".intent")))
     if rescue:
-        require(action == "archive" and not reuse and not os.path.lexists(Ledger.path("archive.receipt")))
+        require(action == "archive" and attempt == 1
+                and not os.path.lexists(Ledger.path("archive.receipt")))
     if reuse:
         require(action in REUSABLE)
-        kinds = ("r2",) if action == "upload" else ("r2", "fal")
+        # Rescue stores local files only and never needs the provider key.
+        kinds = ("r2",) if action == "upload" or rescue else ("r2", "fal")
         challenge(f"Approve reading stored {' and '.join(kinds)} credentials once for {action}?")
         values = admin.existing(*kinds)
     else:
@@ -456,8 +458,10 @@ def main(args):
     for attempt, flag in ((2, "--second-attempt"), (3, "--third-attempt")):
         if args in (["train", flag], ["train", flag, "--reuse-key"], ["train", "--reuse-key", flag]):
             return launch("train", reuse="--reuse-key" in args, attempt=attempt)
-    if args == ["archive", "--rescue"]:
-        return launch("archive", rescue=True)
+    if args in (["archive", "--rescue"], ["archive", "--rescue", "--reuse-key"],
+                ["archive", "--reuse-key", "--rescue"]):
+        return launch("archive", reuse="--reuse-key" in args, rescue=True)
+    require("--rescue" not in args)
     if len(args) == 2 and args[0] in REUSABLE and args[1] == "--reuse-key":
         return launch(args[0], reuse=True)
     if args == ["generate", "--generation-approved"]:

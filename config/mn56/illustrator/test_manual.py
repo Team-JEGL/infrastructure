@@ -382,6 +382,97 @@ class Manual(unittest.TestCase):
                 manual.main(args)
         self.send.assert_called_once()
 
+    def rescue_reuse(self, args):
+        root = self.rescue_fixture()
+        path = self.stored()
+        path.write_text(path.read_text() + "FAL_KEY=stored-fal\n")
+        prompts = []
+
+        def answer(prompt):
+            prompts.append(prompt)
+            return self.answer(prompt)
+
+        values = []
+        serve = manual.serve
+        with (patch("admin.existing", wraps=admin.existing) as read,
+              patch("admin.environment", side_effect=AssertionError),
+              patch("getpass.getpass", side_effect=AssertionError),
+              patch("builtins.input", side_effect=answer),
+              patch("manual.serve", side_effect=lambda *a: values.append(a[4]) or serve(*a))):
+            manual.main(args)
+        read.assert_called_once_with("r2")
+        self.assertEqual(set(values[0]), set(admin.FIELDS["r2"]))
+        self.assertNotIn("stored-fal", repr(self.send.call_args_list))
+        self.assertIn("Approve reading stored r2 credentials once for archive?", prompts[0])
+        self.assertEqual(sum("credentials" in p for p in prompts), 1)
+        admin.confirm_target.assert_called_once_with(
+            "archive", manual.digest(b"a"*32 + b"/test"), manual=True)
+        self.assertEqual([c.args[0] for c in self.send.call_args_list], ["PUT", "GET"] * 3)
+        self.assertEqual(self.send.call_args_list[0].args[3], (root / "model.safetensors").read_bytes())
+        self.assertEqual(manual.Ledger().read("archive.receipt"), manual.Ledger().read("archive.intent"))
+        with patch("admin.existing") as read:
+            for again in (["archive"], ["archive", "--rescue"], ["archive", "--reuse-key"],
+                          ["archive", "--rescue", "--reuse-key"], ["archive", "--reuse-key", "--rescue"]):
+                with self.assertRaises(ValueError):
+                    manual.main(again)
+            read.assert_not_called()
+        self.assertEqual(self.send.call_count, 6)
+
+    def test_rescue_reuse_key(self):
+        self.rescue_reuse(["archive", "--rescue", "--reuse-key"])
+
+    def test_rescue_reuse_key_reversed(self):
+        self.rescue_reuse(["archive", "--reuse-key", "--rescue"])
+
+    def test_rescue_reuse_denied_before_read(self):
+        self.rescue_fixture()
+        self.stored()
+        manual.subprocess.Popen.reset_mock()
+        with (patch("admin.existing") as read, patch("builtins.input", return_value=""),
+              self.assertRaises(ValueError)):
+            manual.main(["archive", "--rescue", "--reuse-key"])
+        read.assert_not_called()
+        admin.confirm_target.assert_not_called()
+        self.assertFalse(manual.Ledger.path("archive.intent").exists())
+        manual.subprocess.Popen.assert_not_called()
+
+    def test_rescue_reuse_lost_put_blocks_retry(self):
+        self.rescue_fixture()
+        self.stored()
+        self.send.side_effect = TimeoutError
+        with self.assertRaises((TimeoutError, ConnectionError, ValueError)):
+            manual.main(["archive", "--reuse-key", "--rescue"])
+        self.assertTrue(manual.Ledger.path("archive.intent").exists())
+        self.assertFalse(manual.Ledger.path("archive.receipt").exists())
+        with patch("admin.existing") as read, patch("getpass.getpass") as secret:
+            for args in (["archive"], ["archive", "--rescue"], ["archive", "--reuse-key"],
+                         ["archive", "--rescue", "--reuse-key"]):
+                with self.assertRaises(ValueError):
+                    manual.main(args)
+            read.assert_not_called()
+            secret.assert_not_called()
+        self.send.assert_called_once()
+
+    def test_rescue_rejects_mixing(self):
+        with patch("manual.launch") as launch:
+            for args in (["--rescue", "archive"], ["--rescue", "archive", "--reuse-key"],
+                         ["--reuse-key", "archive", "--rescue"], ["--rescue"],
+                         ["archive", "--rescue", "--rescue"], ["archive", "--rescue", "--reuse-key", "--reuse-key"],
+                         ["archive", "--rescue", "--reuse-key", "--second-attempt"],
+                         ["archive", "--rescue", "--generation-approved"],
+                         ["archive", "--rescue", "--free-confirmed"],
+                         ["upload", "--rescue"], ["upload", "--rescue", "--reuse-key"],
+                         ["train", "--rescue", "--reuse-key"], ["train", "--second-attempt", "--rescue"],
+                         ["train-v2", "--rescue"], ["generate", "--rescue"], ["preview", "--rescue"],
+                         ["generate", "--generation-approved", "--rescue"]):
+                with self.assertRaises(ValueError, msg=args):
+                    manual.main(args)
+            launch.assert_not_called()
+        with self.assertRaises(ValueError):
+            manual.operator("upload", reuse=True, rescue=True)
+        with self.assertRaises(ValueError):
+            manual.operator("archive", attempt=2, rescue=True)
+
     def test_v2_archive(self):
         prior = self.failed_three()
         self.send.side_effect = self.fake

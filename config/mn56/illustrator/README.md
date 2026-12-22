@@ -265,6 +265,7 @@ FAL_KEY도 입력한다. 공통 env 파일을 직접 열거나 복사·source하
 FAL_KEY도 함께 읽는다. /dev/tty에 표시된 계정/버킷 SHA-256을 3절과 같은 방법으로
 독립 확인한 지문과 전부 대조한 뒤 새 코드로 승인한다. generate와 preview는 이 옵션을
 받지 않는다. 해시 입력, 학습 총액 확인과 실행 승인은 그대로 필요하다.
+`manual.py archive --rescue --reuse-key`(두 옵션 순서 무관)는 R2 네 필드만 읽고 FAL_KEY는 읽지 않는다.
 
 설치·두 점검 PASS,
 리뷰·병합, 동일 계정, 공개 도메인 없는 비공개 버킷, 독점 쓰기, 이벤트·잠금 없음,
@@ -388,7 +389,12 @@ SHA-256인 receipt_sha256과 model.safetensors, config.json 각 이름을 키로
 {"size": 바이트수, "sha256": 소문자 SHA-256}을 기록한다. 확보 시 검증한 기록을 사용한다.
 가중치는 기존 1 GB, 설정 JSON은 10 MB 이하만 허용한다. 설정 원본의 해시를 검증한 뒤 URL이나 X-Amz-가 포함된 문자열 값을
 [redacted]로 바꾼 사본만 전송한다. 원본은 변경하지 않고 manifest에는 전송 사본의 해시를
-기록한다. 그 밖의 민감 정보는 사전 검토한다. 결과 원문과 fal 키는 사용하지 않는다. R2 자격 증명은 직접 입력한다.
+기록한다. 그 밖의 민감 정보는 사전 검토한다. 결과 원문과 fal 키는 사용하지 않는다.
+기본값은 R2 네 필드를 숨김 입력한다. 저장 키는
+`sudo /usr/bin/python3 -IB manual.py archive --rescue --reuse-key`(`--reuse-key --rescue`도 동일)로
+읽는다. 일회용 코드로 읽기를 승인하면 저장된 R2 네 필드만 읽고 FAL_KEY는 읽지 않는다.
+/dev/tty의 계정/버킷 SHA-256을 독립 확인한 지문과 대조한 뒤 새 코드로 승인한다.
+`--rescue`는 archive 뒤에만 쓰며 `--reuse-key` 외 다른 명령·옵션과 함께 쓰면 거부한다.
 작업자가 해시와 형식을 확인한 후 adapter/model.safetensors, adapter/config.json,
 manifest/result.json 순서로 조건부 저장하고 각 객체를 다시 읽어 대조한다.
 일반 archive와 같은 archive.intent를 첫 PUT 전에 기록하므로 중간 실패 시 두 경로 모두
