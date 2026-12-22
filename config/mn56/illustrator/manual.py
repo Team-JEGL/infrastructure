@@ -290,12 +290,11 @@ def serve(peer, unit, identity, options, values, files):
                         and intent["attempts"] == 1 and Decimal(intent["usd"]) == Decimal(options["price"]))
             if action == "generate":
                 upload, archive = options["records"]["upload.receipt"], options["records"]["archive.receipt"]
-                rest = dict(intent)
-                usd = rest.pop("usd")
-                require(type(usd) is str and Decimal(usd) == Decimal(options["price"]))
-                require(rest == dict(hashes=upload["hashes"], target=options["target"],
-                                     weights=archive["weights"], endpoint=GENERATE,
-                                     steps=GENERATION_STEPS, seed=SEED, attempts=1))
+                require(type(intent) is dict)
+                require(intent == dict(hashes=upload["hashes"], target=options["target"],
+                                       weights=archive["weights"], endpoint=GENERATE,
+                                       steps=GENERATION_STEPS, seed=SEED, attempts=1,
+                                       usd=options["price"]))
             if action == "preview":
                 require(type(intent) is dict and set(intent) == {"raw", "stored"})
                 require(all(type(v) is str and re.fullmatch("[0-9a-f]{64}", v) for v in intent.values()))
@@ -523,6 +522,8 @@ def launch(action, *, reuse=False, attempt=1, rescue=False):
 
 
 def main(args):
+    # botocore DEBUG records include canonical signed requests. Never emit any record.
+    logging.disable(logging.CRITICAL)
     state = Progress()
     progress.set(state)
     for attempt, flag in ((2, "--second-attempt"), (3, "--third-attempt")):

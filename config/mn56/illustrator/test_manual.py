@@ -1,6 +1,7 @@
 """Real command dispatch, operator prompts, descriptor passing and per-send permits."""
 import http.client
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
@@ -555,6 +556,81 @@ class Manual(unittest.TestCase):
                     manual.main(args)
             read.assert_not_called()
         self.assertEqual((len(self.posts), self.send.call_count), (1, count))
+
+    def test_signed_url_never_recorded(self):
+        # The 15-minute signed LoRA URL may reach only the fal POST body.
+        self.prepare()
+        manual.main(["archive", "--rescue"])
+        packets, printed, records = [], [], []
+        receive = manual.receive
+        self.addCleanup(logging.disable, logging.NOTSET)
+        handler = logging.Handler(logging.DEBUG)
+        handler.emit = lambda record: records.append(record.getMessage())
+        root = logging.getLogger()
+        self.addCleanup(root.setLevel, root.level)
+        root.setLevel(logging.DEBUG)
+        root.addHandler(handler)
+        self.addCleanup(root.removeHandler, handler)
+
+        def recorded(peer):
+            packet = receive(peer)
+            packets.append(json.dumps(packet))
+            return packet
+
+        def failing(method, url, headers, body, limit):
+            if method == "POST":
+                self.posts.append((url, json.loads(body)))
+                state = transfer.progress.get()
+                state.set("http", "전송됨", 403)
+                raise ValueError(json.loads(body)["loras"][0]["path"])
+            return self.fake(method, url, headers, body, limit)
+
+        for send in (self.fake, failing):
+            with self.subTest(send=send.__name__):
+                for name in ("generate.intent", "generate.receipt"):
+                    if manual.Ledger.path(name).exists():
+                        manual.Ledger.path(name).unlink()
+                self.send.side_effect = send
+                logging.disable(logging.NOTSET)
+                with patch("manual.receive", recorded), patch("builtins.print", side_effect=printed.append):
+                    try:
+                        manual.main(["generate", "--generation-approved"])
+                    except ValueError:
+                        with patch("os.geteuid", return_value=0):
+                            manual.failure()
+                url = self.posts[-1][1]["loras"][0]["path"]
+                self.assertIn("X-Amz-Expires=900", url)
+                signature = url.split("X-Amz-Signature=")[1]
+                self.assertGreater(len(signature), 32)
+                stored = [path.read_bytes() for folder in (manual.Ledger.path("generate.intent").parent,
+                                                           self.previews.parent)
+                          for path in folder.rglob("*") if path.is_file()]
+                for blob in (*stored, *self.objects.values()):
+                    self.assertNotIn(signature.encode(), blob)
+                    self.assertNotIn(b"X-Amz-Signature", blob)
+                for text in (*packets, *map(str, printed), *records):
+                    self.assertNotIn(signature, text)
+                    self.assertNotIn("X-Amz-", text)
+        self.assertTrue(any("FAIL" in str(line) for line in printed))
+        self.assertEqual(len(self.posts), 2)
+        self.assertFalse(records)
+
+    def test_generate_intent_must_match_exactly(self):
+        self.prepare()
+        manual.main(["archive", "--rescue"])
+        record = manual.RemoteLedger.record
+        for forge in (lambda v: [[k, x] for k, x in v.items()][:1] + [["usd", "9"]] + [[k, x] for k, x in v.items()],
+                      lambda v: dict(v, usd=" " + v["usd"]), lambda v: dict(v, usd="2.2E-2"),
+                      lambda v: dict(v, seed=1), lambda v: dict(v, extra=1)):
+            def forged(ledger, name, value, forge=forge):
+                return record(ledger, name, forge(value) if name == "generate.intent" else value)
+            with self.subTest(), patch("manual.RemoteLedger.record", forged), self.assertRaises(ValueError):
+                manual.main(["generate", "--generation-approved"])
+            self.assertFalse(manual.Ledger.path("generate.intent").exists())
+        self.assertFalse(self.posts)
+        manual.main(["generate", "--generation-approved"])
+        self.assertEqual(manual.Ledger().read("generate.intent")["usd"], "0.022")
+        self.assertEqual(len(self.posts), 1)
 
     def test_generate_price_and_timeout(self):
         self.rescue_fixture()
