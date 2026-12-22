@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from providers import MODEL, SIZES
+from providers import GENERATION, MODEL, SIZES, generation
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 TRIGGER = re.compile(r"[a-z0-9_]{1,64}")
@@ -246,6 +246,7 @@ class Plan:
     image_size: object
     seed: object
     meta: dict = field(default_factory=dict)
+    params: dict = field(default_factory=lambda: dict(GENERATION))
 
 
 @dataclass
@@ -260,6 +261,7 @@ class Policy:
     templates_version: str = ""
     daily_caller: int = 0
     daily_total: int = 0
+    generation: dict = field(default_factory=lambda: dict(GENERATION))
 
     @classmethod
     def from_env(cls, env):
@@ -277,6 +279,7 @@ class Policy:
             version,
             int(env.get("IMAGE_DAILY_PER_CALLER", 0)),
             int(env.get("IMAGE_DAILY_TOTAL", 0)),
+            generation(env),
         )
         if policy.daily_caller < 0 or policy.daily_total < 0:
             raise ValueError
@@ -333,12 +336,13 @@ class Policy:
             "template_id": template_id,
             "template_version": self.templates_version if template_id else None,
             "composition": composition,
+            "generation": dict(self.generation),
         }
         prompt = ", ".join([self.trigger, *(p for p in parts if p)])
         # Template conditions/picks + user text can form a blocked combination.
         if self.blocklist.blocks(prompt):
             raise Rejected("blocked")
-        return Plan(prompt, size, seed, meta)
+        return Plan(prompt, size, seed, meta, dict(self.generation))
 
     @staticmethod
     def finish(png, meta):

@@ -58,6 +58,16 @@ REQUIRED = (
     "test_service.Tests.test_restart_budget_and_url_refresh",
     "test_service.Tests.test_resume",
     "test_service.Tests.test_unknown",
+    "test_queue.GenerationTests.test_defaults_sent_and_recorded",
+    "test_queue.GenerationTests.test_env_overrides",
+    "test_queue.GenerationTests.test_invalid_settings",
+    "test_queue.GenerationTests.test_bad_settings_stop_startup",
+    "test_queue.GenerationTests.test_submit_rejects_bad_params",
+    "test_queue.QueueUrlTests.test_accepts_fal_urls",
+    "test_queue.QueueUrlTests.test_rejects_other_urls",
+    "test_queue.QueueUrlTests.test_submit_validates_before_storing",
+    "test_queue.QueueUrlTests.test_result_uses_stored_urls",
+    "test_queue.QueueUrlTests.test_row_without_urls_is_not_guessed",
     "test_startup.StartupTests.test_missing_or_blank_stops_before_clients_and_database",
     "test_startup.StartupTests.test_restart_without_check_files",
     "test_totals.TotalsTests.test_all",
@@ -133,8 +143,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 62 or len(set(REQUIRED)) != 62:
-        raise SystemExit("Expected 62 distinct baseline test IDs")
+    if len(REQUIRED) != 72 or len(set(REQUIRED)) != 72:
+        raise SystemExit("Expected 72 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)

@@ -27,6 +27,90 @@ LORA_TTL = 600
 LORA_KEY = re.compile(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.safetensors")
 
 
+# Sent explicitly so a fal default change cannot silently change output for a seed.
+# Values come from IMAGE_STEPS, IMAGE_GUIDANCE, IMAGE_ACCELERATION and
+# IMAGE_PROMPT_EXPANSION (schema ranges checked) and are recorded in metadata.
+GENERATION = {
+    "num_inference_steps": 28,
+    "guidance_scale": 2.5,
+    "acceleration": "regular",
+    "enable_prompt_expansion": False,
+}
+ACCELERATION = frozenset(("none", "regular", "high"))
+REQUEST_ID = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
+# Queue URLs carry the fal key, so only this exact host is ever polled.
+QUEUE_HOST = "queue.fal.run"
+QUEUE_PATH = re.compile(r"/fal-ai/flux-2(?:/[a-z0-9-]+)*/requests/")
+
+
+def generation(env):
+    """Explicit FLUX.2 inference settings from env; ValueError if out of range."""
+    steps = env.get("IMAGE_STEPS", "").strip() or "28"
+    guidance = env.get("IMAGE_GUIDANCE", "").strip() or "2.5"
+    acceleration = env.get("IMAGE_ACCELERATION", "").strip() or "regular"
+    expansion = env.get("IMAGE_PROMPT_EXPANSION", "").strip() or "false"
+    if (
+        not re.fullmatch(r"[0-9]{1,2}", steps)
+        or not re.fullmatch(r"[0-9]{1,2}(?:\.[0-9]{1,3})?", guidance)
+        or expansion not in ("true", "false")
+    ):
+        raise ValueError
+    params = {
+        "num_inference_steps": int(steps),
+        "guidance_scale": float(guidance),
+        "acceleration": acceleration,
+        "enable_prompt_expansion": expansion == "true",
+    }
+    if not valid_generation(params):
+        raise ValueError
+    return params
+
+
+def valid_generation(params):
+    return (
+        isinstance(params, dict)
+        and set(params) == set(GENERATION)
+        and type(params["num_inference_steps"]) is int
+        and 4 <= params["num_inference_steps"] <= 50
+        and type(params["guidance_scale"]) in (int, float)
+        and 0 <= params["guidance_scale"] <= 20
+        and params["acceleration"] in ACCELERATION
+        and type(params["enable_prompt_expansion"]) is bool
+    )
+
+
+def queue_ticket(data):
+    """request_id + status_url/response_url from a queue submit; ValueError if
+    the URLs are not plain https://queue.fal.run URLs for that request id."""
+    if not isinstance(data, dict):
+        raise ValueError
+    rid, status, response = (
+        data.get("request_id"),
+        data.get("status_url"),
+        data.get("response_url"),
+    )
+    if (
+        not isinstance(rid, str)
+        or not REQUEST_ID.fullmatch(rid)
+        or rid in (".", "..")
+        or not isinstance(status, str)
+        or not isinstance(response, str)
+        or status != response + "/status"
+    ):
+        raise ValueError
+    parsed = urlsplit(response)
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc != QUEUE_HOST
+        or parsed.query
+        or parsed.fragment
+        or not parsed.path.endswith("/requests/" + rid)
+        or not QUEUE_PATH.fullmatch(parsed.path[: -len(rid)])
+    ):
+        raise ValueError
+    return {"request_id": rid, "status_url": status, "response_url": response}
+
+
 class GenerationFailed(Exception):
     """The queue reported a terminal generation error."""
 
@@ -95,9 +179,10 @@ class Fal:
             or type(plan.seed) is not int
             or not isinstance(plan.image_size, str)
             or plan.image_size not in SIZES
+            or not valid_generation(plan.params)
         ):
             raise ValueError
-        return self.read(
+        return queue_ticket(self.read(
             QUEUE + self.model,
             {
                 "prompt": plan.prompt,
@@ -109,19 +194,21 @@ class Fal:
                 "enable_safety_checker": True,
                 "output_format": "png",
                 "num_images": 1,
+                **plan.params,
             },
-        )["request_id"]
+        ))
 
-    def result(self, request_id):
-        url = QUEUE + "fal-ai/flux-2/requests/" + request_id
-        state = self.read(url + "/status")
+    def result(self, ticket):
+        # Only URLs fal returned for this request, re-checked after the DB round trip.
+        ticket = queue_ticket(ticket)
+        state = self.read(ticket["status_url"])
         if state["status"] in ("IN_QUEUE", "IN_PROGRESS"):
             return None
         if state["status"] == "FAILED" or state.get("error") or state.get("error_type"):
             raise GenerationFailed
         if state["status"] != "COMPLETED":
             raise ValueError
-        output = self.read(url)
+        output = self.read(ticket["response_url"])
         if output.get("has_nsfw_concepts") != [False]:
             raise UnsafeContent
         media = output["images"][0]["url"]
