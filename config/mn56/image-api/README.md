@@ -72,11 +72,13 @@ Idempotency-Key: <stable-operation-id>
 
 - 모델은 fal FLUX.2 [dev] LoRA 엔드포인트(fal-ai/flux-2/lora) 하나다. 현재 fal 키의 허용 모델은 fal-ai/flux-2-trainer-v2와 fal-ai/flux-2/lora뿐이다.
 - 생성(추론)은 fal에서만 한다. MN56이나 다른 GPU에서 LoRA로 직접 추론하는 코드는 없고 만들지 않는다. 가중치는 키 형식 검사(.safetensors, 상대 경로, .. 금지)까지만 한다.
-- LoRA 출처는 둘 중 정확히 하나만 설정한다. 둘 다 있거나 둘 다 없으면 새 생성은 503이다.
+- LoRA 출처는 아래 셋 중 정확히 하나만 설정한다. 둘 이상 있거나 모두 없으면 새 생성은 503이다.
   - IMAGE_LORA_R2_KEY(현재 ggyaal-illustrator/styles/first/v0001/adapter/model.safetensors): 제출 직전 그 한 번을 위해 600초(상한 900초) R2 서명 GET URL을 만들어 fal의 loras.path로만 넘긴다(사용자 승인). 이 URL은 로그, 응답, DB, PNG·R2 메타데이터, 오류 메시지에 남기지 않으며 Fal 객체에도 보관하지 않는다. 같은 키 재시도는 재제출하지 않으므로 다시 서명하지 않는다. R2 토큰은 이 객체와 illustrations/에 대한 GET·HEAD·PUT 범위만 필요하다.
   - IMAGE_LORA: 쿼리·사용자 정보·포트가 없는 https://*.fal.media URL(fal 학습 결과 URL)만 허용한다.
+  - IMAGE_LORAS(조합): 한 그림체에 R2 LoRA 2~3개를 각자 scale로 함께 적용한다. 형식은 `버전:scale:R2키`를 쉼표로 이은 것이다. 예: `v0001:0.8:ggyaal-illustrator/styles/first/v0001/adapter/model.safetensors,v0002:0.4:ggyaal-illustrator/styles/first/v0002/adapter/model.safetensors`. scale은 0 초과 2 이하(소수 2자리까지), 버전과 키는 서로 달라야 한다. 형식이 틀리면 503이다. 제출마다 키별로 IMAGE_LORA_R2_KEY와 같은 600초 서명 URL을 만들어 `loras: [{path, scale}, …]`로 순서대로 보낸다. [fal 스키마](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=fal-ai/flux-2/lora)는 최대 3개, scale 0~4를 받는다. [요금](https://fal.ai/models/fal-ai/flux-2/lora)은 LoRA **합계** 크기가 2 GB를 넘을 때만 할증(2~3 GB 1.5배 …)하므로 합계 크기를 확인하고 IMAGE_COST_CENTS를 그에 맞춘다.
+  - 조합일 때 응답·PNG·DB 메타데이터의 lora_version과 R2 메타데이터 lora-version은 IMAGE_LORAS에서 만든 `v0001:0.8+v0002:0.4` 형식이다. IMAGE_LORA_VERSION은 비우거나 같은 값이어야 하며, 다르면 새 생성은 503이다. 조합 표기는 IMAGE_LORAS 없이 IMAGE_LORA_VERSION에 쓸 수 없다.
 - **LoRA R2 키 만드는 법:** illustrator가 가중치를 `styles.prefix(<버전>)` 아래에 저장하므로 키는 `ggyaal-illustrator/styles/first/<스타일 버전>/adapter/model.safetensors`다. v0001은 `ggyaal-illustrator/styles/first/v0001/adapter/model.safetensors`, v0002는 `ggyaal-illustrator/styles/first/v0002/adapter/model.safetensors`다. 접두어 없는 `adapter/model.safetensors`는 버킷에 없는 키다. preflight의 HEAD는 404(lora_object not_found)이고, 서비스는 HEAD 없이 서명만 하므로 fal이 가중치를 받아오는 단계에서 모든 생성이 실패한다. 버전을 바꿀 때는 IMAGE_LORA_R2_KEY와 IMAGE_LORA_VERSION을 같은 버전으로 함께 바꾸고, 재시작 전에 preflight의 lora_object가 present인지 확인한다.
-- preflight도 IMAGE_LORA_R2_KEY로 해당 객체를 HEAD만 한다. service.env에 fal.media URL을 쓰는 경우 IMAGE_LORA_R2_KEY는 점검 전용 환경에만 둔다.
+- preflight도 IMAGE_LORA_R2_KEY(조합이면 IMAGE_LORAS의 모든 키)로 해당 객체를 HEAD만 한다. 조합은 모든 키가 있을 때만 present이고, IMAGE_LORA_R2_KEY와 함께 있거나 형식이 틀리면 invalid_key다. service.env에 fal.media URL을 쓰는 경우 IMAGE_LORA_R2_KEY는 점검 전용 환경에만 둔다.
 - 그림체 ID(IMAGE_STYLE_ID), LoRA 버전(IMAGE_LORA_VERSION), 트리거 단어(IMAGE_LORA_TRIGGER, 현재 ggyaal_starlit)는 설정값이다. 하나라도 없으면 새 생성은 503 model_unavailable이다.
 - fal 키는 서버 환경 파일에만 있고 응답·로그에 나오지 않는다.
 - 생성한 그림으로 학습하지 않는다. 모든 결과에 training_use=prohibited(R2: training-use)를 남긴다. fal 서면 확인 전에는 결과물을 학습 데이터 경로로 옮기지 않는다.

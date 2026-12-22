@@ -80,6 +80,18 @@ REQUIRED = (
     "test_trial.TrialTests.test_uncertain",
     "test_trial.TrialTests.test_unsigned_message",
     "test_trial.TrialTests.test_unsigned_status",
+    "test_loras.ParseTests.test_valid",
+    "test_loras.ParseTests.test_rejects",
+    "test_loras.FalTests.test_ready_rules",
+    "test_loras.FalTests.test_payload_and_presigned_urls_never_kept",
+    "test_loras.FalTests.test_single_lora_unchanged",
+    "test_loras.PolicyTests.test_lora_version_shows_combination",
+    "test_loras.PolicyTests.test_conflicting_or_invalid_blend_not_ready",
+    "test_loras.PolicyTests.test_single_version_unchanged",
+    "test_loras.PolicyTests.test_build_app_wires_signer_for_blend",
+    "test_loras.PreflightTests.test_every_key_checked",
+    "test_loras.PreflightTests.test_any_missing_key",
+    "test_loras.PreflightTests.test_invalid_blend",
 )
 
 
@@ -143,8 +155,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 72 or len(set(REQUIRED)) != 72:
-        raise SystemExit("Expected 72 distinct baseline test IDs")
+    if len(REQUIRED) != 84 or len(set(REQUIRED)) != 84:
+        raise SystemExit("Expected 84 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)

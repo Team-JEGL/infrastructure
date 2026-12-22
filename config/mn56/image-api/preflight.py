@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from botocore.exceptions import ClientError
 
-from providers import MODEL, R2
+from providers import MODEL, R2, parse_loras
 
 
 def status(headers):
@@ -51,12 +51,25 @@ def head(operation, **params):
         return None
 
 
+def lora_keys(env):
+    """R2 keys to HEAD: IMAGE_LORA_R2_KEY, or every IMAGE_LORAS key. None if invalid."""
+    key, blend = env.get("IMAGE_LORA_R2_KEY"), env.get("IMAGE_LORAS")
+    if not blend:
+        return [key] if key else []
+    if key:
+        return None
+    try:
+        return [k for _, _, k in parse_loras(blend)]
+    except ValueError:
+        return None
+
+
 def check(env):
-    key = env.get("IMAGE_LORA_R2_KEY")
+    keys = lora_keys(env)
     result = {
         "fal_auth": fal_auth(env.get("FAL_KEY")),
         "r2_bucket": "not_configured",
-        "lora_object": "unknown" if key else "not_configured",
+        "lora_object": "invalid_key" if keys is None else "unknown" if keys else "not_configured",
     }
     if not all(
         env.get(k)
@@ -77,20 +90,21 @@ def check(env):
     result["r2_bucket"] = {200: "reachable", 403: "forbidden", 404: "not_found"}.get(
         code, "unknown"
     )
-    if key:
+    # A blend is present only when every key is; otherwise the first other status.
+    for key in keys or ():
         if not re.fullmatch(r"[A-Za-z0-9_./-]{1,1024}", key) or set(key.split("/")) & {
             "",
             ".",
             "..",
         }:
             result["lora_object"] = "invalid_key"
-        else:
-            obj = head(r2.client.head_object, Bucket=r2.bucket, Key=key)
-            result["lora_object"] = {200: "present", 403: "forbidden"}.get(
-                obj, "unknown"
-            )
-            if obj == 404 and code == 200:
-                result["lora_object"] = "not_found"
+            break
+        obj = head(r2.client.head_object, Bucket=r2.bucket, Key=key)
+        result["lora_object"] = {200: "present", 403: "forbidden"}.get(obj, "unknown")
+        if obj == 404 and code == 200:
+            result["lora_object"] = "not_found"
+        if result["lora_object"] != "present":
+            break
     return result
 
 

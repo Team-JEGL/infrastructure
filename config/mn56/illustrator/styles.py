@@ -13,15 +13,24 @@ from starlit import require
 
 VERSIONS = ("v0001", "v0002")
 DEFAULT = "v0001"
+# Inference-time combination of stored LoRAs, used only by blend-* sample sets. It has no
+# dataset, training or archive of its own; select() needs the combination tag
+# (for example v0001s080-v0002s040) that its ledger names carry.
+BLEND = "blend"
+TAG = re.compile(r"(?:v[0-9]{4}s[0-9]{3})(?:-v[0-9]{4}s[0-9]{3}){1,2}")
 CONFIG = Path(__file__).resolve().parent / "datasets.json"
 HEX = re.compile("[0-9a-f]{64}")
 _current = [DEFAULT]
+_combination = [None]
 _loaded = {}
 
 
-def select(version):
-    require(type(version) is str and version in VERSIONS)
+def select(version, combination=None):
+    require(type(version) is str and version in (*VERSIONS, BLEND))
+    require(combination is None or (version == BLEND and type(combination) is str
+                                    and TAG.fullmatch(combination)))
     _current[0] = version
+    _combination[0] = combination
     return version
 
 
@@ -39,7 +48,12 @@ def prefix(name=None):
 
 
 def ledger_prefix(name=None):
-    return f"starlit-{name or version()}-"
+    name = name or version()
+    if name == BLEND:
+        # starlit-blend-v0001s080-v0002s040-: the combination and scales are in every name.
+        require(_combination[0] is not None)
+        return f"starlit-{BLEND}-{_combination[0]}-"
+    return f"starlit-{name}-"
 
 
 def ids(count):
