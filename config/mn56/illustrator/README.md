@@ -260,11 +260,12 @@ head_sha=$(git rev-parse HEAD) &&
 점검과 동일한 별도 비밀 관리 원본에서 R2 네 필드를 숨김 입력한다. upload 이외에는
 FAL_KEY도 입력한다. 공통 env 파일을 직접 열거나 복사·source하지 않는다.
 
-`manual.py upload --reuse-key`, `manual.py train --reuse-key`, `manual.py archive --reuse-key`는
-명령마다 일회용 코드로 읽기를 승인하면 도구가 저장된 R2 네 필드를 읽는다. 학습과 보관은
+`manual.py upload --reuse-key`, `manual.py train --reuse-key`, `manual.py archive --reuse-key`,
+`manual.py generate --generation-approved --reuse-key`(두 옵션 순서 무관), `manual.py preview --reuse-key`는
+명령마다 일회용 코드로 읽기를 승인하면 도구가 저장된 R2 네 필드를 읽는다. upload 외에는
 FAL_KEY도 함께 읽는다. /dev/tty에 표시된 계정/버킷 SHA-256을 3절과 같은 방법으로
-독립 확인한 지문과 전부 대조한 뒤 새 코드로 승인한다. generate와 preview는 이 옵션을
-받지 않는다. 해시 입력, 학습 총액 확인과 실행 승인은 그대로 필요하다.
+독립 확인한 지문과 전부 대조한 뒤 새 코드로 승인한다. 해시 입력, 학습·생성 총액 확인과
+실행 승인은 그대로 필요하다. 읽기 승인을 거절하면 키를 읽지 않고 작업자도 시작하지 않는다.
 `manual.py archive --rescue --reuse-key`(두 옵션 순서 무관)는 R2 네 필드만 읽고 FAL_KEY는 읽지 않는다.
 
 설치·두 점검 PASS,
@@ -402,22 +403,61 @@ manifest/result.json 순서로 조건부 저장하고 각 객체를 다시 읽�
 
 ### 4. 별도 유료 생성 승인 후에만
 
-현재 승인에는 [첫 생성](https://fal.ai/models/fal-ai/flux-2/lora/api)이 포함되지 않는다.
-승인과 요금을 별도로 확인한 관리자만 첫 명령의 플래그와 확인 코드를 사용한다.
-저장된 가중치를 서명해 1024×1024 PNG 한 장만 요청한다.
+[첫 생성](https://fal.ai/models/fal-ai/flux-2/lora/api)은 학습과 별개로 승인한다. 사용자는
+샘플 1장을 **총 USD 0.03 이하**로 승인했다. [공식 요금](https://fal.ai/models/fal-ai/flux-2/lora)은
+메가픽셀당 0.021이며 1024×1024(약 1.05 MP) 1장은 약 0.022다. 저장된 가중치를 서명해
+PNG 한 장만 요청한다. 일반 archive와 `archive --rescue` 결과 모두 같은 archive.receipt에서 이어진다.
 
 ```bash
 sudo /usr/bin/python3 -IB manual.py generate --generation-approved
 ```
 
-생성 완료 직후 별도로 실행한다.
+저장 키는 `--reuse-key`를 덧붙인다. 키 입력 방식과 무관하게 매번 계정/버킷 지문을
+확인한다. 별도 유료 승인 코드 뒤 관리자가 **실행 직전** 공식 요금 화면을 다시 보고 1장
+총 USD를 입력한다. `0.xxxxxx` 형식의 0 초과 0.03 이하만 받는다. 입력부터 전송 허가까지
+120초를 넘기면 POST 전에 차단한다. 마지막 코드로 1회 제출을 승인한다.
+
+요청은 num_inference_steps=28과 고정 seed 560056을 명시한다. generate.intent에 USD 요금,
+steps, seed, 엔드포인트, attempts=1, 업로드 해시, 대상 지문, 가중치 해시를 남겨 같은 입력으로
+재현할 수 있다. 관리자 프로세스는 작업자가 만든 의도를 이 값과 정확히 대조한 뒤에만 기록한다.
+intent는 POST 허가 전에 배타 생성한다. 이후 실패·시간 초과·응답 유실이 있어도 다시 제출하지
+않는다. 1회 제한과 재시도 금지는 유지된다.
+
+생성 완료 직후 별도로 실행한다. 저장 키는 `--reuse-key`를 덧붙인다.
 
 ```bash
 sudo /usr/bin/python3 -IB manual.py preview
 ```
 
-안전 판정과 RGB PNG 구조·해상도를 확인해 preview/first.png에 저장한다. 지원하지 않는
-호스트·색상·부가 청크는 거부한다. 관리자가 결과의 스타일과 품질을 직접 비교한다.
+X-Fal-Store-IO: 0이므로 완료 후 큐 결과는 3절과 같이 1시간(10 KB 이상은 6분)이 지나면
+다시 받을 수 없다. 완료를 확인하면 바로 실행한다. 상태 GET 202(IN_QUEUE·IN_PROGRESS)는
+PENDING(2)으로 끝나며 원본을 받지 않는다. 같은 명령만 다시 실행한다.
+
+안전 판정 후 받은 원본(최대 12 MB)은 **형식 검사 전에** root 전용 로컬 파일로 먼저 보관한다.
+ggill 작업자는 root 파일에 쓸 수 없으므로 원본을 쓰기·크기 변경을 봉인한 memfd로 관리자
+프로세스에 넘긴다. 관리자는 봉인, 크기, SHA-256을 확인하고
+/var/lib/ggyaal-illustrator/preview/first.raw(root:root 0600, 단일 링크)를 배타 생성해
+파일·디렉터리를 fsync한 뒤 원장 preview.raw에 {"sha256", "size"}를 기록한다.
+상위 /var/lib/ggyaal-illustrator는 rescue와 같이 관리자가 준비한 root:root 0700이어야 하며
+preview 디렉터리는 없으면 0700으로 만든다. generate와 preview는 이 경로가 안전하지 않거나
+원본·preview.raw가 이미 있으면 키를 읽기 전에 중단한다. 즉 결과를 보관할 수 없으면 생성 요금을 쓰지 않는다.
+이후 형식 검사가 실패해도 원본과 기록은 남고 preview는 다시 실행되지 않는다. 관리자가 원본을 직접
+확인한다. 파일 생성 후 기록 전에 중단되면 원본 파일만 남고 역시 재실행이 차단된다. 지우거나 덮어쓰지 않는다.
+
+형식은 1024×1024, 8비트 RGB, 비인터레이스 PNG만 받는다. 기존 IHDR·IDAT·IEND만 허용하던
+기준을 [PNG 명세](https://www.w3.org/TR/png-3/) 5.4·5.6절에 따라 일부 완화했다. 보조 청크
+(첫 글자 소문자)는 복원 화소를 바꾸지 않아 디코더가 무시해도 된다. 그중 아래 알려진 청크만 받는다.
+
+- 고정 길이 색 공간·밀도 sRGB(1, 0~3), gAMA(4), cHRM(32), pHYs(9, 단위 0·1)는 첫 IDAT 앞에서
+  각 1회만 허용하고 저장 사본에 유지한다.
+- tEXt·zTXt·iTXt·tIME(7바이트, 1회)·iCCP(IDAT 앞 1회, sRGB와 공존 불가)는 허용하되 저장 사본에서 뺀다.
+  생성 메타데이터에 프롬프트나 서명 URL이 들어갈 수 있기 때문이다. 원본은 로컬에만 남는다.
+- PLTE와 그 밖의 핵심 청크, 모르는 보조 청크, 순서·중복·CRC 오류, IDAT 분리, IEND 뒤 데이터는 거부한다. 반복 가능한 텍스트를 포함해 청크는 모두 4,096개까지다.
+  관리자는 봉인 여부를 먼저 확인한 뒤 크기를 본다. intent는 raw·stored 두 SHA-256만 받는다.
+
+통과하면 정리한 사본을 preview/first.png에 조건부 저장하고 다시 읽어 대조한다.
+preview.intent와 preview.receipt에는 원본과 저장 사본의 SHA-256을 함께 기록한다.
+관리자가 결과의 스타일과 품질을 직접 비교한다.
 
 ### 중단과 보안 경계
 
