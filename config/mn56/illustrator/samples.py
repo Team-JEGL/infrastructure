@@ -269,6 +269,10 @@ class Worker:
             self.ask(["intent", name(self.set_id, nn, "store.intent"), record])
             self.storage.store(key(self.set_id, nn), stored)
             self.ask(["receipt", name(self.set_id, nn, "store.receipt"), record])
+        if monotonic() > self.started + STORE_BUDGET:
+            # Every image is final; --collect writes only the manifest.
+            self.ask(["pending"])
+            return False
         progress.get().stage = "sample/manifest"
         document = encode(self.fetch(["manifest"]))
         record = dict(sha256=digest(document))

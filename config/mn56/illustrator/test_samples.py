@@ -356,6 +356,34 @@ class SampleSet(unittest.TestCase):
         self.assertEqual([i["status"] for i in self.manifest()["images"]],
                          ["stored", "stored", "stored", "failed", "stored"])
 
+    def test_manifest_waits_for_next_collect_after_budget(self):
+        self.fake_clock()
+        real = samples.Worker.collect
+
+        def late(worker, plan, kept):
+            # Every image is stored before the clock passes the store budget.
+            store = worker.storage.store
+
+            def timed(name, data):
+                result = store(name, data)
+                if name.endswith("05.png"):
+                    self.clock[0] = samples.STORE_BUDGET + 1
+                return result
+            worker.storage.store = timed
+            return real(worker, plan, kept)
+
+        with patch("samples.Worker.collect", late), self.assertRaises(manual.Pending):
+            self.run_set()
+        self.assertTrue(self.object("05.png"))
+        self.assertIsNone(self.object("manifest.json"))
+        self.assertFalse(self.ledger(kind="manifest.intent").exists())
+        self.clock[0] = 0.0
+        with patch("admin.existing", wraps=admin.existing) as read:
+            self.run_set("--collect", "--reuse-key")
+        read.assert_called_once_with("r2")
+        self.assertEqual([i["status"] for i in self.manifest()["images"]], ["stored"] * 5)
+        self.assertEqual(len(self.posts), 5)
+
     def test_invalid_image_skips_only_that_image(self):
         bad = self.image[:-12] + chunk(b"zzZz", b"unknown") + self.image[-12:]
         self.images["01"] = bad

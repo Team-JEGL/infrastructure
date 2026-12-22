@@ -799,9 +799,10 @@ def sample_flow(options, ledger):
         packet, fds = yield True
 
     else:
-        require(packet == ["manifest"] and not fds)
-        yield from sample_manifest(set_id, definition, records, ledger, write)
-        state.stage = "sample/완료"
+        if packet != ["pending"] or fds:
+            require(packet == ["manifest"] and not fds)
+            yield from sample_manifest(set_id, definition, records, ledger, write)
+            state.stage = "sample/완료"
     if abandoned:
         # Report the submission that stopped the set, not the later collection.
         state.stage = f"sample/{abandoned[0]}/POST"
