@@ -160,23 +160,41 @@ class Storage:
     def __init__(self, account, bucket, credentials, permit):
         require(re.fullmatch("[a-f0-9]{32}", account))
         require(re.fullmatch("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", bucket))
-        self.base = f"https://{account}.r2.cloudflarestorage.com/{bucket}/{styles.prefix()}"
+        self.root = f"https://{account}.r2.cloudflarestorage.com/{bucket}/"
+        self.base = self.root + styles.prefix()
         self.version = styles.version()
         self.scope = digest(self.base.encode())
         self.credentials = credentials
         self.permit = permit
 
     def signed(self, name, data=None, share=False):
-        from botocore.auth import S3SigV4Auth, S3SigV4QueryAuth
-        from botocore.awsrequest import AWSRequest
         # Names belong to the version this storage was created for, never another one.
         require(self.version == styles.version())
-        require(name == styles.data() or
-                re.fullmatch(r"adapter/model\.safetensors|adapter/config\.json|manifest/result\.json|preview/first\.png"
-                             r"|samples/" + self.version + r"-[a-z0-9]+(?:-[a-z0-9]+){0,4}/(?:0[1-9]\.png|manifest\.json)", name))
+        if self.version == styles.BLEND:
+            # Only blend-<set>/NN.png and manifest.json under styles/first/blend/.
+            require(re.fullmatch(r"blend-[a-z0-9]+(?:-[a-z0-9]+){0,4}/(?:0[1-9]\.png|manifest\.json)", name))
+        else:
+            require(name == styles.data() or
+                    re.fullmatch(r"adapter/model\.safetensors|adapter/config\.json|manifest/result\.json|preview/first\.png"
+                                 r"|samples/" + self.version + r"-[a-z0-9]+(?:-[a-z0-9]+){0,4}/(?:0[1-9]\.png|manifest\.json)", name))
+        return self._sign(self.base + name, data, share)
+
+    def scope_of(self, version):
+        """Upload target digest of a stored version, as its upload.receipt records it."""
+        require(version in styles.VERSIONS)
+        return digest((self.root + styles.prefix(version)).encode())
+
+    def shared_adapter(self, version):
+        # Blend storage only: a 15-minute GET URL for one stored version's weights, never a PUT.
+        require(self.version == styles.version() == styles.BLEND and version in styles.VERSIONS)
+        return self._sign(self.root + styles.prefix(version) + "adapter/model.safetensors", None, True)
+
+    def _sign(self, url, data, share):
+        from botocore.auth import S3SigV4Auth, S3SigV4QueryAuth
+        from botocore.awsrequest import AWSRequest
         put = data is not None
         require(not (share and put))
-        req = AWSRequest(method="PUT" if put else "GET", url=self.base + name,
+        req = AWSRequest(method="PUT" if put else "GET", url=url,
                          data=data, headers={"If-None-Match": "*"} if put else {})
         signer = S3SigV4QueryAuth if share else S3SigV4Auth
         signer(self.credentials, "s3", "auto", **({"expires": 900} if share else {})).add_auth(req)

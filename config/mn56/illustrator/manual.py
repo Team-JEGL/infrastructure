@@ -512,7 +512,7 @@ def work(peer):
     require(struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1:] == (0, 0))
     options, values = receive(peer)
     # Every name below (R2 prefix, dataset key, sample keys) follows the administrator's version.
-    styles.select(options["style_version"])
+    styles.select(options["style_version"], options.get("combination"))
     action = options["action"]
     ledger = RemoteLedger(peer, options)
     creds = Credentials(values["R2_ACCESS_KEY_ID"], values["R2_SECRET_ACCESS_KEY"])
@@ -625,12 +625,24 @@ def sample_operator(set_id, *, reuse=False, collect=False):
         require(admin.prop(unit, "ActiveState") in ("inactive", "failed"))
     # Only the reviewed checkout's definition. Prompts and seeds are never typed in.
     definition = samples.load(set_id)
+    blend = samples.blended(definition)
+    if blend:
+        # The ledger names of a blend carry its versions and scales (starlit-blend-v0001s080-...).
+        styles.select(styles.BLEND, samples.tag(definition))
     ledger = Ledger()
     count = len(definition["images"])
-    records = {name: ledger.read(name) for name in ("upload.receipt", "archive.receipt")}
-    weights = records["archive.receipt"]["weights"]
-    require(type(weights) is str and re.fullmatch(HEX, weights))
-    require(records["archive.receipt"]["trigger"] == definition["trigger"])
+    if blend:
+        # Read-only: each combined version's own upload and archive receipts.
+        records = {item["version"]: {name: ledger.read(name, item["version"])
+                                     for name in ("upload.receipt", "archive.receipt")}
+                   for item in definition["loras"]}
+        components, weights, dataset = samples.combination(definition, records)
+    else:
+        records = {name: ledger.read(name) for name in ("upload.receipt", "archive.receipt")}
+        components, weights = None, records["archive.receipt"]["weights"]
+        require(type(weights) is str and re.fullmatch(HEX, weights))
+        require(records["archive.receipt"]["trigger"] == definition["trigger"])
+        dataset = records["upload.receipt"]["hashes"][2]
     folder = sample_folder(set_id)
     started = os.path.lexists(Ledger.path(samples.name(set_id)))
     for kind in ("manifest.intent", "manifest.receipt"):
@@ -659,12 +671,19 @@ def sample_operator(set_id, *, reuse=False, collect=False):
         if fal:
             values.update(admin.environment("fal", getpass.getpass))
     storage = Storage(values["R2_ACCOUNT_ID"], values["R2_BUCKET"], None, None)
-    require(records["upload.receipt"]["target"] == storage.scope)
+    if blend:
+        for version, receipts in records.items():
+            require(receipts["upload.receipt"]["target"] == storage.scope_of(version))
+    else:
+        require(records["upload.receipt"]["target"] == storage.scope)
     scope = digest(f"{values['R2_ACCOUNT_ID']}/{values['R2_BUCKET']}".encode())
     admin.confirm_target("sample-set", scope, manual=True)
     challenge("Install/fal/R2 PASS, same accounts, reviewed merge, private exclusive R2, free quota?")
     options = dict(action="sample-set", sample_set=set_id, definition=definition, records=records,
-                   target=storage.scope, style_version=styles.version())
+                   target=storage.scope, style_version=styles.version(),
+                   lora=dict(weights=weights, dataset=dataset, components=components))
+    if blend:
+        options["combination"] = samples.tag(definition)
     if collect:
         challenge(f"Fetch {set_id} results and store private copies once, no fal POST?")
         options.update(mode="collect", plan=plan)
@@ -680,8 +699,12 @@ def sample_operator(set_id, *, reuse=False, collect=False):
     require(total_usd == unit_usd * count)
     options.update(mode="submit", unit=unit, total=total, checked=monotonic())
     c = definition["conditions"]
+    if blend:
+        lora = " + ".join(f"{item['version']} {item['scale']}" for item in definition["loras"])
+    else:
+        lora = c["lora_scale"]
     challenge(f"{count} images, seeds {seeds[0]}-{seeds[-1]}, {c['num_inference_steps']} steps, "
-              f"guidance {c['guidance_scale']}, LoRA {c['lora_scale']}, no retry, submit now?")
+              f"guidance {c['guidance_scale']}, LoRA {lora}, no retry, submit now?")
     return options, values
 
 
@@ -734,11 +757,11 @@ def sample_flow(options, ledger):
         state.reason = "worker"
 
     if options["mode"] == "submit":
-        upload, archive = options["records"]["upload.receipt"], options["records"]["archive.receipt"]
-        weights, unit = archive["weights"], options["unit"]
+        lora = options["lora"]
+        weights, unit = lora["weights"], options["unit"]
         require(0 <= monotonic() - options["checked"] <= 120)
-        write(samples.name(set_id), samples.set_intent(set_id, definition, upload, weights,
-                                                       unit, options["total"]))
+        write(samples.name(set_id), samples.set_intent(set_id, definition, options["target"], lora["dataset"],
+                                                       weights, unit, options["total"]))
         plan = []
         for index, image in enumerate(definition["images"]):
             nn = image["id"]
@@ -837,7 +860,8 @@ def sample_flow(options, ledger):
     else:
         if packet != ["pending"] or fds:
             require(packet == ["manifest"] and not fds)
-            yield from sample_manifest(set_id, definition, records, ledger, write)
+            yield from sample_manifest(set_id, definition, records, ledger, write,
+                                       options["lora"]["components"])
             state.stage = "sample/완료"
     if abandoned:
         # Report the submission that stopped the set, not the later collection.
@@ -847,8 +871,8 @@ def sample_flow(options, ledger):
     return outcome if packet != ["pending"] else "pending"
 
 
-def sample_manifest(set_id, definition, records, ledger, write):
-    document = samples.manifest(set_id, definition, records)
+def sample_manifest(set_id, definition, records, ledger, write, components):
+    document = samples.manifest(set_id, definition, records, components)
     require(all(item["status"] in samples.FINAL for item in document["images"]))
     packet, fds = yield document
     record = dict(sha256=digest(samples.encode(document)))
@@ -937,7 +961,7 @@ def sample_work(peer, options, storage, queue):
 
     worker = samples.Worker(storage, queue, options, ask, fetch, keep, accepted)
     if options["mode"] == "submit":
-        plan = worker.submit(options["records"]["archive.receipt"]["weights"], options["unit"], MODEL)
+        plan = worker.submit(options["lora"]["weights"], options["unit"], MODEL)
     worker.collect(plan, kept)
 
 
@@ -1029,6 +1053,7 @@ def main(args):
     logging.disable(logging.CRITICAL)
     state = Progress()
     progress.set(state)
+    explicit = "--style-version" in args
     if not (len(args) == 1 and re.fullmatch(r"ggill-starlit-[0-9a-f]{48}\.service", args[0])):
         # The worker takes its version from the administrator's options instead.
         args = style_option(args)
@@ -1042,6 +1067,10 @@ def main(args):
         flags = args[3:]
         require(len(args) >= 3 and args[1] == "--set" and len(set(flags)) == len(flags)
                 and set(flags) <= {"--reuse-key", "--collect"})
+        if type(args[2]) is str and args[2].startswith(styles.BLEND + "-"):
+            # A blend names its versions in sample_sets.json; --style-version is refused.
+            require(not explicit)
+            styles.select(styles.BLEND)
         return launch("sample-set", reuse="--reuse-key" in flags,
                       sample=(args[2], "--collect" in flags))
     require("--rescue" not in args)

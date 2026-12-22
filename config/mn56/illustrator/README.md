@@ -613,6 +613,44 @@ sudo /usr/bin/python3 -IB manual.py sample-set --set v0002-people-1 --style-vers
 - archive, generate, preview, sample-set은 v0001과 같은 절차를 v0002 이름으로 수행한다.
   v0002 세트는 `--style-version v0002`에서만, v0001 세트는 기본값에서만 실행된다.
 
+## LoRA 조합 시험 세트(blend-a, blend-b, blend-c)
+
+재학습 없이 저장된 v0001과 v0002 LoRA를 추론할 때 함께 적용해 비교한다. 학습, 업로드, 보관은 없고
+5절 sample-set과 같은 절차로 fal 요청만 보낸다. **세트마다 병합 후 별도 유료 승인**이 필요하다.
+
+- 근거: [fal-ai/flux-2/lora 스키마](https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=fal-ai/flux-2/lora)의
+  `loras`는 `{path, scale}` 배열(최대 3개, scale 0~4)이다. [요금](https://fal.ai/models/fal-ai/flux-2/lora)은
+  메가픽셀당 0.021달러이며 LoRA **합계** 크기가 2 GB를 넘을 때만 할증(2~3 GB 1.5배 …)한다.
+  가중치는 버전당 1 GB 이하만 보관하므로 두 개를 합쳐도 2 GB 이하이고 할증 대상이 아니다.
+- 정의는 `sample_sets.json`의 `blend-*`이다. 프롬프트, 시드 560101~560105, 1024×1024 PNG와 생성 조건은
+  `v0001-people-1`과 같고, `conditions.lora_scale` 대신 `loras`에 버전별 scale을 둔다.
+
+| 세트 | 조합 | 원장 이름 접두어 |
+| --- | --- | --- |
+| blend-a | v0001 0.8 + v0002 0.4 | `starlit-blend-v0001s080-v0002s040-` |
+| blend-b | v0001 0.7 + v0002 0.7 | `starlit-blend-v0001s070-v0002s070-` |
+| blend-c | v0001 1.0 + v0002 0.3 | `starlit-blend-v0001s100-v0002s030-` |
+
+- scale은 0 초과 2 이하, 0.01 단위 실수만 받는다. 버전은 서로 다른 2~3개다. 하나라도 어기면 키를 읽기 전에 거부한다.
+- 단일 LoRA 세트(`v0001-people-1`, `v0002-people-1`)의 정의, 요청 본문(`loras` 1개, `lora_scale`), 원장 이름, R2 경로는 그대로다.
+
+```bash
+sudo /usr/bin/python3 -IB manual.py sample-set --set blend-a
+```
+
+- `--style-version`은 받지 않는다(조합할 버전은 정의에 있다). `--reuse-key`, `--collect`는 5절과 같다.
+- 관리자는 각 버전 원장의 `upload.receipt`와 `archive.receipt`를 **읽기만** 한다. 둘 다 있어야 하며 트리거가 정의와
+  같고, 업로드 대상이 같은 계정·버킷의 해당 버전 경로여야 한다. v0001·v0002 원장과 R2 객체는 바뀌지 않는다.
+- 요청마다 두 가중치(`styles/first/v0001/adapter/model.safetensors`, `styles/first/v0002/...`)에 새 15분 서명 URL을
+  만들어 정의 순서대로 `loras: [{path, scale}, {path, scale}]`에만 넣는다. 키와 URL은 어디에도 남기지 않는다.
+- 원장은 `starlit-blend-<조합>-sample-blend-a.*`로 조합과 scale이 이름에 남는다. 의도의 `weights`와 `dataset`은
+  버전별 가중치·데이터셋 SHA-256과 scale을 묶은 조합 해시다(원장 기록 512바이트 제한).
+- 1장 상한 0.03, 세트 합계 상한 0.15, 재시도 없음은 5절과 같다. 예상 비용은 1장 약 0.022(1.048576 MP × 0.021),
+  세트 5장 약 0.110, 세 세트 약 0.330달러다. 실행 직전 공식 요금을 다시 보고 입력한다.
+- 결과: R2 `ggyaal-illustrator/styles/first/blend/<세트>/01.png`~`05.png`와 `manifest.json`, 로컬 원본은
+  `/var/lib/ggyaal-illustrator/samples/<세트>/`. 매니페스트에는 5절 항목에 더해 `combination`과
+  `loras`(버전, scale, 가중치·데이터셋 SHA-256)가 있다.
+
 ## 선택 기능 · 브라우저에서 fal 무료 확인 1회 승인
 
 기존 TTY 명령과 설치기는 그대로 유지한다. 이 경로는 설치·권한 부여·자동 실행을 하지 않는다.

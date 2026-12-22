@@ -17,9 +17,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from providers import GENERATION, MODEL, SIZES, generation
+from providers import GENERATION, MODEL, SIZES, generation, lora_label, parse_loras
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
+# lora_version of an IMAGE_LORAS blend, e.g. v0001:0.8+v0002:0.4.
+BLEND_VERSION = re.compile(r"[A-Za-z0-9_.-]{1,32}:[0-9.]{1,4}(?:\+[A-Za-z0-9_.-]{1,32}:[0-9.]{1,4}){1,2}")
 TRIGGER = re.compile(r"[a-z0-9_]{1,64}")
 AXES = ("viewpoint", "pose", "distance", "lighting")
 PROMPT_BYTES = 8000
@@ -240,6 +242,19 @@ def load_templates(path):
     return version, result
 
 
+def lora_version(env):
+    """IMAGE_LORA_VERSION, or the IMAGE_LORAS combination. "" (not ready) if they disagree."""
+    configured = env.get("IMAGE_LORA_VERSION", "")
+    if not env.get("IMAGE_LORAS", ""):
+        # A combination label is never accepted for a single LoRA.
+        return configured if IDENT.fullmatch(configured) else ""
+    try:
+        label = lora_label(parse_loras(env["IMAGE_LORAS"]))
+    except ValueError:
+        return ""
+    return label if configured in ("", label) else ""
+
+
 @dataclass(frozen=True)
 class Plan:
     prompt: str
@@ -273,7 +288,7 @@ class Policy:
         policy = cls(
             Blocklist.load(env["IMAGE_BLOCKLIST"]),
             env.get("IMAGE_STYLE_ID", ""),
-            env.get("IMAGE_LORA_VERSION", ""),
+            lora_version(env),
             env.get("IMAGE_LORA_TRIGGER", ""),
             templates,
             version,
@@ -288,7 +303,7 @@ class Policy:
     def ready(self):
         return bool(
             IDENT.fullmatch(self.style_id)
-            and IDENT.fullmatch(self.lora_version)
+            and (IDENT.fullmatch(self.lora_version) or BLEND_VERSION.fullmatch(self.lora_version))
             and TRIGGER.fullmatch(self.trigger)
         )
 

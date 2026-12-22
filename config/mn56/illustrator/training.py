@@ -34,7 +34,12 @@ CHECKS = {"install", "fal", "r2", "visual_review", "metadata",
 class Ledger:
     """Administrator side only. Keep the existing exclusive admin lock throughout."""
     @staticmethod
-    def path(name):
+    def path(name, version=None):
+        if version is not None:
+            # A blend set reads, never writes, the receipts of the versions it combines.
+            require(styles.version() == styles.BLEND and version in styles.VERSIONS
+                    and name in ("upload.receipt", "archive.receipt"))
+            return admin.state_directory() / "ledger" / (styles.ledger_prefix(version) + name)
         require(name in ("train.second.intent", "train.third.intent", "train.accepted", "train-v2.accepted",
                          "preview.raw") or
                 re.fullmatch(r"(upload|train|train-v2|generate|archive|preview)\.(intent|receipt)", name) or
@@ -48,8 +53,8 @@ class Ledger:
         require(len(data) <= 512)
         admin.save(self.path(name), data)
 
-    def read(self, name):
-        return json.loads(admin.read_record(self.path(name)))
+    def read(self, name, version=None):
+        return json.loads(admin.read_record(self.path(name, version)))
 
     def keep(self, data):
         # Exclusive root-only original. A failed format check never removes it.

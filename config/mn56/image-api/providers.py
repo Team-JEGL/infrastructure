@@ -25,6 +25,12 @@ SIZES = frozenset(
 # D64 (user-approved): an R2 LoRA reaches fal only as a short presigned GET.
 LORA_TTL = 600
 LORA_KEY = re.compile(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.safetensors")
+# IMAGE_LORAS: one style blending 2-3 R2 LoRAs, each "version:scale:key", comma separated,
+# e.g. v0001:0.8:<v0001 key>,v0002:0.4:<v0002 key>. fal takes at most 3 loras (scale
+# 0-4); ours are (0, 2] in steps of 0.01. Exclusive with IMAGE_LORA and IMAGE_LORA_R2_KEY.
+MAX_LORAS = 3
+LORA_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,32}")
+LORA_SCALE = re.compile(r"[0-2](?:\.[0-9]{1,2})?")
 
 
 # Sent explicitly so a fal default change cannot silently change output for a seed.
@@ -41,6 +47,35 @@ REQUEST_ID = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 # Queue URLs carry the fal key, so only this exact host is ever polled.
 QUEUE_HOST = "queue.fal.run"
 QUEUE_PATH = re.compile(r"/fal-ai/flux-2(?:/[a-z0-9-]+)*/requests/")
+
+
+def parse_loras(text):
+    """[(version, scale, key)] from IMAGE_LORAS; ValueError if malformed."""
+    if not isinstance(text, str):
+        raise ValueError
+    loras = []
+    for item in text.split(","):
+        parts = item.split(":")
+        if len(parts) != 3:
+            raise ValueError
+        version, scale, key = parts
+        if (
+            not LORA_LABEL.fullmatch(version)
+            or not LORA_SCALE.fullmatch(scale)
+            or not 0 < float(scale) <= 2
+            or not LORA_KEY.fullmatch(key)
+        ):
+            raise ValueError
+        loras.append((version, float(scale), key))
+    if not 2 <= len(loras) <= MAX_LORAS or len({v for v, _, _ in loras}) != len(loras) \
+            or len({k for _, _, k in loras}) != len(loras):
+        raise ValueError
+    return loras
+
+
+def lora_label(loras):
+    """Combination shown as lora_version, e.g. v0001:0.8+v0002:0.4."""
+    return "+".join(f"{version}:{scale:g}" for version, scale, _ in loras)
 
 
 def generation(env):
@@ -137,6 +172,7 @@ class Fal:
         self.model = env.get("IMAGE_MODEL")
         self.weights = env.get("IMAGE_LORA", "")
         self.lora_key = env.get("IMAGE_LORA_R2_KEY", "")
+        self.loras = env.get("IMAGE_LORAS", "")
         # signer(key) -> presigned R2 GET URL. Never stored, logged or returned.
         self.signer = signer
         self.key = env.get("FAL_KEY")
@@ -147,6 +183,15 @@ class Fal:
         # a fal.media URL, or an R2 key handed to fal as a short presigned URL.
         if self.model != MODEL or not self.key:
             return False
+        if self.loras:
+            # A blend: R2 keys only, each signed per submit like IMAGE_LORA_R2_KEY.
+            if self.weights or self.lora_key or self.signer is None:
+                return False
+            try:
+                parse_loras(self.loras)
+            except ValueError:
+                return False
+            return True
         if self.weights and not self.lora_key:
             return fal_media(self.weights)
         return bool(
@@ -188,9 +233,7 @@ class Fal:
             QUEUE + self.model,
             {
                 "prompt": plan.prompt,
-                "loras": [
-                    {"path": self.weights or self.signer(self.lora_key), "scale": 1}
-                ],
+                "loras": self.lora_list(),
                 "image_size": plan.image_size,
                 "seed": plan.seed,
                 "enable_safety_checker": True,
@@ -199,6 +242,15 @@ class Fal:
                 **plan.params,
             },
         ))
+
+    def lora_list(self):
+        # Fresh presigned URLs per submit, never stored on the object.
+        if self.loras:
+            return [
+                {"path": self.signer(key), "scale": scale}
+                for _, scale, key in parse_loras(self.loras)
+            ]
+        return [{"path": self.weights or self.signer(self.lora_key), "scale": 1}]
 
     def result(self, ticket):
         # Only URLs fal returned for this request, re-checked after the DB round trip.

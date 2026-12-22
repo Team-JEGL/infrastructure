@@ -1,4 +1,5 @@
-"""Fixed-seed sample sets for one stored LoRA. Shared by the administrator and worker.
+"""Fixed-seed sample sets for one stored LoRA, or a blend of stored LoRAs. Shared by the
+administrator and worker.
 
 The administrator reads sample_sets.json from the reviewed checkout and passes the
 definition to the worker. Every per-image intent is rebuilt on both sides and must
@@ -18,8 +19,9 @@ from training import RAW_LIMIT, check_preview
 from transfer import GENERATE, Pending, progress
 
 DEFINITIONS = Path(__file__).resolve().parent / "sample_sets.json"
-# The set id starts with the LoRA version it samples (v0001-people-1, v0002-people-1).
-SET_ID = "(?:" + "|".join(styles.VERSIONS) + r")-[a-z0-9]+(?:-[a-z0-9]+){0,4}"
+# The set id starts with the LoRA version it samples (v0001-people-1, v0002-people-1), or
+# with "blend" for an inference-time combination of stored versions (blend-a).
+SET_ID = "(?:" + "|".join((*styles.VERSIONS, styles.BLEND)) + r")-[a-z0-9]+(?:-[a-z0-9]+){0,4}"
 IMAGE_ID = r"0[1-9]"
 # Hard caps independent of the configuration file: USD 0.03 per image, 0.15 per set.
 UNIT_LIMIT = Decimal("0.03")
@@ -31,6 +33,10 @@ CONDITIONS = {
     "num_inference_steps": int, "guidance_scale": float, "acceleration": str,
     "enable_prompt_expansion": bool, "enable_safety_checker": bool,
 }
+# fal-ai/flux-2/lora accepts at most 3 loras, each scale 0..4. Ours: 2..3 distinct stored
+# versions, each scale in (0, 2] in steps of 0.01, so the ledger tag (s080 = 0.80) is exact.
+MAX_LORAS = 3
+MAX_SCALE = 2.0
 # fal queue status polling inside one worker (RuntimeMaxSec=600).
 POLL_SECONDS = 5
 POLL_BUDGET = 420
@@ -49,23 +55,52 @@ def price(text):
     return value
 
 
+def scale(value):
+    require(type(value) is float and 0 < value <= MAX_SCALE)
+    exact = Decimal(repr(value))
+    require(exact == exact.quantize(Decimal("0.01")))
+    return value
+
+
+def blended(definition):
+    return "loras" in definition
+
+
+def tag(definition):
+    """Ledger tag of a blend, e.g. v0001s080-v0002s040 for v0001 0.8 + v0002 0.4."""
+    return "-".join(f"{item['version']}s{round(item['scale'] * 100):03}" for item in definition["loras"])
+
+
 def validate(set_id, definition):
     require(type(set_id) is str and len(set_id) <= 40 and re.fullmatch(SET_ID, set_id))
     # A set runs only under the selected version: its ledger names, folder and R2 prefix.
     require(set_id.split("-")[0] == styles.version())
-    require(type(definition) is dict and set(definition) == {
-        "style", "trigger", "endpoint", "conditions", "price_limit_usd", "images"})
+    blend = styles.version() == styles.BLEND
+    keys = {"style", "trigger", "endpoint", "conditions", "price_limit_usd", "images"}
+    require(type(definition) is dict and set(definition) == (keys | {"loras"} if blend else keys))
     require(definition["style"] == styles.style() and definition["endpoint"] == GENERATE)
     require(type(definition["trigger"]) is str
             and re.fullmatch(r"[\w-]{1,64}", definition["trigger"], re.ASCII))
+    kinds = {k: v for k, v in CONDITIONS.items() if not (blend and k == "lora_scale")}
     conditions = definition["conditions"]
-    require(type(conditions) is dict and set(conditions) == set(CONDITIONS))
-    require(all(type(conditions[k]) is kind for k, kind in CONDITIONS.items()))
+    require(type(conditions) is dict and set(conditions) == set(kinds))
+    require(all(type(conditions[k]) is kind for k, kind in kinds.items()))
+    if blend:
+        # Each scale lives with its version; there is no single lora_scale.
+        loras = definition["loras"]
+        require(type(loras) is list and 2 <= len(loras) <= MAX_LORAS)
+        for item in loras:
+            require(type(item) is dict and set(item) == {"version", "scale"})
+            require(item["version"] in styles.VERSIONS)
+            scale(item["scale"])
+        require(len({item["version"] for item in loras}) == len(loras))
+    else:
+        require(0 < conditions["lora_scale"] <= MAX_SCALE)
     # check_preview accepts only 1024x1024 8-bit RGB PNG; one image per request.
     require(conditions["width"] == conditions["height"] == 1024)
     require(conditions["output_format"] == "png" and conditions["num_images"] == 1)
     require(conditions["enable_safety_checker"] is True)
-    require(0 < conditions["lora_scale"] <= 2 and 1 <= conditions["num_inference_steps"] <= 50)
+    require(1 <= conditions["num_inference_steps"] <= 50)
     require(0 <= conditions["guidance_scale"] <= 20)
     require(conditions["acceleration"] in ("none", "regular", "high"))
     limits = definition["price_limit_usd"]
@@ -113,14 +148,36 @@ def name(set_id, image=None, kind="intent"):
     return f"sample-{set_id}.{image}.{kind}"
 
 
+def folder(set_id):
+    # Under styles.prefix(): samples/v0001-people-1/, or blend-a/ under styles/first/blend/.
+    return f"{set_id}/" if styles.version() == styles.BLEND else f"samples/{set_id}/"
+
+
 def key(set_id, image=None):
     # R2 object under styles.prefix(), e.g. ggyaal-illustrator/styles/first/v0001/.
-    return f"samples/{set_id}/" + (f"{image}.png" if image else "manifest.json")
+    return folder(set_id) + (f"{image}.png" if image else "manifest.json")
 
 
-def set_intent(set_id, definition, scope, weights, unit, total):
-    return dict(set=set_id, definition=fingerprint(definition), weights=weights, target=scope["target"],
-                dataset=scope["hashes"][2], endpoint=GENERATE, count=len(definition["images"]),
+def combination(definition, receipts):
+    """Blend only. receipts[version] holds that version's upload.receipt and archive.receipt.
+
+    Returns the manifest components and the weights and dataset digests the ledger records
+    in place of one version's hashes (each ledger record stays under 512 bytes)."""
+    components = []
+    for item in definition["loras"]:
+        upload, archive = receipts[item["version"]]["upload.receipt"], receipts[item["version"]]["archive.receipt"]
+        require(type(archive["weights"]) is str and re.fullmatch("[0-9a-f]{64}", archive["weights"]))
+        require(archive["trigger"] == definition["trigger"])
+        components.append(dict(version=item["version"], scale=item["scale"], weights_sha256=archive["weights"],
+                               dataset_sha256=upload["hashes"][2]))
+    encoded = json.dumps(components, sort_keys=True, separators=(",", ":")).encode()
+    datasets = json.dumps([c["dataset_sha256"] for c in components], separators=(",", ":")).encode()
+    return components, digest(encoded), digest(datasets)
+
+
+def set_intent(set_id, definition, target, dataset, weights, unit, total):
+    return dict(set=set_id, definition=fingerprint(definition), weights=weights, target=target,
+                dataset=dataset, endpoint=GENERATE, count=len(definition["images"]),
                 unit_usd=unit, total_usd=total)
 
 
@@ -131,7 +188,16 @@ def image_intent(set_id, definition, image, weights, unit):
                 usd=unit, attempts=1)
 
 
-def payload(definition, image, url):
+def loras(definition, urls):
+    # One fresh signed URL per LoRA, in definition order. A single-LoRA set keeps lora_scale.
+    if blended(definition):
+        require(len(urls) == len(definition["loras"]))
+        return [{"path": url, "scale": item["scale"]} for url, item in zip(urls, definition["loras"])]
+    require(len(urls) == 1)
+    return [{"path": urls[0], "scale": definition["conditions"]["lora_scale"]}]
+
+
+def payload(definition, image, urls):
     c = definition["conditions"]
     return dict(prompt=full_prompt(definition, image), seed=image["seed"],
                 image_size={"width": c["width"], "height": c["height"]},
@@ -139,7 +205,7 @@ def payload(definition, image, url):
                 guidance_scale=c["guidance_scale"], acceleration=c["acceleration"],
                 enable_prompt_expansion=c["enable_prompt_expansion"],
                 enable_safety_checker=c["enable_safety_checker"], output_format=c["output_format"],
-                loras=[{"path": url, "scale": c["lora_scale"]}])
+                loras=loras(definition, urls))
 
 
 def request_path(request_id):
@@ -148,8 +214,11 @@ def request_path(request_id):
     return APP + "/requests/" + request_id
 
 
-def manifest(set_id, definition, records):
-    """Administrator only. records(name) returns a ledger value or None."""
+def manifest(set_id, definition, records, components=None):
+    """Administrator only. records(name) returns a ledger value or None.
+
+    components lists a blend's {"version", "scale", "weights_sha256", "dataset_sha256"}."""
+    require(blended(definition) == (components is not None))
     started = records(name(set_id))
     require(started is not None)
     images = []
@@ -176,12 +245,16 @@ def manifest(set_id, definition, records):
         else:
             item.update(status="not_submitted")
         images.append(item)
-    return dict(set=set_id, style=styles.style(), endpoint=GENERATE, trigger=definition["trigger"],
-                definition_sha256=started["definition"], weights_sha256=started["weights"],
-                dataset_sha256=started["dataset"], conditions=definition["conditions"],
-                pricing=dict(unit_usd=started["unit_usd"], total_usd=started["total_usd"],
-                             limit=definition["price_limit_usd"]),
-                prefix=styles.prefix() + f"samples/{set_id}/", images=images)
+    document = dict(set=set_id, style=styles.style(), endpoint=GENERATE, trigger=definition["trigger"],
+                    definition_sha256=started["definition"], weights_sha256=started["weights"],
+                    dataset_sha256=started["dataset"], conditions=definition["conditions"],
+                    pricing=dict(unit_usd=started["unit_usd"], total_usd=started["total_usd"],
+                                 limit=definition["price_limit_usd"]),
+                    prefix=styles.prefix() + folder(set_id), images=images)
+    if components is not None:
+        # weights_sha256 and dataset_sha256 above are combination digests of these.
+        document.update(loras=components, combination=tag(definition))
+    return document
 
 
 def encode(document):
@@ -217,10 +290,13 @@ class Worker:
             self.ask(["intent", name(self.set_id, nn),
                       image_intent(self.set_id, definition, image, weights, unit)])
             try:
-                # A fresh 15-minute URL per image. It reaches only the fal POST body.
-                url = self.storage.signed(model, share=True).url
+                # Fresh 15-minute URLs per image. They reach only the fal POST body.
+                if blended(definition):
+                    urls = [self.storage.shared_adapter(item["version"]).url for item in definition["loras"]]
+                else:
+                    urls = [self.storage.signed(model, share=True).url]
                 state.stage = f"sample/{nn}/POST"
-                result = self.queue.call(GENERATE, payload(definition, image, url))
+                result = self.queue.call(GENERATE, payload(definition, image, urls))
                 require(isinstance(result, dict))
                 request_id = result.get("request_id")
                 if not isinstance(request_id, str):
