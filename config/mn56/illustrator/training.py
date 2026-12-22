@@ -87,7 +87,7 @@ SINGLE = BEFORE_IDAT | {b"tIME"}
 
 
 def check_preview(data):
-    """Validate the PNG and return the copy to store, without metadata chunks."""
+    """Validate the PNG and return the private copy: text/time/ICC dropped, caBX kept opaque."""
     # Encoders commonly split PNG scanlines across multiple IDAT chunks.
     require(data[:8] == b"\x89PNG\r\n\x1a\n")
     pos, blocks, idat, kept, seen, count = 8, [], [], [], set(), 0
