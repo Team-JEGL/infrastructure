@@ -11,7 +11,7 @@ from http import HTTPStatus
 from pathlib import Path
 
 import images
-from providers import R2, TTL, Fal, GenerationFailed, UnsafeContent
+from providers import LORA_TTL, R2, TTL, Fal, GenerationFailed, UnsafeContent
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 
@@ -232,10 +232,11 @@ def build_app(env):
         )
         if any(not env.get(key, "").strip() for key in required):
             raise ValueError
+        storage = R2(env)
         return Service(
             env["STATE_DIRECTORY"],
-            Fal(env),
-            R2(env),
+            Fal(env, lambda key: storage.sign(key, LORA_TTL)),
+            storage,
             json.loads(env["IMAGE_CALLERS"]),
             int(env.get("IMAGE_BUDGET_CENTS", 0)),
             int(env.get("IMAGE_COST_CENTS", 0)),

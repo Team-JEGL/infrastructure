@@ -11,6 +11,9 @@ from botocore.exceptions import ClientError
 MODEL = "fal-ai/flux-2/lora"
 QUEUE = "https://queue.fal.run/"
 TTL = 300
+# D64 (user-approved): an R2 LoRA reaches fal only as a short presigned GET.
+LORA_TTL = 600
+LORA_KEY = re.compile(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+\.safetensors")
 
 
 class GenerationFailed(Exception):
@@ -33,15 +36,28 @@ def fal_media(url, query=False):
 
 
 class Fal:
-    def __init__(self, env):
+    def __init__(self, env, signer=None):
         self.model = env.get("IMAGE_MODEL")
         self.weights = env.get("IMAGE_LORA", "")
+        self.lora_key = env.get("IMAGE_LORA_R2_KEY", "")
+        # signer(key) -> presigned R2 GET URL. Never stored, logged or returned.
+        self.signer = signer
         self.key = env.get("FAL_KEY")
         self.http = urllib3.PoolManager()
 
     def ready(self):
-        # D64: the LoRA runs only inside fal. The R2 copy is a backup, never a source.
-        return self.model == MODEL and bool(self.key) and fal_media(self.weights)
+        # D64: inference runs only inside fal. Exactly one LoRA source is allowed:
+        # a fal.media URL, or an R2 key handed to fal as a short presigned URL.
+        if self.model != MODEL or not self.key:
+            return False
+        if self.weights and not self.lora_key:
+            return fal_media(self.weights)
+        return bool(
+            self.lora_key
+            and not self.weights
+            and self.signer is not None
+            and LORA_KEY.fullmatch(self.lora_key)
+        )
 
     def read(self, url, payload=None, media=False):
         headers = {} if media else {"Authorization": "Key " + self.key}
@@ -69,7 +85,9 @@ class Fal:
             QUEUE + self.model,
             {
                 "prompt": plan.prompt,
-                "loras": [{"path": self.weights, "scale": 1}],
+                "loras": [
+                    {"path": self.weights or self.signer(self.lora_key), "scale": 1}
+                ],
                 "image_size": plan.image_size,
                 "seed": plan.seed,
                 "enable_safety_checker": True,
@@ -139,7 +157,9 @@ class R2:
             ):
                 raise ValueError
 
-    def sign(self, path):
+    def sign(self, path, ttl=TTL):
+        if not 0 < ttl <= 900:
+            raise ValueError
         return self.client.generate_presigned_url(
-            "get_object", Params={"Bucket": self.bucket, "Key": path}, ExpiresIn=TTL
+            "get_object", Params={"Bucket": self.bucket, "Key": path}, ExpiresIn=ttl
         )

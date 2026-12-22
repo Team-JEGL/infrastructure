@@ -67,7 +67,11 @@ Idempotency-Key: <stable-operation-id>
 ## 정책 D64 반영
 
 - 모델은 fal FLUX.2 [dev] LoRA 엔드포인트(fal-ai/flux-2/lora) 하나다. 현재 fal 키의 허용 모델은 fal-ai/flux-2-trainer-v2와 fal-ai/flux-2/lora뿐이다.
-- LoRA는 fal 안에서만 돈다. IMAGE_LORA는 쿼리·사용자 정보·포트가 없는 https://*.fal.media URL만 허용한다(fal 학습 결과 URL). R2 adapter/model.safetensors 사본은 백업이며 IMAGE_LORA로 쓸 수 없다. preflight의 IMAGE_LORA_R2_KEY는 백업 존재 확인용이다. 학습 결과 URL이 fal.media가 아닌 fal 저장소에 있으면 이 검사를 먼저 바꿔야 한다.
+- 생성(추론)은 fal에서만 한다. MN56이나 다른 GPU에서 LoRA로 직접 추론하는 코드는 없고 만들지 않는다. 가중치는 키 형식 검사(.safetensors, 상대 경로, .. 금지)까지만 한다.
+- LoRA 출처는 둘 중 정확히 하나만 설정한다. 둘 다 있거나 둘 다 없으면 새 생성은 503이다.
+  - IMAGE_LORA_R2_KEY(현재 adapter/model.safetensors): 제출 직전 그 한 번을 위해 600초(상한 900초) R2 서명 GET URL을 만들어 fal의 loras.path로만 넘긴다(사용자 승인). 이 URL은 로그, 응답, DB, PNG·R2 메타데이터, 오류 메시지에 남기지 않으며 Fal 객체에도 보관하지 않는다. 같은 키 재시도는 재제출하지 않으므로 다시 서명하지 않는다. R2 토큰은 이 객체와 illustrations/에 대한 GET·HEAD·PUT 범위만 필요하다.
+  - IMAGE_LORA: 쿼리·사용자 정보·포트가 없는 https://*.fal.media URL(fal 학습 결과 URL)만 허용한다.
+- preflight도 IMAGE_LORA_R2_KEY로 해당 객체를 HEAD만 한다. service.env에 fal.media URL을 쓰는 경우 IMAGE_LORA_R2_KEY는 점검 전용 환경에만 둔다.
 - 그림체 ID(IMAGE_STYLE_ID), LoRA 버전(IMAGE_LORA_VERSION), 트리거 단어(IMAGE_LORA_TRIGGER, 현재 ggyaal_starlit)는 설정값이다. 하나라도 없으면 새 생성은 503 model_unavailable이다.
 - fal 키는 서버 환경 파일에만 있고 응답·로그에 나오지 않는다.
 - 생성한 그림으로 학습하지 않는다. 모든 결과에 training_use=prohibited(R2: training-use)를 남긴다. fal 서면 확인 전에는 결과물을 학습 데이터 경로로 옮기지 않는다.

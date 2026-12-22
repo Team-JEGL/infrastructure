@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import images
-from providers import Fal, UnsafeContent
+from providers import LORA_TTL, R2, Fal, UnsafeContent
 from service import Service, build_app
 from test_service import ENV, PNG, TOKENS, request, service
 
@@ -150,6 +150,101 @@ class ModeTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertFalse(Fal({**ENV, "IMAGE_LORA": url}).ready())
         self.assertTrue(Fal(ENV).ready())
+
+    def test_r2_lora_presigned_never_kept(self):
+        r2 = R2(ENV)
+        env = {
+            **ENV,
+            "IMAGE_LORA": "",
+            "IMAGE_LORA_R2_KEY": "adapter/model.safetensors",
+        }
+        signed = []
+
+        def signer(key):
+            signed.append(r2.sign(key, LORA_TTL))
+            return signed[-1]
+
+        fal = Fal(env, signer)
+        self.assertTrue(fal.ready())
+        sent = []
+
+        def http(method, url, json=None, **kwargs):
+            sent.append(json)
+            data = {
+                0: b'{"request_id":"rid1"}',
+                1: b'{"status":"COMPLETED"}',
+                2: b'{"images":[{"url":"https://v3.fal.media/o"}],"has_nsfw_concepts":[false]}',
+            }.get(len(sent) - 1, PNG)
+            r = Mock(status=200)
+            r.__enter__ = Mock(return_value=r)
+            r.__exit__ = Mock(return_value=False)
+            r.read.return_value = data
+            return r
+
+        fal.http = Mock(request=Mock(side_effect=http))
+        app = service(self.root, fal, self.r2, 600, 6)
+        with redirect_stdout(io.StringIO()) as out:
+            code, body = request(app)
+            self.assertEqual(request(app)[0], 200)
+        self.assertEqual(code, 200)
+        (url,) = signed  # signed once, at the single submission
+        lora = sent[0]["loras"][0]["path"]
+        self.assertEqual(lora, url)
+        self.assertIn("/private/adapter/model.safetensors?", url)
+        self.assertIn("X-Amz-Expires=600", url)
+        signature = url.split("X-Amz-Signature=")[1]
+        with sqlite3.connect(Path(self.root) / "jobs.db") as db:
+            dump = "\n".join(db.iterdump())
+        db.close()
+        stored = self.r2.store.call_args.args
+        for where in (
+            out.getvalue(),
+            json.dumps(body),
+            dump,
+            repr(stored),
+            repr(vars(fal)),
+        ):
+            self.assertNotIn(signature, where)
+            self.assertNotIn("X-Amz", where)
+        # A failed submission after signing must not leak the URL either.
+        fal.http.request.side_effect = TimeoutError(url)
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(request(app, key="two")[1]["state"], "submission_unknown")
+        self.assertNotIn(signature, out.getvalue())
+
+    def test_lora_source_rules(self):
+        base = {**ENV, "IMAGE_LORA": ""}
+        sign = Mock(return_value="https://signed")
+        for env, signer in (
+            ({**ENV, "IMAGE_LORA_R2_KEY": "adapter/model.safetensors"}, sign),
+            ({**base, "IMAGE_LORA_R2_KEY": "adapter/model.safetensors"}, None),
+            ({**base, "IMAGE_LORA_R2_KEY": "../model.safetensors"}, sign),
+            ({**base, "IMAGE_LORA_R2_KEY": "adapter/model.bin"}, sign),
+            ({**base, "IMAGE_LORA_R2_KEY": "/adapter/model.safetensors"}, sign),
+            (base, sign),
+        ):
+            with self.subTest(env=env, signer=signer):
+                self.assertFalse(Fal(env, signer).ready())
+        sign.assert_not_called()
+        r2 = R2(ENV)
+        for ttl in (0, 901):
+            with self.assertRaises(ValueError):
+                r2.sign("adapter/model.safetensors", ttl)
+        self.assertLessEqual(LORA_TTL, 900)
+
+    def test_build_app_wires_r2_signer(self):
+        env = {
+            **ENV,
+            "IMAGE_LORA": "",
+            "IMAGE_LORA_R2_KEY": "adapter/model.safetensors",
+            "STATE_DIRECTORY": self.root,
+            "IMAGE_CALLERS": json.dumps(TOKENS),
+            "IMAGE_BLOCKLIST": str(Path(__file__).with_name("blocklist.example.json")),
+        }
+        app = build_app(env)
+        self.assertTrue(app.fal.ready())
+        url = app.fal.signer("adapter/model.safetensors")
+        self.assertIn("X-Amz-Expires=600", url)
 
     def test_old_schema_migrates(self):
         with sqlite3.connect(Path(self.root) / "jobs.db") as db:
