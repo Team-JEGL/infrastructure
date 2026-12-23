@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
-# Isolated check of config/kafka/acls.json and scripts/kafka-dlt-replay.sh for title.award.events.
-# Starts a throwaway broker (the pinned image of compose.yaml) with --network none,
-# SASL_PLAINTEXT/PLAIN, StandardAuthorizer and allow.everyone.if.no.acl.found=false.
+# Isolated check of config/kafka/acls.json, scripts/kafka-acls.sh and scripts/kafka-dlt-replay.sh
+# for every declared topic. Starts a throwaway broker (the pinned image of compose.yaml) with
+# --network none, SASL_PLAINTEXT/PLAIN, StandardAuthorizer and allow.everyone.if.no.acl.found=false.
 # Passwords are random per run and never leave the temporary directory and the container.
-# Needs docker, jq and openssl. Removes the container on exit.
+# Env-named topics and groups get check-only names. Needs docker, jq and openssl.
+# Removes the container on exit.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
+# Check-only values for the names that environments configure.
+export NOTIFICATION_DELIVERY_TOPIC=acl-check.notification.delivery
+export NOTIFICATION_DLT_TOPIC=acl-check.notification.dlt
+export NOTIFICATION_CONSUMER_GROUP=acl-check-notification
+export USER_PROFILE_DEAD_LETTER_TOPIC=acl-check.user-profile.dlt
+parallel=${KAFKA_ACL_CHECK_PARALLEL:-4}
 topic=title.award.events
 dlt=title.award.events.user-service.dlt
-group='user-service-title'
 image=$(docker compose --env-file .env.example -f compose.yaml config --format json | jq -er '.services.kafka.image')
 name="kafka-acl-check-$(cat /proc/sys/kernel/random/uuid)"
 work=$(umask 077 && mktemp -d)
@@ -22,13 +28,74 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Declared names must match the contract before anything is checked against them.
-jq -e --arg t "$topic" --arg d "$dlt" --arg g "$group" '
-  (.deadLetters[] | select(.name == $d) | .id) as $id |
-  any(.topics[]; .name == $t and any(.consumers[]; .service == "user-service" and .group == $g and .deadLetter == $id))
-' config/kafka/topic-contracts.json >/dev/null || { echo "FAIL contract: $topic/$group/$dlt not declared" >&2; exit 1; }
+plan=$(bash scripts/kafka-acls.sh --plan)
+acl_rows=$(awk -F'\t' '$1 == "ACL"' <<<"$plan")
+consumer_rows=$(awk -F'\t' '$1 == "CONSUMER"' <<<"$plan")
+replay_rows=$(awk -F'\t' '$1 == "REPLAY"' <<<"$plan")
+grep -q . <<<"$replay_rows" || { echo 'FAIL no replayable DLT declared' >&2; exit 1; }
+has_acl() { # PRINCIPAL FLAG NAME OPERATION
+  awk -F'\t' -v p="$1" -v f="$2" -v n="$3" -v o="$4" '$2 == p && $3 == f && $4 == n && $5 == o { found = 1 } END { exit !found }' <<<"$acl_rows"
+}
 
-users=(admin reward-service user-service notification-service ops-dlt-replay replay-no-write)
+# The ACL declaration and the topic contract must agree before anything is checked against them:
+# every contract producer, consumer, group and DLT has its ACL, every ACL topic is a contract
+# topic, and every replayable DLT belongs to the same source topic in both.
+contract=$(jq -er '
+  def topic_name: .name // ($ENV[.nameEnv] // error("unset " + .nameEnv));
+  ([.deadLetters[] | {key: .id, value: (.name // ($ENV[.nameEnv] // error("unset " + .nameEnv)))}] | from_entries) as $dlts |
+  (.topics[] | select(.status != "smoke-only") | topic_name as $t |
+    ["TOPIC", $t],
+    ["ACL", "User:" + .producer, "--topic", $t, "Write"],
+    (.consumers[] |
+      ["CONSUMER", "User:" + .service, $t, (.group // (($ENV[.groupEnv] // error("unset " + .groupEnv)) + (.groupSuffix // "")))],
+      ["ACL", "User:" + .service, "--topic", $dlts[.deadLetter], "Write"])),
+  ((.topics[], .plannedTopics[]) | select(.status != "smoke-only") | ["KNOWN", topic_name]),
+  (.deadLetters[] | select(.name) | ["DLT", .name]) | @tsv
+' config/kafka/topic-contracts.json)
+contract_failures=0
+while IFS=$'\t' read -r kind a b c d; do
+  case $kind in
+    ACL) has_acl "$a" "$b" "$c" "$d" || { echo "FAIL contract: no $d ACL for $a on $c" >&2; contract_failures=1; } ;;
+    CONSUMER) grep -Fxq "CONSUMER"$'\t'"$a"$'\t'"$b"$'\t'"$c" <<<"$consumer_rows" ||
+      { echo "FAIL contract: consumer $a $b $c not declared" >&2; contract_failures=1; } ;;
+  esac
+done <<<"$contract"
+known=$(awk -F'\t' '$1 == "KNOWN" || $1 == "DLT" { print $2 }' <<<"$contract"; echo "$NOTIFICATION_DLT_TOPIC"; echo "$USER_PROFILE_DEAD_LETTER_TOPIC")
+while read -r t; do
+  grep -Fxq -- "$t" <<<"$known" || { echo "FAIL contract: ACL topic $t is not in the topic contract" >&2; contract_failures=1; }
+done < <(awk -F'\t' '$3 == "--topic" { print $4 }' <<<"$acl_rows" | sort -u)
+while IFS=$'\t' read -r _ d s; do
+  got=$(jq -er --arg d "$d" '([.deadLetters[] | select(.name == $d) | .id] | first) as $id |
+    [.topics[] | select(any(.consumers[]?; .deadLetter == $id)) | .name] | join(",")' config/kafka/topic-contracts.json)
+  [[ $got == "$s" ]] || { echo "FAIL contract: replay $d -> $s, contract says $got" >&2; contract_failures=1; }
+done <<<"$replay_rows"
+(( contract_failures == 0 )) || exit 1
+echo "PASS acls.json matches config/kafka/topic-contracts.json"
+
+# An env value that is not a plain resource name (spaces, "*", "<", ">") is refused before any
+# kafka-acls.sh call, so it can never become a wildcard or a split argument. A docker shim
+# records every call; none may happen.
+mkdir "$work/name-shim"
+# shellcheck disable=SC2016 # The shim body is literal.
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s/name-shim/calls"\n' "$work" >"$work/name-shim/docker"
+chmod 700 "$work/name-shim/docker"
+for bad in 'a<b *' '*' 'a b' "<NOTIFICATION_DLT_TOPIC>" 'x>y'; do
+  for mode in --apply --remove --verify; do
+    if ! NOTIFICATION_DLT_TOPIC=$bad PATH="$work/name-shim:$PATH" bash scripts/kafka-acls.sh "$mode" \
+      --container none --bootstrap none:0 --command-config none >/dev/null 2>&1 && [[ ! -e $work/name-shim/calls ]]; then
+      :
+    else
+      echo "FAIL NOTIFICATION_DLT_TOPIC='$bad' was not refused by $mode" >&2
+      exit 1
+    fi
+  done
+done
+echo "PASS names that are not plain resource names are refused before any ACL call"
+
+mapfile -t principals < <(awk -F'\t' '{ print $2 }' <<<"$acl_rows" | sort -u)
+mapfile -t topics < <(awk -F'\t' '$3 == "--topic" { print $4 }' <<<"$acl_rows" | sort -u)
+users=(admin replay-no-write)
+for p in "${principals[@]}"; do users+=("${p#User:}"); done
 declare -A password
 jaas="org.apache.kafka.common.security.plain.PlainLoginModule required"
 for user in "${users[@]}"; do
@@ -81,14 +148,23 @@ for attempt in {1..60}; do
   (( attempt < 60 )) || { echo 'FAIL broker did not become ready' >&2; exit 1; }
   sleep 2
 done
-for t in "$topic" "$dlt"; do
+for t in "${topics[@]}"; do
   kafka admin kafka-topics.sh --create --topic "$t" --partitions 3 --replication-factor 1 >/dev/null
 done
-bash scripts/kafka-acls.sh --apply --container "$name" --bootstrap localhost:9092 --command-config /tmp/admin.properties
+acls() { bash scripts/kafka-acls.sh "$@" --container "$name" --bootstrap localhost:9092 --command-config /tmp/admin.properties; }
+acls --apply >/dev/null
 
 failures=0
 pass() { printf 'PASS %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1"; failures=$((failures + 1)); }
+uuid() { cat /proc/sys/kernel/random/uuid; }
+
+if out=$(acls --verify) && grep -q '^VERIFIED' <<<"$out"; then
+  pass "broker ACLs equal the declaration ($(wc -l <<<"$acl_rows") ACLs, ${#topics[@]} topics)"
+else
+  fail "verify after apply: $out"
+fi
+
 total() { # TOPIC: sum of end offsets, read as admin
   kafka admin kafka-get-offsets.sh --topic "$1" --time -1 | awk -F: '{ s += $3 } END { print s + 0 }'
 }
@@ -98,6 +174,143 @@ produce() { # USER TOPIC RECORD(key<TAB>value): prints the client output
     --producer-property acks=all --producer-property max.block.ms=10000 \
     --producer-property delivery.timeout.ms=15000 --producer-property request.timeout.ms=10000 2>&1 || true
 }
+consume() { # USER TOPIC GROUP: first record as key<TAB>value plus client output
+  kafka "$1" kafka-console-consumer.sh --topic "$2" --group "$3" --from-beginning \
+    --max-messages 1 --timeout-ms 20000 \
+    --formatter-property print.key=true --formatter-property key.separator=$'\t' 2>&1 || true
+}
+run_parallel() { # JOB_FILE: runs "job <line>" for every line, at most $parallel at a time; output in $work/out/<n>
+  local n=0 line
+  rm -rf "$work/out" && mkdir "$work/out"
+  while IFS= read -r line; do
+    n=$((n + 1))
+    job "$line" >"$work/out/$n" 2>&1 &
+    while (( $(jobs -rp | wc -l) >= parallel )); do wait -n || true; done
+  done <"$1"
+  wait
+}
+first_without() { # FLAG NAME OPERATION [PREFER_OPERATION]: first principal without OPERATION, preferring one with PREFER_OPERATION
+  local p
+  if [[ -n ${4:-} ]]; then
+    for p in "${principals[@]}"; do
+      has_acl "$p" "$1" "$2" "$3" || ! has_acl "$p" "$1" "$2" "$4" || { echo "$p"; return; }
+    done
+  fi
+  for p in "${principals[@]}"; do has_acl "$p" "$1" "$2" "$3" || { echo "$p"; return; }; done
+}
+
+echo "CASE write permissions on every topic"
+# One allowed write per writer and one denied write per topic: a reader of the topic when there is one.
+: >"$work/writes"
+mkdir "$work/records"
+for t in "${topics[@]}"; do
+  while IFS= read -r p; do
+    key=$(uuid)
+    record="$key"$'\t'"{\"type\":\"acl-check\",\"id\":\"$key\"}"
+    printf '%s\n' "$record" >>"$work/records/$t"
+    printf 'allow\t%s\t%s\t%s\n' "${p#User:}" "$t" "$record" >>"$work/writes"
+  done < <(awk -F'\t' -v t="$t" '$3 == "--topic" && $4 == t && $5 == "Write" { print $2 }' <<<"$acl_rows")
+  denied=$(first_without --topic "$t" Write Read)
+  printf 'deny\t%s\t%s\t%s\n' "${denied#User:}" "$t" "$(uuid)"$'\t''{"type":"denied"}' >>"$work/writes"
+done
+job() {
+  local want user t key value
+  IFS=$'\t' read -r want user t key value <<<"$1"
+  printf '%s\t%s\t%s\n' "$want" "$user" "$t"
+  produce "$user" "$t" "$key"$'\t'"$value"
+}
+run_parallel "$work/writes"
+for out in "$work"/out/*; do
+  IFS=$'\t' read -r want user t <"$out"
+  if [[ $want == allow ]] && ! grep -q 'Exception' "$out"; then
+    pass "$user may write $t"
+  elif [[ $want == deny ]] && grep -q 'TopicAuthorizationException' "$out"; then
+    pass "$user is denied write on $t"
+  else
+    fail "$user $want write $t: $(grep -m1 -o '[A-Za-z]*Exception[^ ]*' "$out" || echo 'no authorization error')"
+  fi
+done
+# End offsets of every topic in one call: each topic holds exactly its allowed writes.
+kafka admin kafka-get-offsets.sh --time -1 --exclude-internal-topics >"$work/offsets"
+for t in "${topics[@]}"; do
+  want=$(wc -l <"$work/records/$t")
+  got=$(awk -F: -v t="$t" '$1 == t { s += $3 } END { print s + 0 }' "$work/offsets")
+  if (( got == want )); then pass "$t holds only the $want allowed writes"; else fail "$t holds $got records, expected $want"; fi
+done
+
+echo "CASE read permissions of every consumer group"
+# Allowed reads of one group run one after another; denied reads use a principal that may not
+# read the topic, and each consumer principal is denied an undeclared group.
+: >"$work/reads"
+while read -r group; do
+  printf 'allow-group\t%s\n' "$group" >>"$work/reads"
+done < <(awk -F'\t' '{ print $4 }' <<<"$consumer_rows" | sort -u)
+while IFS=$'\t' read -r _ p t g; do
+  denied=$(first_without --topic "$t" Read)
+  printf 'deny\t%s\t%s\t%s\n' "${denied#User:}" "$t" "$g" >>"$work/reads"
+done <<<"$consumer_rows"
+while IFS=$'\t' read -r p t; do
+  printf 'deny\t%s\t%s\t%s\n' "${p#User:}" "$t" acl-check-undeclared-group >>"$work/reads"
+done < <(awk -F'\t' '!seen[$2]++ { print $2 "\t" $3 }' <<<"$consumer_rows")
+job() {
+  local kind a t g p
+  IFS=$'\t' read -r kind a t g <<<"$1"
+  if [[ $kind == allow-group ]]; then
+    while IFS=$'\t' read -r _ p t _; do
+      printf 'RESULT\tallow\t%s\t%s\t%s\n' "${p#User:}" "$t" "$a"
+      consume "${p#User:}" "$t" "$a" | sed 's/^/  /'
+    done < <(awk -F'\t' -v g="$a" '$4 == g' <<<"$consumer_rows")
+  else
+    printf 'RESULT\tdeny\t%s\t%s\t%s\n' "$a" "$t" "$g"
+    consume "$a" "$t" "$g" | sed 's/^/  /'
+  fi
+}
+run_parallel "$work/reads"
+for out in "$work"/out/*; do
+  awk -v d="$work/res" '/^RESULT\t/ { n++ } { print > (d "." n) }' "$out"
+  for res in "$work"/res.*; do
+    IFS=$'\t' read -r _ want user t g <"$res"
+    if [[ $want == allow ]] && sed 's/^  //' "$res" | grep -Fxq -f "$work/records/$t"; then
+      pass "$user may read $t as $g"
+    elif [[ $want == deny ]] && ! sed 's/^  //' "$res" | grep -Fxq -f "$work/records/$t" &&
+      grep -Eq '(Topic|Group)AuthorizationException' "$res"; then
+      pass "$user is denied read on $t as $g"
+    else
+      fail "$user $want read $t as $g: $(grep -m1 -o '[A-Za-z]*Exception[^ ]*' "$res" || echo 'record mismatch')"
+    fi
+  done
+  rm -f "$work"/res.*
+done
+
+echo "CASE dry run of every replayable DLT as ops-dlt-replay"
+replay() { # [--dlt TOPIC] [--execute] as ops-dlt-replay; default DLT is $dlt
+  bash scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
+    --command-config /tmp/ops-dlt-replay.properties --dlt "$dlt" "$@"
+}
+awk -F'\t' '{ print $2 "\t" $3 }' <<<"$replay_rows" >"$work/replays"
+job() {
+  local d s
+  IFS=$'\t' read -r d s <<<"$1"
+  printf '%s\t%s\n' "$d" "$s"
+  replay --dlt "$d"
+}
+run_parallel "$work/replays"
+for out in "$work"/out/*; do
+  IFS=$'\t' read -r d s <"$out"
+  want=$(wc -l <"$work/records/$d")
+  if grep -q "^DRY-RUN $d -> $s pending=$want " "$out"; then
+    pass "ops-dlt-replay lists $want pending record(s) of $d for $s"
+  else
+    fail "dry run of $d: $(grep -m1 -E 'DRY-RUN|Exception|Error' "$out" || echo 'no output')"
+  fi
+done
+# The checks above left records in the title DLT; send them back so the replay case starts empty.
+replay --execute >/dev/null
+
+echo "CASE DLT replay with scripts/kafka-dlt-replay.sh"
+award=$(uuid)
+record="$award"$'\t'"{\"type\":\"title.award.granted.v1\",\"subject\":\"title-award/$award\",\"data\":{\"awardId\":\"$award\"}}"
+other="$(uuid)"$'\t''{"type":"denied"}'
 expect_write() { # allow|deny USER TOPIC RECORD
   local want=$1 user=$2 t=$3 before after output
   before=$(total "$t")
@@ -111,47 +324,8 @@ expect_write() { # allow|deny USER TOPIC RECORD
     fail "$user $want write $t (offsets $before -> $after): $(grep -m1 -o '[A-Za-z]*Exception[^ ]*' <<<"$output" || true)"
   fi
 }
-consume() { # USER TOPIC GROUP: first record as key<TAB>value plus client output
-  kafka "$1" kafka-console-consumer.sh --topic "$2" --group "$3" --from-beginning \
-    --max-messages 1 --timeout-ms 20000 \
-    --formatter-property print.key=true --formatter-property key.separator=$'\t' 2>&1 || true
-}
-expect_read() { # allow|deny USER TOPIC GROUP EXPECTED_RECORD
-  local output
-  output=$(consume "$2" "$3" "$4")
-  if [[ $1 == allow ]] && grep -Fxq -- "$5" <<<"$output"; then
-    pass "$2 may read $3 as $4"
-  elif [[ $1 == deny ]] && ! grep -Fxq -- "$5" <<<"$output" &&
-    grep -Eq '(Topic|Group)AuthorizationException' <<<"$output"; then
-    pass "$2 is denied read on $3 as $4"
-  else
-    fail "$2 $1 read $3 as $4: $(grep -m1 -o '[A-Za-z]*Exception[^ ]*' <<<"$output" || echo 'record mismatch')"
-  fi
-}
-
-award=$(cat /proc/sys/kernel/random/uuid)
-record="$award"$'\t'"{\"type\":\"title.award.granted.v1\",\"subject\":\"title-award/$award\",\"data\":{\"awardId\":\"$award\"}}"
-other="$(cat /proc/sys/kernel/random/uuid)"$'\t''{"type":"denied"}'
-
-echo "CASE write permissions on $topic and $dlt"
 expect_write allow reward-service "$topic" "$record"
-expect_write deny user-service "$topic" "$other"
-expect_write deny notification-service "$topic" "$other"
 expect_write allow user-service "$dlt" "$record"
-expect_write deny reward-service "$dlt" "$other"
-expect_write deny notification-service "$dlt" "$other"
-
-echo "CASE read permissions"
-expect_read allow user-service "$topic" "$group" "$record"
-expect_read deny notification-service "$topic" "$group" "$record"
-expect_read deny user-service "$topic" user-service-badge "$record"
-expect_read deny reward-service "$dlt" ops-dlt-replay "$record"
-
-echo "CASE DLT replay with scripts/kafka-dlt-replay.sh"
-replay() {
-  bash scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
-    --command-config /tmp/ops-dlt-replay.properties --dlt "$dlt" "$@"
-}
 before=$(total "$topic")
 if dry=$(replay) && grep -q "keys=$award" <<<"$dry" && grep -q 'pending=1 ' <<<"$dry" &&
   (( $(total "$topic") == before )); then
@@ -165,10 +339,10 @@ else
   fail "replay: ${out:-}"
 fi
 # The replayed copy keeps key and value: two identical records on the same partition.
-copies=$(kafka admin kafka-console-consumer.sh --topic "$topic" --from-beginning --max-messages 2 --timeout-ms 20000 \
-  --formatter-property print.key=true --formatter-property key.separator=$'\t' \
-  --formatter-property print.partition=true 2>/dev/null || true)
-if (( $(grep -Fc -- "$record" <<<"$copies") == 2 )) && (( $(cut -f1 <<<"$copies" | sort -u | wc -l) == 1 )); then
+copies=$(kafka admin kafka-console-consumer.sh --topic "$topic" --from-beginning --max-messages "$(total "$topic")" \
+  --timeout-ms 20000 --formatter-property print.key=true --formatter-property key.separator=$'\t' \
+  --formatter-property print.partition=true 2>/dev/null | grep -F -- "$record" || true)
+if (( $(grep -c . <<<"$copies") == 2 )) && (( $(cut -f1 <<<"$copies" | sort -u | wc -l) == 1 )); then
   pass 'replayed record has the original key, value and partition'
 else
   fail 'replayed record differs from the original'
@@ -192,7 +366,7 @@ echo 'CASE replay send failures leave the DLT offsets uncommitted'
 pending() { # number of records the replay group still has to send
   replay | sed -nE 's/^DRY-RUN .* pending=([0-9]+) .*/\1/p'
 }
-second="$(cat /proc/sys/kernel/random/uuid)"
+second=$(uuid)
 second_record="$second"$'\t'"{\"type\":\"title.award.granted.v1\",\"data\":{\"awardId\":\"$second\"}}"
 expect_write allow user-service "$dlt" "$second_record"
 # A docker shim that makes only the producer's docker exec fail, silently and with status 1.
@@ -228,13 +402,13 @@ else
 fi
 
 echo 'CASE null values are refused'
-marker="MARKER-$(cat /proc/sys/kernel/random/uuid)"
-printf '%s\t%s\n' "$(cat /proc/sys/kernel/random/uuid)" "$marker" |
+marker="MARKER-$(uuid)"
+printf '%s\t%s\n' "$(uuid)" "$marker" |
   kafka user-service kafka-console-producer.sh --topic "$dlt" \
     --reader-property parse.key=true --reader-property key.separator=$'\t' \
     --reader-property "null.marker=$marker" --producer-property acks=all >/dev/null 2>&1
-null_check=$(kafka admin kafka-console-consumer.sh --topic "$dlt" --from-beginning --max-messages 3 --timeout-ms 20000 \
-  --formatter-property print.value=true --formatter-property null.literal=IS-NULL 2>/dev/null || true)
+null_check=$(kafka admin kafka-console-consumer.sh --topic "$dlt" --from-beginning --max-messages "$(total "$dlt")" \
+  --timeout-ms 20000 --formatter-property print.value=true --formatter-property null.literal=IS-NULL 2>/dev/null || true)
 before=$(total "$topic")
 if grep -qx 'IS-NULL' <<<"$null_check" &&
   ! replay >/dev/null 2>&1 && ! replay --execute >/dev/null 2>&1 && (( $(total "$topic") == before )); then
@@ -243,8 +417,23 @@ else
   fail 'null value was not refused'
 fi
 
+echo 'CASE verify reports undeclared ACLs; remove (rollback) takes every declared ACL away'
+if ! out=$(acls --verify 2>&1) && grep -q '^EXTRA .*User:replay-no-write' <<<"$out" && ! grep -q '^MISSING' <<<"$out"; then
+  pass 'verify fails on ACLs that are not declared'
+else
+  fail "verify did not report the undeclared ACLs: $out"
+fi
+acls --remove >/dev/null
+left=$(kafka admin kafka-acls.sh --list | grep -c '(principal=' || true)
+if ! out=$(acls --verify 2>&1) && (( $(grep -c '^MISSING' <<<"$out") == $(wc -l <<<"$acl_rows") )) && (( left == 2 )); then
+  pass 'remove leaves none of the declared ACLs and keeps the others'
+else
+  fail "remove: $left ACLs left"
+fi
+expect_write deny reward-service "$topic" "$other"
+
 if (( failures )); then
   printf '%s Kafka ACL/DLT checks failed.\n' "$failures" >&2
   exit 1
 fi
-echo 'Kafka ACLs for title.award.events and DLT replay passed.'
+echo "Kafka ACLs for ${#topics[@]} topics and DLT replay passed."
