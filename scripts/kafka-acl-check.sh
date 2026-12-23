@@ -72,6 +72,26 @@ done <<<"$replay_rows"
 (( contract_failures == 0 )) || exit 1
 echo "PASS acls.json matches config/kafka/topic-contracts.json"
 
+# An env value that is not a plain resource name (spaces, "*", "<", ">") is refused before any
+# kafka-acls.sh call, so it can never become a wildcard or a split argument. A docker shim
+# records every call; none may happen.
+mkdir "$work/name-shim"
+# shellcheck disable=SC2016 # The shim body is literal.
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >>"%s/name-shim/calls"\n' "$work" >"$work/name-shim/docker"
+chmod 700 "$work/name-shim/docker"
+for bad in 'a<b *' '*' 'a b' "<NOTIFICATION_DLT_TOPIC>" 'x>y'; do
+  for mode in --apply --remove --verify; do
+    if ! NOTIFICATION_DLT_TOPIC=$bad PATH="$work/name-shim:$PATH" bash scripts/kafka-acls.sh "$mode" \
+      --container none --bootstrap none:0 --command-config none >/dev/null 2>&1 && [[ ! -e $work/name-shim/calls ]]; then
+      :
+    else
+      echo "FAIL NOTIFICATION_DLT_TOPIC='$bad' was not refused by $mode" >&2
+      exit 1
+    fi
+  done
+done
+echo "PASS names that are not plain resource names are refused before any ACL call"
+
 mapfile -t principals < <(awk -F'\t' '{ print $2 }' <<<"$acl_rows" | sort -u)
 mapfile -t topics < <(awk -F'\t' '$3 == "--topic" { print $4 }' <<<"$acl_rows" | sort -u)
 users=(admin replay-no-write)

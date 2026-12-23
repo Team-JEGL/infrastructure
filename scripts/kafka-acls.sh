@@ -41,13 +41,18 @@ esac
 # An unset env name resolves to <VAR>.
 plan=$(jq -er '
   def fail($m): error("acls.json: " + $m);
+  # Every literal name and every set env value (with its suffix) must be a plain resource name:
+  # no spaces, "*", "<" or ">". Only an unset env name becomes the <VAR> placeholder, which
+  # every mode but print refuses.
+  def checked: if test("^[A-Za-z0-9._-]+$") and (test("^[.]+$") | not) then . else fail("bad name " + tojson) end;
   def resolve:
-    if type == "string" then .
+    if type == "string" then checked
     elif type == "object" and (.env | type) == "string" and (.env | test("^[A-Z][A-Z0-9_]*$")) and
       ((.suffix // "") | type) == "string" then
-      (($ENV[.env] // "") as $v | if $v == "" then "<" + .env + ">" else $v end) + (.suffix // "")
-    else fail("bad name " + tojson) end |
-    if test("<") or (test("^[A-Za-z0-9._-]+$") and (test("^[.]+$") | not)) then . else fail("bad name " + .) end;
+      (.suffix // "") as $suffix | ($ENV[.env] // "") as $v |
+      if $v == "" then "<" + .env + ">" + ($suffix | if . == "" then . else checked end)
+      else ($v + $suffix | checked) end
+    else fail("bad name " + tojson) end;
   .principals as $p |
   .dltReplay as $r |
   (if ($p | type) != "object" or ($p | length) == 0 then fail("no principals") else . end) |

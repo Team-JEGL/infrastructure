@@ -98,13 +98,13 @@ bash scripts/kafka-acls.sh --remove "${opts[@]}"   # 선언한 ACL 전부 제거
 
 순서는 **ACL 적용 → 검사 → 인가 켜기**입니다.
 
-KRaft 브로커는 인가기(`authorizer.class.name`)가 설정되어 있어야 ACL을 저장합니다. 그래서 "ACL 먼저"는 인가기를 열린 상태(`allow.everyone.if.no.acl.found=true`)로 둔 채 ACL을 넣는다는 뜻입니다. 열린 상태에서도 ACL이 하나라도 생긴 리소스는 바로 ACL대로 제한됩니다. 그러므로 2단계는 일부만 나눠서 넣지 않고 `--apply` 한 번으로 전체를 넣습니다.
+KRaft 브로커는 인가기(`authorizer.class.name`)가 설정되어 있어야 ACL을 저장합니다. 그래서 "ACL 먼저"는 인가기를 열린 상태(`allow.everyone.if.no.acl.found=true`)로 둔 채 ACL을 넣는다는 뜻입니다. 열린 상태에서도 ACL이 하나라도 생긴 리소스는 바로 ACL대로 제한됩니다. 그러므로 3단계는 일부만 나눠서 넣지 않고 `--apply` 한 번으로 전체를 넣습니다.
 
 1. **준비**
    - 위 환경별 이름 네 개의 운영 값을 확인해 셸 환경 변수로 설정합니다.
    - 각 서비스가 서비스명과 같은 SASL 사용자로 접속하도록 자격 증명을 준비합니다. 재처리 계정 `ops-dlt-replay`도 준비합니다(아래 자격 증명 참고).
    - `bash scripts/kafka-acls.sh --plan`이 성공하고 출력이 기대와 같은지 확인합니다.
-2. **인가기를 열린 상태로 켜기**: 브로커가 인가기 없이 돌고 있다면 `StandardAuthorizer`와 `allow.everyone.if.no.acl.found=true`, 관리자 주체를 `super.users`로 설정해 재시작합니다. `compose.production.yaml`은 최종 상태(`false`)를 선언하므로, 이 단계의 `true`는 서버에만 두는 임시 덮어쓰기로 설정합니다. 이미 `false`로 돌고 있다면 이 단계와 4단계는 필요 없고, 2단계 ACL 적용이 곧 복구입니다.
+2. **인가기를 열린 상태로 켜기**: 브로커가 인가기 없이 돌고 있다면 `StandardAuthorizer`와 `allow.everyone.if.no.acl.found=true`, `super.users`를 설정해 재시작합니다. `super.users`에는 관리자 주체뿐 아니라 브로커 간 통신과 컨트롤러가 쓰는 주체도 넣습니다. 빠지면 ACL이 생긴 뒤 복제·메타데이터 요청이 거부될 수 있습니다. `compose.production.yaml`은 최종 상태(`false`)를 선언하므로, 이 단계의 `true`는 서버에만 두는 임시 덮어쓰기로 설정합니다. 이미 `false`로 돌고 있다면 이 단계와 5단계는 필요 없고, 3단계 ACL 적용이 곧 복구입니다. 이 경우에도 4단계 검사는 반드시 합니다.
 3. **ACL 적용**: `bash scripts/kafka-acls.sh --apply "${opts[@]}"`
 4. **검사**
    - `bash scripts/kafka-acls.sh --verify "${opts[@]}"`가 `VERIFIED`를 출력합니다.
