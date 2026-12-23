@@ -157,9 +157,9 @@ docker compose --env-file .env.example -p platform-data-local -f compose.data.ya
 docker compose --env-file /secure/path/platform.env -p platform-data-prod -f compose.data.yaml -f compose.data.production.yaml config --quiet
 ```
 
-PostgreSQL 18.7 볼륨은 `/var/lib/postgresql`에 마운트합니다. 초기화 스크립트는 신규 볼륨에서 한 번 실행되며 설치 완료 표식은 헬스체크에 사용됩니다. 기존 역할의 비밀번호를 변경할 때는 DB에서 역할 비밀번호를 변경하고 앱 설정을 함께 갱신합니다. 초기화가 실패해 표식이 없는 경우 로그를 조사하고, 새 테스트 볼륨 또는 검증된 백업에서 진행합니다. Redis 8.10.3은 `/data`의 AOF로 영속성을 유지합니다. Redis 8 서버는 AGPLv3, RSALv2, SSPLv1 중 선택할 수 있으며, 이 구성에서는 AGPLv3 조건을 기준으로 사용합니다. [Redis 라이선스](https://redis.io/legal/licenses/)
+PostgreSQL 19.0 볼륨은 `/var/lib/postgresql`에 마운트하고, 데이터는 `/var/lib/postgresql/19/docker`에 생성됩니다. 같은 볼륨에 이전 메이저 버전 데이터(`18/docker`)가 있으면 컨테이너가 기동을 거부하므로 기존 18.7 볼륨은 [19.0 전환 런북](docs/postgres-19-cutover.md)을 따라 덤프·복원으로 옮깁니다. 초기화 스크립트는 신규 볼륨에서 한 번 실행되며 설치 완료 표식은 헬스체크에 사용됩니다. 기존 역할의 비밀번호를 변경할 때는 DB에서 역할 비밀번호를 변경하고 앱 설정을 함께 갱신합니다. 초기화가 실패해 표식이 없는 경우 로그를 조사하고, 새 테스트 볼륨 또는 검증된 백업에서 진행합니다. Redis 8.10.3은 `/data`의 AOF로 영속성을 유지합니다. Redis 8 서버는 AGPLv3, RSALv2, SSPLv1 중 선택할 수 있으며, 이 구성에서는 AGPLv3 조건을 기준으로 사용합니다. [Redis 라이선스](https://redis.io/legal/licenses/)
 
-두 이미지 모두 Docker Hub의 멀티아키텍처 인덱스 digest로 고정했습니다. 레지스트리 응답의 Linux ARM64 매니페스트는 PostgreSQL `sha256:a86f3436d25922261becd750696f3d8212ee14164b87793f408c85011cad3b5a`, Redis `sha256:c68595dba5e802f8fbbbf5c4e96188c614be2773f0edb70df140e34fad84f5ff`입니다.
+두 이미지 모두 Docker Hub의 멀티아키텍처 인덱스 digest로 고정했습니다. 레지스트리 응답의 Linux ARM64 매니페스트는 PostgreSQL `sha256:7a2d71c02bf63a2296900a86e9a2c889a3eea22f9004e1ea343ceb4586aa57e6`, Redis `sha256:c68595dba5e802f8fbbbf5c4e96188c614be2773f0edb70df140e34fad84f5ff`입니다.
 
 ### PostgreSQL 백업과 복구
 
