@@ -124,7 +124,7 @@ bash scripts/mn56-test-usage.sh --check   # 기준 초과 시 종료 코드 1
 | 이미지 | Digest 접두사 | 로컬 이미지 크기 (bytes) |
 | --- | --- | ---: |
 | Eclipse Temurin | `04c0a4b8142d` | 438,990,168 |
-| PostgreSQL | `64c8b0d31e4a` | 669,597,069 |
+| PostgreSQL | `4ea94de574c1` | 674,354,440 |
 | Kafka | `77e3df905404` | 685,875,752 |
 | Kafka UI | `c0585fdfed6a` | 617,216,718 |
 | Redis | `91cc9227bca4` | 210,767,450 |
@@ -132,7 +132,7 @@ bash scripts/mn56-test-usage.sh --check   # 기준 초과 시 종료 코드 1
 | SeaweedFS | `7ca46aeae2f2` | 1,105,940,279 |
 | Nginx | `7fc0fb4af7bf` | 102,203,117 |
 
-`.Size`는 로컬 이미지 레이어의 크기 메타데이터입니다. Social/Content는 기존 Eclipse Temurin digest를 공유하고 앱 JAR는 bind mount로 제공하므로 Compose에 새 이미지가 추가되지 않습니다. 두 논리 DB도 기존 PostgreSQL 이미지를 공유합니다. 이미지 레이어 크기, fixture JAR와 DB의 디스크 사용량, 실행 중 cgroup 메모리는 각각 별도 지표입니다.
+PostgreSQL 행은 19.0 digest로 바꾼 뒤 2026-12-23에 같은 명령으로 다시 측정한 값입니다(이전 18.7 `64c8b0d31e4a`, 669,597,069 bytes). `.Size`는 로컬 이미지 레이어의 크기 메타데이터입니다. Social/Content는 기존 Eclipse Temurin digest를 공유하고 앱 JAR는 bind mount로 제공하므로 Compose에 새 이미지가 추가되지 않습니다. 두 논리 DB도 기존 PostgreSQL 이미지를 공유합니다. 이미지 레이어 크기, fixture JAR와 DB의 디스크 사용량, 실행 중 cgroup 메모리는 각각 별도 지표입니다.
 
 #### 실측 (Social/Content E2E 2차 실행, 2026-12-12)
 
