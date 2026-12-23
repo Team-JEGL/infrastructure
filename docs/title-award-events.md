@@ -18,7 +18,7 @@ User의 칭호 소비자는 `USER_TITLE_AWARD_CONSUMER_ENABLED`(기본 `false`)�
 
 ## 권한
 
-운영 브로커(`compose.production.yaml`)는 `StandardAuthorizer`와 `allow.everyone.if.no.acl.found=false`를 사용하므로 선언에 없는 접근은 거부됩니다. 아래는 `config/kafka/acls.json`의 전체 허용 목록입니다.
+운영 브로커(`compose.production.yaml`)는 `StandardAuthorizer`와 `allow.everyone.if.no.acl.found=false`를 사용하므로 선언에 없는 접근은 거부됩니다. 아래는 `config/kafka/acls.json` 중 이 토픽에 관한 허용 목록입니다. 쓰기·읽기 권한에는 Describe가 함께 붙습니다. 모든 토픽의 선언, 인가를 켜는 순서와 롤백은 [Kafka ACL 전체 선언](kafka-acls.md)에 있습니다.
 
 | 주체 | `title.award.events` | `title.award.events.user-service.dlt` | 그룹 |
 | --- | --- | --- | --- |
@@ -27,27 +27,21 @@ User의 칭호 소비자는 `USER_TITLE_AWARD_CONSUMER_ENABLED`(기본 `false`)�
 | `User:ops-dlt-replay` | 쓰기 | 읽기 (쓰기 거부) | `ops-dlt-replay` 읽기 |
 | 그 밖의 서비스 | 거부 | 거부 | 거부 |
 
-`scripts/kafka-acls.sh`는 선언을 `kafka-acls.sh` 인자로 출력하고, `--apply`를 주면 지정한 Kafka 컨테이너에 관리자 클라이언트 설정으로 적용합니다. 이미 있는 ACL을 다시 추가해도 바뀌지 않습니다.
-
-```bash
-bash scripts/kafka-acls.sh                     # 적용할 ACL 확인
-bash scripts/kafka-acls.sh --apply --container <kafka 컨테이너> --bootstrap kafka:29092 \
-  --command-config /etc/kafka/secrets/<관리자 클라이언트 설정>
-```
+`scripts/kafka-acls.sh`는 선언 전체를 출력·적용·검사·제거합니다. 이 토픽만 따로 적용하지 않습니다. 사용법은 [Kafka ACL 전체 선언](kafka-acls.md#도구)을 따릅니다.
 
 한계는 다음과 같습니다.
 
 - 로컬·개발 구성(`compose.yaml`, `compose.local.yaml`)과 MN56 격리 스택은 PLAINTEXT이고 인가기가 없어 ACL이 적용되지 않습니다. 이 환경의 권한 분리는 서비스 코드의 토픽 이름에만 의존합니다.
-- ACL 선언은 이 토픽 범위만 다룹니다. 다른 토픽에는 아직 선언이 없으므로, 운영에 인가기를 켠 상태에서 이 목록만 적용하면 다른 토픽의 접근은 모두 거부됩니다. 운영 적용 전에 전체 토픽의 ACL을 함께 정해야 합니다.
-- 주체 이름(`User:<서비스>`)은 SASL 사용자 이름과 같다고 가정합니다. 운영 자격 증명의 사용자 이름이 다르면 `principals`를 고칩니다.
+- ACL 선언은 모든 토픽을 함께 다루며 운영에는 한 번에 적용합니다. 환경 변수로 이름이 정해지는 토픽·그룹이 있어 적용 전에 그 값을 확인해야 합니다([확인 필요](kafka-acls.md#확인-필요)).
+- 주체 이름은 서비스명 그대로 `User:<서비스>`이며 SASL 사용자 이름도 같게 만듭니다. 재처리는 전용 계정 `User:ops-dlt-replay`로만 하고, 그 자격 증명은 사용자가 서버 터미널에서 직접 입력합니다.
 - 운영 SASL 자격 증명 발급과 적용은 별도 승인 작업입니다.
 
 ## 검증
 
-`scripts/kafka-acl-check.sh`는 `compose.yaml`과 같은 Kafka 이미지로 네트워크 없는 일회용 브로커를 띄웁니다. SASL_PLAINTEXT/PLAIN, `StandardAuthorizer`, `allow.everyone.if.no.acl.found=false`를 쓰고 비밀번호는 실행마다 무작위로 만듭니다. 선언된 ACL을 `scripts/kafka-acls.sh --apply`로 적용한 뒤 다음을 확인합니다.
+`scripts/kafka-acl-check.sh`는 `compose.yaml`과 같은 Kafka 이미지로 네트워크 없는 일회용 브로커를 띄웁니다. SASL_PLAINTEXT/PLAIN, `StandardAuthorizer`, `allow.everyone.if.no.acl.found=false`를 쓰고 비밀번호는 실행마다 무작위로 만듭니다. 선언된 ACL 전체를 `scripts/kafka-acls.sh --apply`로 적용한 뒤 모든 토픽의 권한을 확인하고([목록](kafka-acls.md#격리-검증)), 이 토픽에 대해 다음을 확인합니다.
 
-- 쓰기: Reward만 토픽에 쓰고, User와 다른 서비스(Notification)는 `TopicAuthorizationException`으로 거부됩니다. DLT에는 User만 씁니다.
-- 읽기: User는 `user-service-title` 그룹으로만 읽습니다. 다른 서비스나 다른 그룹 이름은 거부됩니다.
+- 쓰기: 토픽에는 Reward와 재처리 계정만 쓰고, 소비자인 User는 `TopicAuthorizationException`으로 거부됩니다. DLT에는 User만 쓰고 재처리 계정은 거부됩니다.
+- 읽기: User는 `user-service-title` 그룹으로 읽고, 다른 서비스는 같은 그룹으로 읽지 못합니다.
 - 재처리: 아래 절차를 그대로 실행해 DLT 레코드가 같은 키·값으로 원본 토픽에 돌아가는지, 두 번째 실행에서 다시 보내지 않는지, 다른 서비스 주체로는 실패하는지 확인합니다.
 - 재처리 실패: 프로듀서가 출력 없이 종료 코드 1로 끝나거나 원본 토픽 쓰기가 거부되면 재처리가 실패하고 레코드가 대기 상태로 남는지, 원인을 없앤 뒤 한 번만 보내지는지 확인합니다. null 값 레코드가 있으면 아무것도 보내지 않는지도 확인합니다.
 

@@ -1,63 +1,154 @@
 {
-  "schemaVersion": 1,
-  "purpose": "Kafka ACL declaration for brokers with StandardAuthorizer and allow.everyone.if.no.acl.found=false. Every entry is a literal ALLOW; anything not listed is denied.",
-  "scope": [
-    "title.award.events"
-  ],
+  "schemaVersion": 2,
+  "purpose": "Kafka ACL declaration for brokers with StandardAuthorizer and allow.everyone.if.no.acl.found=false. scripts/kafka-acls.sh expands it into literal ALLOW ACLs; anything not listed is denied. Producers get Write and Describe on their topic, consumers Read and Describe on their topic and Read on their group, a consumer with a dead letter topic gets Write and Describe on it, and the DLT replay principal gets Read on each replayable DLT, Write on its source topic and Read on its own group.",
+  "names": "A name is a literal string or {\"env\": VAR, \"suffix\": S}: the value of VAR at apply time followed by S. Every env name must be set to apply, remove or verify, so all ACLs are always handled together.",
+  "sourceRevisions": {
+    "auth-service": "559dbc1",
+    "challenge-service": "4b76fab",
+    "reward-service": "945b0c8",
+    "user-service": "4728071",
+    "notification-service": "06be1fb",
+    "social-service": "2fc0ca4",
+    "content-service": "0b0a344"
+  },
   "principals": {
+    "auth-service": "User:auth-service",
+    "challenge-service": "User:challenge-service",
     "reward-service": "User:reward-service",
     "user-service": "User:user-service",
+    "notification-service": "User:notification-service",
+    "social-service": "User:social-service",
+    "content-service": "User:content-service",
     "ops-dlt-replay": "User:ops-dlt-replay"
   },
-  "acls": [
+  "topics": [
     {
-      "principal": "reward-service",
-      "resourceType": "topic",
+      "name": "auth.account.events",
+      "producers": ["auth-service"],
+      "consumers": [
+        {
+          "principal": "user-service",
+          "group": "user-service-profile",
+          "deadLetter": {"env": "USER_PROFILE_DEAD_LETTER_TOPIC"}
+        }
+      ]
+    },
+    {
+      "name": "challenge.participation.events",
+      "producers": ["challenge-service"],
+      "consumers": [
+        {
+          "principal": "reward-service",
+          "group": "reward-service",
+          "deadLetter": "challenge.participation.events.reward-service.dlt"
+        },
+        {
+          "principal": "notification-service",
+          "group": {"env": "NOTIFICATION_CONSUMER_GROUP", "suffix": ".web"},
+          "deadLetter": {"env": "NOTIFICATION_DLT_TOPIC"}
+        }
+      ]
+    },
+    {
+      "name": "reward.level.events",
+      "producers": ["reward-service"],
+      "consumers": [
+        {
+          "principal": "notification-service",
+          "group": {"env": "NOTIFICATION_CONSUMER_GROUP", "suffix": ".web"},
+          "deadLetter": {"env": "NOTIFICATION_DLT_TOPIC"}
+        },
+        {
+          "principal": "user-service",
+          "group": "user-service-growth",
+          "deadLetter": "reward.level.events.user-service.dlt"
+        }
+      ]
+    },
+    {
+      "name": "reward.experience.events",
+      "producers": ["reward-service"],
+      "consumers": [
+        {
+          "principal": "user-service",
+          "group": "user-service-growth",
+          "deadLetter": "reward.experience.events.user-service.dlt"
+        }
+      ]
+    },
+    {
+      "name": "badge.award.events",
+      "producers": ["reward-service"],
+      "consumers": [
+        {
+          "principal": "notification-service",
+          "group": {"env": "NOTIFICATION_CONSUMER_GROUP", "suffix": ".web"},
+          "deadLetter": {"env": "NOTIFICATION_DLT_TOPIC"}
+        },
+        {
+          "principal": "user-service",
+          "group": "user-service-badge",
+          "deadLetter": "badge.award.events.user-service.dlt"
+        }
+      ]
+    },
+    {
       "name": "title.award.events",
-      "operations": ["Write"],
-      "reason": "Reward outbox relay publishes title.award.granted.v1."
+      "producers": ["reward-service"],
+      "consumers": [
+        {
+          "principal": "user-service",
+          "group": "user-service-title",
+          "deadLetter": "title.award.events.user-service.dlt"
+        }
+      ]
     },
     {
-      "principal": "user-service",
-      "resourceType": "topic",
-      "name": "title.award.events",
-      "operations": ["Read"],
-      "reason": "User title ownership read model."
+      "name": {"env": "NOTIFICATION_DELIVERY_TOPIC"},
+      "producers": ["notification-service"],
+      "consumers": [
+        {
+          "principal": "notification-service",
+          "group": {"env": "NOTIFICATION_CONSUMER_GROUP"},
+          "deadLetter": {"env": "NOTIFICATION_DLT_TOPIC"}
+        }
+      ]
     },
     {
-      "principal": "user-service",
-      "resourceType": "group",
-      "name": "user-service-title",
-      "operations": ["Read"],
-      "reason": "Consumer group of the title ownership listener."
+      "name": "user.profile.events",
+      "producers": ["user-service"],
+      "consumers": [
+        {
+          "principal": "social-service",
+          "group": "social-service-profile"
+        }
+      ]
     },
     {
-      "principal": "user-service",
-      "resourceType": "topic",
-      "name": "title.award.events.user-service.dlt",
-      "operations": ["Write"],
-      "reason": "DeadLetterPublishingRecoverer of the title listener."
+      "name": "social.relationship.events",
+      "producers": ["social-service"],
+      "consumers": []
     },
     {
-      "principal": "ops-dlt-replay",
-      "resourceType": "topic",
-      "name": "title.award.events.user-service.dlt",
-      "operations": ["Read"],
-      "reason": "scripts/kafka-dlt-replay.sh reads dead letters."
+      "name": "content.catalog.events",
+      "producers": ["content-service"],
+      "consumers": []
     },
     {
-      "principal": "ops-dlt-replay",
-      "resourceType": "group",
-      "name": "ops-dlt-replay",
-      "operations": ["Read"],
-      "reason": "scripts/kafka-dlt-replay.sh records the replayed DLT offsets."
-    },
-    {
-      "principal": "ops-dlt-replay",
-      "resourceType": "topic",
-      "name": "title.award.events",
-      "operations": ["Write"],
-      "reason": "scripts/kafka-dlt-replay.sh sends dead letters back to the source topic."
+      "name": "content.preference.events",
+      "producers": ["content-service"],
+      "consumers": []
     }
-  ]
+  ],
+  "dltReplay": {
+    "principal": "ops-dlt-replay",
+    "group": "ops-dlt-replay",
+    "deadLetters": [
+      "challenge.participation.events.reward-service.dlt",
+      "reward.level.events.user-service.dlt",
+      "reward.experience.events.user-service.dlt",
+      "badge.award.events.user-service.dlt",
+      "title.award.events.user-service.dlt"
+    ]
+  }
 }
