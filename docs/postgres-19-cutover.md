@@ -34,8 +34,10 @@ ICU 76, `en_US.utf8`(libc)이며 콜레이션 버전이 같아 재색인은 필�
 ## 공통 변수와 도구
 
 모든 명령은 저장소 루트에서 실행한다. `-f compose.data.yaml`과 `scripts/`가 상대 경로이기 때문이다.
-아래 블록과 이후 단계 블록을 하나의 Bash 스크립트로 묶어 `bash -euo pipefail`로 실행한다.
-그래야 첫 실패에서 바로 멈춘다.
+아래 블록과 이후 단계 블록을 저장소 밖의 Bash 스크립트 파일에 묶고, `bash -euo pipefail <파일 경로>`로 실행한다.
+그래야 첫 실패에서 바로 멈춘다. 파이프(`cat … | bash`)로 넘기면 안 된다. `docker compose exec`가 남은 스크립트를 표준 입력으로 읽어 버린다.
+롤백(7)을 다른 셸에서 할 때는 공통 블록을 실행한 뒤 3단계가 남긴 변수 파일을 불러온다.
+`source "$BACKUP_ROOT/cutover-<TS>.env"; mapfile -t extra_dbs <"$BACKUP_ROOT/cutover-<TS>.extra-dbs"`
 
 ```bash
 export PROD_ENV_FILE=...         # 운영 env 파일
@@ -131,8 +133,9 @@ SQL
    pg -d postgres -At -c "SELECT rolname FROM pg_roles WHERE rolname LIKE '%\_service' AND rolcanlogin ORDER BY 1" >"$LOGIN_ROLES"
    set_login NOLOGIN "$LOGIN_ROLES"
    pg -d postgres -qAt -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename LIKE '%\_service'" >/dev/null
-   pg -d postgres -At -c "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()"  # 0
-   pg -d postgres -At -c "SELECT count(*) FROM pg_prepared_xacts"                                                                 # 0
+   sleep 2   # pg_terminate_backend는 비동기
+   [[ $(pg -d postgres -At -c "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()") == 0 ]]
+   [[ $(pg -d postgres -At -c "SELECT count(*) FROM pg_prepared_xacts") == 0 ]]
    ```
    `NOLOGIN`은 전역 역할 속성이라 DB 덤프에 포함되지 않는다. 19에서는 초기화·프로비저닝 스크립트가 LOGIN 역할을 새로 만든다.
    **18로 돌아갈 때는 `$LOGIN_ROLES` 목록만 LOGIN으로 복구한다(7-1, 7-2).**
@@ -150,7 +153,10 @@ for db in "${legacy_dbs[@]}" "${extra_dbs[@]}"; do
   "${DC[@]}" exec -T --user postgres postgres pg_dump -U postgres --schema-only -Fc -d "$db" >"$BK/$db.schema.dump"
   fp "$db" >"$BK/$db.fp18.txt"
 done
-(cd "$BK" && sha256sum -- *.schema.dump *.fp18.txt $(printf '%s.dump ' "${extra_dbs[@]}") >SHA256SUMS.extra)
+(cd "$BK" && files=(*.schema.dump *.fp18.txt) && for db in "${extra_dbs[@]}"; do files+=("$db.dump"); done &&
+  sha256sum -- "${files[@]}" >SHA256SUMS.extra)
+printf '%s\n' "TS=$TS" "BK=$BK" "LOGIN_ROLES=$LOGIN_ROLES" >"$BACKUP_ROOT/cutover-$TS.env"
+printf '%s\n' "${extra_dbs[@]}" >"$BACKUP_ROOT/cutover-$TS.extra-dbs"
 ```
 
 `SHA256SUMS`가 없으면 백업이 끝나지 않은 것이다. 스키마 덤프는 7-2 역이관에 사용한다.
@@ -227,8 +233,19 @@ for db in "${legacy_dbs[@]}" "${extra_dbs[@]}"; do check_fp "$db" "$BK/$db.fp18.
 ### 7-2. 19 쓰기 후(`T_open` 이후)
 
 먼저 19에서도 2와 같은 방법으로 쓰기를 멈추고(`set_login NOLOGIN "$LOGIN_ROLES"`) `T_stop`을 기록한다.
-아래 절차가 중간에 실패해서 19로 돌아가야 하면 19 리비전으로 checkout한다.
-그다음 `19/docker.after-writes`를 `19/docker`로 되돌리고, `set_login LOGIN "$LOGIN_ROLES"`를 실행한 뒤 앱을 기동한다.
+아래 절차가 중간에 실패해서 19로 돌아가야 하면 다음 순서로 진행한다.
+
+1. PostgreSQL을 정지하고 19 리비전으로 checkout한다.
+2. 같은 볼륨에서 이름을 바꾼다. 새로 만든 18 클러스터가 있으면 `*/docker` 패턴과 겹치지 않는 이름으로 먼저 옮기고,
+   그다음 19를 되돌린다. `18/docker.preserved`는 건드리지 않는다.
+   ```bash
+   vol "$I19" '
+     if [ -e /var/lib/postgresql/18/docker ]; then
+       mv /var/lib/postgresql/18/docker /var/lib/postgresql/18/docker.rollback-failed
+     fi
+     mv /var/lib/postgresql/19/docker.after-writes /var/lib/postgresql/19/docker'
+   ```
+3. 19를 기동하고 `set_login LOGIN "$LOGIN_ROLES"`를 실행한 뒤, 지문이 `$BK19/*.fp19.txt`와 같으면 앱을 기동한다.
 
 **무손실 역이관(권장).** 조건은 전환 후 스키마 변경이 없었을 것이다. 19의 데이터를 새 18 클러스터로 옮긴다.
 
