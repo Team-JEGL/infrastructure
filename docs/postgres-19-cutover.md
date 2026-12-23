@@ -156,7 +156,7 @@ done
 (cd "$BK" && files=(*.schema.dump *.fp18.txt) && for db in "${extra_dbs[@]}"; do files+=("$db.dump"); done &&
   sha256sum -- "${files[@]}" >SHA256SUMS.extra)
 printf '%s\n' "TS=$TS" "BK=$BK" "LOGIN_ROLES=$LOGIN_ROLES" >"$BACKUP_ROOT/cutover-$TS.env"
-printf '%s\n' "${extra_dbs[@]}" >"$BACKUP_ROOT/cutover-$TS.extra-dbs"
+if (( ${#extra_dbs[@]} )); then printf '%s\n' "${extra_dbs[@]}"; fi >"$BACKUP_ROOT/cutover-$TS.extra-dbs"
 ```
 
 `SHA256SUMS`가 없으면 백업이 끝나지 않은 것이다. 스키마 덤프는 7-2 역이관에 사용한다.
@@ -251,6 +251,7 @@ for db in "${legacy_dbs[@]}" "${extra_dbs[@]}"; do check_fp "$db" "$BK/$db.fp18.
 
 ```bash
 BK19=$BACKUP_ROOT/pg19-after-writes-$(date -u +%Y%m%dT%H%MZ); mkdir -m 700 "$BK19"
+printf 'BK19=%s\n' "$BK19" >>"$BACKUP_ROOT/cutover-$TS.env"
 scripts/postgres-backup.sh "$BK19/full" "${compose_args[@]}"   # 19 전체 보존
 for db in "${legacy_dbs[@]}" "${extra_dbs[@]}"; do
   "${DC[@]}" exec -T --user postgres postgres pg_dump -U postgres --data-only --disable-triggers -d "$db" >"$BK19/$db.data.sql"
