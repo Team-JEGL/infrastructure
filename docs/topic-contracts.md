@@ -8,6 +8,8 @@
 - `producer-implemented`는 발행 코드가 있고, `consumer-implemented`는 소비 코드를 확인했으나 현재 발행자는 확인되지 않았다는 뜻이다. `producer-configured`는 환경 변수로 이름을 받는다. `smoke-only`는 인프라 검증 전용이다. `consumers: []`는 확인한 소스에서 소비자가 식별되지 않았다는 뜻이다.
 - Reward의 T-B 구현(`RewardResultEvents.kt`, `RewardOutboxRelay.kt`)이 XP와 레벨을 발행하므로 두 토픽의 상태는 계약 계획 §1의 초기 목록에서 달라졌다. 레벨 발행은 설정된 정책에서 레벨이 상승할 때 발생한다.
 - `badge.award.events`의 Notification 소비자가 검사하는 봉투는 E3-04에도 유지한다. 선언의 `<awardId>`는 UUID 자리표시자이며 Kafka key도 같은 값이다.
+- `badge.award.events`의 `plannedEventTypes`인 `badge.award.revoked.v1`(D-V41-59)은 platform-common common-contracts 1.7.0의 스키마를 따르며 reward-service 회수 구현(DL-R02) 뒤 발행한다. 지급과 같은 봉투(`source=/badge-service`, `subject=award/<awardId>`)와 Kafka key를 쓰므로 토픽·DLT·ACL을 따로 만들지 않는다. notification-service는 이 타입을 처리하지 않고 커밋한다.
+- `ai.agent.events`(`plannedTopics`, `draft`)는 ai-agent-service가 봉투 1.6.0으로 발행하며 key는 `agentId`다. 발행은 `AI_AGENT_KAFKA_ENABLED`(기본 `false`)로 켠다. 등록된 소비자가 없어 DLT가 없다. 선언만 하며 MN56·운영 적용은 별도 승인 대상이다(DL-P01).
 - `plannedTopics`의 `candidate`는 단계별 계약에서 검토할 후보이며, `draft`는 계약 초안에 이름과 이벤트를 선언한 상태다. `schedule.events`는 이름 규칙의 예외다. `notification.events`는 보류, `reward.point.events`는 미발행 초안의 폐기 제안이다. 내부 발송의 실제 이름은 `NOTIFICATION_DELIVERY_TOPIC`으로 확인하며 `notification.delivery.events` 초안과의 일치 여부는 환경별로 미확인이다.
 
 ## Social·Content·Community 계약

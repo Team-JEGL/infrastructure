@@ -9,7 +9,8 @@
     "user-service": "4728071",
     "notification-service": "06be1fb",
     "social-service": "2fc0ca4",
-    "content-service": "0b0a344"
+    "content-service": "0b0a344",
+    "ai-agent-service": "f4c8b81"
   },
   "principals": {
     "auth-service": "User:auth-service",
@@ -19,6 +20,7 @@
     "notification-service": "User:notification-service",
     "social-service": "User:social-service",
     "content-service": "User:content-service",
+    "ai-agent-service": "User:ai-agent-service",
     "ops-dlt-replay": "User:ops-dlt-replay"
   },
   "topics": [
@@ -137,6 +139,11 @@
     {
       "name": "content.preference.events",
       "producers": ["content-service"],
+      "consumers": []
+    },
+    {
+      "name": "ai.agent.events",
+      "producers": ["ai-agent-service"],
       "consumers": []
     }
   ],
