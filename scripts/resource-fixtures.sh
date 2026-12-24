@@ -208,6 +208,10 @@ storage.profile-images.access-key=$storage_key
 storage.profile-images.secret-key=$storage_secret
 storage.profile-images.presign-ttl=1m
 PROPERTIES
+# A fresh random cursor secret per fixture run (user-service requires 32+ characters).
+# Social relation settings stay unset: FOLLOWERS-visible fields remain hidden (fail-closed).
+printf 'user.profile.search.cursor-secret=%s\n' "$(openssl rand -base64 48 | tr -d '\n')" \
+  >>user-service/application.properties
 
 cat >>challenge-service/application.properties <<PROPERTIES
 challenge.jwt.issuer=$issuer
