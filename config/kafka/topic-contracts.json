@@ -105,6 +105,10 @@
         }
       ],
       "phase": "E3-04",
+      "plannedEventTypes": [
+        "badge.award.revoked.v1"
+      ],
+      "plannedEventTypesNote": "D-V41-59. Schema in platform-common common-contracts 1.7.0 (envelope 1.6.0); reward-service publishes it after DL-R02. Same topic, key and DLT as granted; notification-service ignores it.",
       "envelope": {
         "source": "/badge-service",
         "dataschema": "urn:team-jegl:contracts:badge-service:event:badge.award.granted.v1",
@@ -161,6 +165,27 @@
     }
   ],
   "plannedTopics": [
+    {
+      "name": "ai.agent.events",
+      "status": "draft",
+      "producer": "ai-agent-service",
+      "decision": "DL-P01",
+      "eventTypes": [
+        "ai.agent.created.v1",
+        "ai.agent.offline.v1",
+        "ai.agent.reactivated.v1"
+      ],
+      "consumers": [],
+      "producerEnabledEnv": "AI_AGENT_KAFKA_ENABLED",
+      "producerEnabledDefault": false,
+      "envelope": {
+        "version": "1.6.0",
+        "source": "/ai-agent-service",
+        "dataschema": "urn:team-jegl:contracts:ai-agent-service:event:<type>",
+        "subject": "agent/<agentId>",
+        "partitionkey": "<agentId>"
+      }
+    },
     {
       "name": "user.profile.events",
       "status": "draft",
