@@ -24,6 +24,8 @@ bash scripts/mn56-stack.sh stop "$state"                      # 데이터 보존
 
 구형 state에 서비스 토큰 키, 공개 JWKS, Auth TLS trust store 또는 Back-Channel Logout용 HTTPS relay fixture가 없으면 `start`는 컨테이너를 기동하기 전에 종료합니다. 기존 state와 볼륨은 보존하고 위 절차의 `init`에 사용하지 않은 경로를 지정하세요. 같은 포트를 쓸 때는 기존 state를 `stop`하여 포트를 비웁니다. 장기 스택을 유지하며 추가 기동하려면 새 state를 만드는 `init` 명령 앞에 `MN56_PORT_OFFSET=1000`을 붙이세요. 이 값은 state에 저장되며 후속 기동에도 적용됩니다.
 
+user-service `da37778`(#28) 이후 리비전에 필요한 커서 비밀값과 social 연동 값은 [user-service 비밀값·연동 설정](user-service-config.md)을 참고하세요. fixture는 state마다 커서 비밀값을 새로 만듭니다.
+
 ## 테스트 OAuth 클라이언트
 
 Auth는 `auth.account:register` 서비스 scope를 코드상 `web-bff` 클라이언트의 client credentials grant에만 허용하며, 토큰 엔드포인트 인증은 `private_key_jwt`만 지원합니다. `mn56` fixture 모드는 이 등록 경로와 Auth에서 Notification으로 보내는 인증 메일 경로를 구성합니다.
