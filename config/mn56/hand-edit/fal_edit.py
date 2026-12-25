@@ -202,8 +202,9 @@ def payload(plan, crop_png, size, seed, loras):
 # --- cost ---------------------------------------------------------------------------------
 
 def billed_mp(width, height):
-    """Conservative: the input counts as 1 MP; the output is rounded up to whole MP."""
-    return 1 + max(1, -(-(width * height) // 1_000_000))
+    """Conservative: the input (same size as the output) and the output are each rounded up
+    to whole MP, at least 1 MP each. 768² -> 1 + 1 = 2 MP; 1008²..1024² -> 2 + 2 = 4 MP."""
+    return 2 * max(1, -(-(width * height) // 1_000_000))
 
 
 def estimate(unit_usd, size):
@@ -400,14 +401,18 @@ def write_private(path, data):
 
 
 def guard(summary, max_calls, max_usd, next_usd):
-    """Raise Stop unless one more call stays inside every cap."""
-    if max_calls > MAX_CALLS or max_usd > MAX_USD:
-        raise Stop(f"caps above the hard ceiling ({MAX_CALLS} calls, ${MAX_USD})")
+    """Raise Stop unless one more call stays inside every cap.
+
+    Every check is a positive range test, so NaN, inf and negative values are refused too."""
+    if not (0 <= max_calls <= MAX_CALLS) or not (0 <= max_usd <= MAX_USD):
+        raise Stop(f"caps outside 0..hard ceiling ({MAX_CALLS} calls, ${MAX_USD})")
+    if not (0 <= next_usd <= MAX_USD):
+        raise Stop(f"cost estimate outside 0..${MAX_USD}")
     if summary["unknown"]:
         raise Stop(f"edit {summary['unknown']} has no known outcome; check fal billing by hand. No new submission.")
     if summary["pending"]:
         raise Stop(f"edit {summary['pending']} is still pending; run `collect` first.")
-    if summary["calls"] + 1 > max_calls:
+    if not (summary["calls"] + 1 <= max_calls):
         raise Stop(f"call cap reached ({summary['calls']}/{max_calls})")
-    if summary["usd"] + next_usd > max_usd + 1e-9:
+    if not (summary["usd"] + next_usd <= max_usd + 1e-9):
         raise Stop(f"budget cap: spent≈${summary['usd']:.4f} + next≈${next_usd:.4f} > ${max_usd:.2f}")

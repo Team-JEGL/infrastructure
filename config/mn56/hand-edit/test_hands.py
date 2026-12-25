@@ -50,6 +50,21 @@ class Synthetic(unittest.TestCase):
         with self.assertRaises(ValueError):
             hands.crop_box((2048, 2048), (0, 0, 1100, 1100))
 
+    def test_crop_always_inside_image(self):
+        with self.assertRaises(ValueError) as cm:
+            hands.crop_box((512, 512), (100, 100, 200, 200))
+        self.assertIn("smaller than the minimum crop", str(cm.exception))
+        with self.assertRaises(ValueError):
+            hands.crop_box((1024, 700), (100, 100, 200, 200))
+        for size, bbox in (((800, 1200), (10, 10, 100, 100)), ((1024, 800), (900, 700, 1000, 790)),
+                           ((768, 768), (0, 0, 50, 50)), ((3000, 2000), (2900, 1900, 3000, 2000))):
+            with self.subTest(size=size, bbox=bbox):
+                box = hands.crop_box(size, bbox)
+                self.assertTrue(0 <= box[0] and 0 <= box[1] and box[2] <= size[0] and box[3] <= size[1], box)
+                self.assertEqual(box[2] - box[0], box[3] - box[1])
+                self.assertEqual((box[2] - box[0]) % 16, 0)
+                self.assertGreaterEqual(box[2] - box[0], 768)
+
     def test_outside_change_detected(self):
         original = Image.new("RGB", (64, 64), (10, 20, 30))
         alpha = Image.new("L", (64, 64), 0)

@@ -6,6 +6,7 @@ image (HAND_EDIT_MODELS, HAND_EDIT_IMAGE) so detection, mask and composite run f
 import base64
 import contextlib
 import datetime
+import fcntl
 import hashlib
 import io
 import json
@@ -111,8 +112,23 @@ class Pieces(unittest.TestCase):
 
     def test_estimate(self):
         self.assertAlmostEqual(fal_edit.estimate(0.021, (768, 768)), 0.042)
-        self.assertAlmostEqual(fal_edit.estimate(0.021, (1024, 1024)), 0.063)
+        self.assertAlmostEqual(fal_edit.estimate(0.021, (1024, 1024)), 0.084)
         self.assertLessEqual(3 * fal_edit.estimate(0.021, (768, 768)), fal_edit.MAX_USD)
+
+    def test_input_rounded_up_like_output(self):
+        self.assertEqual(fal_edit.billed_mp(768, 768), 2)
+        self.assertEqual(fal_edit.billed_mp(992, 992), 2)
+        self.assertEqual(fal_edit.billed_mp(1008, 1008), 4)
+        self.assertEqual(fal_edit.billed_mp(1024, 1024), 4)
+
+    def test_three_1024_edits_exceed_budget(self):
+        usd = fal_edit.estimate(0.021, (1024, 1024))
+        self.assertGreater(3 * usd, fal_edit.MAX_USD)
+        fal_edit.guard(dict(calls=0, usd=0, unknown=[], pending=[]), 3, 0.20, usd)
+        fal_edit.guard(dict(calls=1, usd=usd, unknown=[], pending=[]), 3, 0.20, usd)
+        with self.assertRaises(Stop) as cm:
+            fal_edit.guard(dict(calls=2, usd=2 * usd, unknown=[], pending=[]), 3, 0.20, usd)
+        self.assertIn("budget cap", str(cm.exception))
 
     def test_ticket(self):
         good = {"request_id": "abc", "status_url": "https://queue.fal.run/fal-ai/flux-2/requests/abc/status",
@@ -137,6 +153,18 @@ class Pieces(unittest.TestCase):
         with self.assertRaises(Stop):
             fal_edit.guard(empty, 3, 0.5, 0.04)
         fal_edit.guard(empty, 3, 0.2, 0.04)
+
+    def test_guard_refuses_nan_inf_negative(self):
+        empty = dict(calls=0, usd=0, unknown=[], pending=[])
+        nan, inf = float("nan"), float("inf")
+        for max_calls, max_usd, next_usd in ((3, nan, 0.04), (3, inf, 0.04), (3, -0.1, 0.04),
+                                             (-1, 0.2, 0.04), (3, 0.2, nan), (3, 0.2, inf),
+                                             (3, 0.2, -0.04), (3, nan, 999.0)):
+            with self.subTest(max_calls=max_calls, max_usd=max_usd, next_usd=next_usd):
+                with self.assertRaises(Stop):
+                    fal_edit.guard(empty, max_calls, max_usd, next_usd)
+        with self.assertRaises(Stop):
+            fal_edit.guard(dict(empty, usd=nan), 3, 0.2, 0.04)
 
 
 class FakeFal:
@@ -182,6 +210,82 @@ class FakeFal:
             ImageOps.invert(crop.convert("RGB")).save(buf, "PNG")
             return 200, buf.getvalue()
         raise AssertionError("unexpected request " + url)
+
+
+class Refusals(unittest.TestCase):
+    """cmd_run refusals that need no models or sample images: nothing reaches fal."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.out = os.path.join(d, "run")
+        self.image = os.path.join(d, "small.png")
+        Image.new("RGB", (512, 512), (120, 90, 60)).save(self.image)
+        with open(self.image, "rb") as f:
+            sha = hashlib.sha256(f.read()).hexdigest()
+        self.plan = write(os.path.join(d, "plan.json"), json.dumps(dict(
+            image=self.image, image_sha256=sha, prompt="a traveler", trigger="test_trigger", seed=1,
+            generation=dict(num_inference_steps=28, guidance_scale=2.5, acceleration="regular"),
+            loras=[{"version": "v0001", "scale": 1.0}])))
+        self.edit_env = write(os.path.join(d, "edit.env"), f"FAL_EDIT_KEY={SECRET}\n")
+        self.r2_env = write(os.path.join(d, "env"), "".join(f"{k}={v}\n" for k, v in R2.items()))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cmd(self, fake):
+        args = type("Args", (), dict(out=self.out, models=os.path.join(self.tmp.name, "no-models"),
+                                     plan=self.plan, edit_env=self.edit_env, r2_env=self.r2_env,
+                                     max_calls=3, max_usd=0.20))()
+        asked = []
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            try:
+                code = hand_edit.cmd_run(args, confirm=lambda m: asked.append(m) or True,
+                                         fal_factory=lambda k: fal_edit.Fal(k, fake))
+            except Stop as exc:
+                print("STOP", exc)
+                code = 1
+        self.assertEqual(asked, [], "never reached the confirmation")
+        return code, out.getvalue()
+
+    def test_small_image_refused_before_submit(self):
+        fake = FakeFal()
+        code, text = self.run_cmd(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("smaller than the minimum crop", text)
+        self.assertEqual(fake.calls, [], "no pricing GET, no POST")
+        self.assertEqual(fal_edit.Ledger(self.out).records(), [])
+
+    def test_second_process_on_same_folder_is_refused(self):
+        hand_edit.private_folder(self.out)
+        fd = os.open(os.path.join(self.out, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fake = FakeFal()
+            code, text = self.run_cmd(fake)
+            self.assertEqual(code, 1)
+            self.assertIn("another run/collect", text)
+            self.assertEqual(fake.calls, [])
+        finally:
+            os.close(fd)
+        # Released: the next attempt gets past the lock (and stops on the small image instead).
+        code, text = self.run_cmd(FakeFal())
+        self.assertIn("smaller than the minimum crop", text)
+
+    def test_prep_from_another_image_is_refused(self):
+        import hands
+        out = hand_edit.private_folder(self.out)
+        image = Image.new("RGB", (1024, 1024), (40, 50, 60))
+        hand = dict(id=1, box=[400, 400, 480, 470], score=0.9, target=True)
+        alpha, mask = hands.build_mask(image.size, hand, [])
+        box = hands.crop_box(image.size, alpha.getbbox())
+        prep = dict(image=image, hands=[hand], hand=hand, alpha=alpha, crop=box,
+                    crop_image=image.crop(box), mask=mask, arms=0)
+        hand_edit.write_prep(out, prep, "a" * 64)
+        self.assertEqual(hand_edit.write_prep(out, prep, "a" * 64)["image_sha256"], "a" * 64)
+        with self.assertRaises(Stop):
+            hand_edit.write_prep(out, prep, "b" * 64)
 
 
 class RunFlow(unittest.TestCase):
@@ -343,6 +447,20 @@ class RunFlow(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("key file missing", text)
         self.assertEqual(fake.calls, [])
+
+    def test_detect_only_sheet_shows_original(self):
+        args = type("Args", (), dict(out=self.out, models=self.models, plan=self.plan, image=None, hand=None))()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hand_edit.cmd_detect(args), 0)
+        original = Image.open(os.path.join(self.out, "original.png")).convert("RGB")
+        source = Image.open(self.image).convert("RGB")
+        self.assertEqual(original.tobytes(), source.tobytes())
+        sheet = Path(self.out, "sheet.html").read_text(encoding="utf-8")
+        first = sheet.split("<figure>")[1]
+        self.assertIn("원본", first)
+        self.assertNotIn("아직 없음", first)
+        boxes = sheet.split("<figure>")[2].split('src="')[1].split('"')[0]
+        self.assertNotIn(boxes, first, "the original panel is not the boxes overlay")
 
     def test_wrong_image_hash(self):
         plan = json.loads(Path(self.plan).read_text())

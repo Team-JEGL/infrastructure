@@ -11,6 +11,9 @@ Commands
 Exit codes: 0 done, 1 refused/failed, 2 pending (run `collect` later), 3 outcome unknown (stop).
 """
 import argparse
+import contextlib
+import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -39,6 +42,25 @@ def private_folder(path):
     if not path.is_dir() or path.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise Stop(f"output folder must be a private (0700) directory owned by the caller: {path}")
     return path
+
+
+@contextlib.contextmanager
+def folder_lock(out):
+    """Exclusive, non-blocking flock on <out>/.lock for the whole command.
+    A second run/collect on the same folder stops at once, before any request."""
+    fd = os.open(Path(out) / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Stop("lock file is not a regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                raise Stop(f"another run/collect is using {out}; nothing submitted") from None
+            raise
+        yield
+    finally:
+        os.close(fd)
 
 
 def read_image(path, sha256=None):
@@ -73,6 +95,11 @@ def png_bytes(image):
     buf = io.BytesIO()
     image.save(buf, "PNG")
     return buf.getvalue()
+
+
+def save_original(out, image):
+    if not (Path(out) / "original.png").exists():
+        save(out, "original.png", png_bytes(image))
 
 
 def save(folder, name, data, overwrite=False):
@@ -121,8 +148,14 @@ def fetch_models(dest):
 # --- detect -------------------------------------------------------------------------------
 
 def prepare(models_dir, image, hand=None):
+    """Local detection. A refusal (image too small, no single target hand, mask too large)
+    is a Stop with the reason, raised before any key is read or request is made."""
     import hands
-    return hands.prepare(hands.Models(models_dir), image, hand)
+    try:
+        hands.check_size(image.size)
+        return hands.prepare(hands.Models(models_dir), image, hand)
+    except ValueError as exc:
+        raise Stop(str(exc)) from None
 
 
 def write_prep(out, prep, image_sha):
@@ -140,7 +173,8 @@ def write_prep(out, prep, image_sha):
     old = Path(out) / "prep.json"
     if old.exists():
         before = json.loads(old.read_text())
-        if before["mask"]["sha256"] != record["mask"]["sha256"] or before["crop"] != record["crop"]:
+        if (before["image_sha256"] != record["image_sha256"]
+                or before["mask"]["sha256"] != record["mask"]["sha256"] or before["crop"] != record["crop"]):
             raise Stop("detection differs from the recorded prep.json; use a new --out folder")
         return before
     for name, data in files.items():
@@ -159,6 +193,7 @@ def cmd_detect(args):
         hand = args.hand
     prep = prepare(args.models, image, hand)
     record = write_prep(out, prep, sha)
+    save_original(out, image)
     build_sheet(out)
     print(f"PASS detect hands={len(record['hands'])} target=#{record['target']} "
           f"mask={record['mask']['method']} crop={record['crop_size'][0]}x{record['crop_size'][1]}")
@@ -178,7 +213,7 @@ def build_sheet(out):
 
     prep = json.loads((out / "prep.json").read_text())
     ledger = fal_edit.Ledger(str(out))
-    panels = [("원본", img("original.png") or img("boxes.png"), "JPEG"),
+    panels = [("원본", img("original.png"), "JPEG"),
               ("손 상자 (빨강: 대상 ≥0.5, 노랑: 제외)", img("boxes.png"), "JPEG"),
               ("마스크 (분홍) · 팔 선 (초록) · 잘라낼 영역 (파랑)", img("mask_overlay.png"), "JPEG"),
               ("편집 입력 (잘라낸 그림)", img("crop.png"), "PNG")]
@@ -240,14 +275,18 @@ def finish(out, plan, ledger, fal, k, ticket, image):
 
 def cmd_run(args, confirm=tty_confirm, fal_factory=fal_edit.Fal):
     out = private_folder(args.out)
+    with folder_lock(out):
+        return run_locked(out, args, confirm, fal_factory)
+
+
+def run_locked(out, args, confirm, fal_factory):
     plan = load_plan(args.plan)
     image, sha = read_image(plan["image"], plan["image_sha256"])
-    if not (Path(out) / "original.png").exists():
-        save(out, "original.png", png_bytes(image))
     ledger = fal_edit.Ledger(str(out))
     before = ledger.summary()
     fal_edit.guard(before, args.max_calls, args.max_usd, 0)       # cheap early refusal
-    prep = prepare(args.models, image, plan.get("hand"))
+    prep = prepare(args.models, image, plan.get("hand"))           # local; refuses before any request
+    save_original(out, image)
     record = write_prep(out, prep, sha)
     size = tuple(record["crop_size"])
     key = fal_edit.edit_key(args.edit_env)                        # FAL_EDIT_KEY only
@@ -259,7 +298,7 @@ def cmd_run(args, confirm=tty_confirm, fal_factory=fal_edit.Fal):
     k = before["calls"] + 1
     seed = fal_edit.edit_seed(plan["seed"], k)
     message = (f"endpoint {fal_edit.ENDPOINT}, hand #{record['target']}, crop {size[0]}x{size[1]}, seed {seed}\n"
-               f"unit ${unit}/MP → this edit ≈ ${usd:.4f} (input 1 MP + output rounded up)\n"
+               f"unit ${unit}/MP → this edit ≈ ${usd:.4f} (input and output each rounded up to whole MP)\n"
                f"calls {before['calls']}/{args.max_calls}, spent≈${before['usd']:.4f} of ${args.max_usd:.2f}")
     print(message)
     if not confirm(message):
@@ -294,6 +333,11 @@ def cmd_run(args, confirm=tty_confirm, fal_factory=fal_edit.Fal):
 
 def cmd_collect(args, fal_factory=fal_edit.Fal):
     out = private_folder(args.out)
+    with folder_lock(out):
+        return collect_locked(out, args, fal_factory)
+
+
+def collect_locked(out, args, fal_factory):
     plan = load_plan(args.plan)
     image, _ = read_image(plan["image"], plan["image_sha256"])
     ledger = fal_edit.Ledger(str(out))

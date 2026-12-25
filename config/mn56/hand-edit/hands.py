@@ -237,12 +237,21 @@ def build_mask(size, hand, arm_list):
     return alpha, record
 
 
+def check_size(size):
+    """Refuse an image smaller than the minimum crop. Runs before any model or paid call."""
+    w, h = size
+    if min(w, h) < CROP["minimum"]:
+        raise ValueError(f"image {w}x{h} is smaller than the minimum crop {CROP['minimum']}px; refused")
+
+
 def crop_box(size, mask_bbox):
-    """Square crop around the mask: CROP factor x mask extent, 512..1024, multiple of 16."""
+    """Square crop around the mask: CROP factor x mask extent, clamped to 768..1024 and to the
+    image, multiple of 16. Always fully inside the image; an image below 768px is refused."""
+    check_size(size)
     w, h = size
     x0, y0, x1, y1 = mask_bbox
     side = CROP["factor"] * max(x1 - x0, y1 - y0)
-    side = max(CROP["minimum"], min(CROP["maximum"], side, w, h))
+    side = min(max(CROP["minimum"], min(CROP["maximum"], side)), w, h)
     side = int(side) // CROP["align"] * CROP["align"]
     if side < CROP["minimum"] or x1 - x0 > side or y1 - y0 > side:
         raise ValueError("mask does not fit a crop of the allowed size")
@@ -250,6 +259,8 @@ def crop_box(size, mask_bbox):
     left = int(round(min(max(cx - side / 2, 0), w - side)))
     top = int(round(min(max(cy - side / 2, 0), h - side)))
     box = (left, top, left + side, top + side)
+    if not (0 <= box[0] and 0 <= box[1] and box[2] <= w and box[3] <= h):
+        raise ValueError("crop outside the image")
     if not (box[0] <= x0 and box[1] <= y0 and box[2] >= x1 and box[3] >= y1):
         raise ValueError("mask not inside the crop")
     return box
@@ -328,6 +339,7 @@ def overlay_mask(image, alpha, arm=None, box=None):
 def prepare(models, image, hand_id=None):
     """Detection -> mask -> crop for one image. Returns a dict with images and a JSON record."""
     image = image.convert("RGB")
+    check_size(image.size)
     hands = find_hands(models, image)
     targets = [h for h in hands if h["target"]]
     if hand_id is None:
