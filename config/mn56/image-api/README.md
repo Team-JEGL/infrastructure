@@ -52,13 +52,13 @@ Idempotency-Key: <stable-operation-id>
 
 ### 독립 사용과 책임 경계
 
-이 서비스는 별도 Media/Asset 서비스가 없어도 같은 호스트의 승인된 호출자(`system_ai`, `ai_user`, `backend`)가 `POST http://127.0.0.1:8787/v1/images`만으로 **프롬프트 입력 → 이미지 생성 → 비공개 R2 저장 → 내부 수집용 서명 URL 반환**까지 독립적으로 사용할 수 있다. 외부 서비스 의존성은 fal 큐(`fal-ai/flux-2/lora`)와 비공개 R2 버킷뿐이다.
+이 서비스는 별도 Media/Asset 서비스가 없어도 같은 호스트의 승인된 호출자(`IMAGE_CALLERS`에 등록된 서비스 토큰 보유자)가 `POST http://127.0.0.1:8787/v1/images`만으로 **프롬프트 입력 → 이미지 생성 → 비공개 R2 저장 → 내부 수집용 서명 URL 반환**까지 독립적으로 사용할 수 있다. 외부 서비스 의존성은 fal 큐(`fal-ai/flux-2/lora`)와 비공개 R2 버킷뿐이다.
 
 다만 아래 책임은 이 API 범위에 포함되지 않는다.
 
 - **공개 URL·사이트 표시:** 응답 `url`은 5분(`expires_in=300`) 유효한 R2 SigV4 서명 GET URL이며 `url_use=asset_ingest_only`로 제한된다. 비공개 버킷에는 공개 도메인이 없으며 서명 없는 GET은 거부된다. 브라우저·외부 사용자에게 전달할 공개 URL 제공은 별도 Media/Asset 수집·배포 계층이 맡는다.
-- **최종 사용자별 한도:** `IMAGE_DAILY_PER_CALLER`는 서비스 토큰(호출자) 단위다. 개별 꺌 사용자 단위 제한은 백엔드가 강제한다.
-- **템플릿 설정:** 코드에 `mode=template`이 구현돼 있으나 `IMAGE_TEMPLATES`가 비어 있으면 `400 unknown_template`을 반환하고 자유 프롬프트(`mode=free`)만 동작한다.
+- **최종 사용자별 한도:** `IMAGE_DAILY_PER_CALLER`는 서비스 토큰(호출자) 단위다. 개별 최종 사용자 단위 제한은 백엔드가 강제한다.
+- **템플릿 설정:** 코드에 `mode=template`이 구현돼 있으나 `IMAGE_TEMPLATES`가 비어 있으면 `400 unknown_template`을 반환하고 자유 프롬프트(`mode=free`)만 동작한다. 2026-12-25 현재 MN56에는 `IMAGE_TEMPLATES`가 설정돼 있지 않다.
 
 ### 호출 예시 (curl)
 
@@ -79,7 +79,9 @@ curl -sS -X POST http://127.0.0.1:8787/v1/images \
 
 #### 2) 템플릿 (`mode: "template"`)
 
-`IMAGE_TEMPLATES`에 정의된 템플릿 ID를 지정한다. `text`는 선택 입력(UTF-8 2000바이트 이하)이며 `image_size`와 고정 조건은 템플릿 정의를 따른다.
+`IMAGE_TEMPLATES`에 정의된 템플릿 ID를 지정한다. `text`는 선택 입력(UTF-8 2000바이트 이하)이며 `image_size`와 고정 조건은 템플릿 정의를 따른다(본문에 `image_size`를 넣으면 `400 {}`).
+
+> 현재 MN56에는 `IMAGE_TEMPLATES`가 설정돼 있지 않으므로 아래 예시는 과금 없이 `400 {"error":"unknown_template"}`을 반환한다. `IMG-01`은 운영자가 아래 [템플릿 설정](#템플릿-설정-img-0109)을 마친 뒤에만 유효한 자리표시 ID다.
 
 ```sh
 IDEM_KEY="tpl-$(date +%Y%m%d%H%M%S)-001"
@@ -152,7 +154,7 @@ curl -sS -X POST http://127.0.0.1:8787/v1/images \
 
 | HTTP | 응답 본문 | 원인 | 권장 대응 |
 | --- | --- | --- | --- |
-| `400` | `{}` | 잘못된 JSON·`Content-Type`, `Idempotency-Key` 형식 위반, 본문 16384B 초과, 미지원 필드(`model`·`seed` 등), 잘못된 `image_size`, 빈 프롬프트/길이 초과 | 요청 형식과 헤더를 수정해 재전송 |
+| `400` | `{}` | 잘못된 JSON·`Content-Type`, `Idempotency-Key` 형식 위반, `Content-Length` 누락, 미지원 필드(`model`·`seed` 등), 잘못된 `image_size`, 빈 프롬프트/길이 초과 | 요청 형식과 헤더를 수정해 재전송 |
 | `400` | `{"error":"blocked"}` | 금지어 또는 조합 금지 규칙에 걸림 (원장 미기록, fal 미호출) | 프롬프트/텍스트 수정 |
 | `400` | `{"error":"unknown_template"}` | 없는 템플릿 ID이거나 `IMAGE_TEMPLATES` 미설정 (원장 미기록, fal 미호출) | 템플릿 ID 또는 운영 `IMAGE_TEMPLATES` 설정 확인 |
 | `401` | `{}` | `Authorization: Bearer ...` 누락 또는 토큰 불일치 | 호출자 토큰 확인 |
@@ -160,6 +162,7 @@ curl -sS -X POST http://127.0.0.1:8787/v1/images \
 | `404` | `{}` | `POST /v1/images` 외 경로·메서드 (`/health` 등 진단 경로는 의도적으로 미제공) | 경로와 메서드(`POST /v1/images`) 확인 |
 | `409` | `{"error":"key_conflict"}` | 같은 호출자·`Idempotency-Key`에 다른 요청 본문 전송 | 새 작업이면 새 키 발급, 재조회면 원래 본문 사용 |
 | `409` | `{"id":"...","state":"submission_unknown"}` | 예산 예약 후 fal 제출·큐 URL 저장 전 장애 | **자동 재제출·새 키 우회 금지.** 운영자가 fal 이력·청구 대조 후 처리 |
+| `413` | `text/plain` 본문(JSON 아님) | 요청 본문 16384B 이상 — 앱에 도달하기 전에 waitress가 거부 | 프롬프트/텍스트를 줄여 재전송 |
 | `422` | `{"id":"...","state":"failed"}` | fal 생성 실패(종결 상태, 예약 유지) | 재폴링·재제출 중단 |
 | `422` | `{"id":"...","state":"unsafe"}` | fal 안전 검사 미통과(`has_nsfw_concepts != [false]`, 미저장, 예약 유지) | 재폴링·재제출 중단, 프롬프트 검토 |
 | `429` | `{"error":"daily_limit"}` | 한국 시간(KST) 기준 호출자별(`IMAGE_DAILY_PER_CALLER`) 또는 전체(`IMAGE_DAILY_TOTAL`) 일일 한도 도달 | 다음 KST 날짜까지 대기 (동일 키 재조회·URL 재발급은 가능) |
