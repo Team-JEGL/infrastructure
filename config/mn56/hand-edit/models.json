@@ -1,0 +1,26 @@
+{
+  "hand": {
+    "repo": "deepghs/anime_hand_detection",
+    "revision": "dba2c5bec15fcee9ac4909b244a84e8783cf46a2",
+    "file": "hand_detect_v1.0_s/model.onnx",
+    "sha256": "408750ad39645fcdc0c5e774aa45a73941b2e785fc5611fb7d3d9790a41899c0",
+    "size": 44583229,
+    "license": "openrail"
+  },
+  "person": {
+    "repo": "deepghs/anime_person_detection",
+    "revision": "e39c744c22432ad01f91dd254fe2b02c8d878b8c",
+    "file": "person_detect_v1.1_m/model.onnx",
+    "sha256": "c80365a98ca8388fd2f01fd5abea0439e92265bceceb048bef38b0849303467c",
+    "size": 103459671,
+    "license": "mit"
+  },
+  "dwpose": {
+    "repo": "yzd-v/DWPose",
+    "revision": "1a7144101628d69ee7a3768d1ee3a094070dc388",
+    "file": "dw-ll_ucoco_384.onnx",
+    "sha256": "724f4ff2439ed61afb86fb8a1951ec39c6220682803b4a8bd4f598cd913b1843",
+    "size": 134399116,
+    "license": "apache-2.0"
+  }
+}
