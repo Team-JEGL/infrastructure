@@ -165,12 +165,12 @@ class TemplateTests(unittest.TestCase):
     def test_example_loads(self):
         version, templates = images.load_templates(HERE / "templates.example.json")
         self.assertEqual(version, "structure-example-1")
-        self.assertEqual(set(templates), {"EXAMPLE-PROFILE", "EXAMPLE-WIDE"})
-        self.assertIn("face clearly visible", templates["EXAMPLE-PROFILE"].conditions)
+        self.assertEqual(set(templates), {"example-profile", "example-wide"})
+        self.assertIn("face clearly visible", templates["example-profile"].conditions)
 
     def test_invalid(self):
         good = json.loads((HERE / "templates.example.json").read_text())
-        spec = good["templates"]["EXAMPLE-PROFILE"]
+        spec = good["templates"]["example-profile"]
         bad = [
             {**spec, "image_size": {"width": 4096, "height": 4096}},
             {**spec, "composition": {**spec["composition"], "pose": ["only one"]}},

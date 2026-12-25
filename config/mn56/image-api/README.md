@@ -201,21 +201,79 @@ db.close()
 
 ## 템플릿 설정 (IMG-01~09)
 
-템플릿은 코드가 아니라 IMAGE_TEMPLATES가 가리키는 JSON 파일이다. 형식은 templates.example.json과 같다. 저장소의 두 항목(EXAMPLE-PROFILE, EXAMPLE-WIDE)은 구조 예시일 뿐 실제 IMG-01~09가 아니다.
+템플릿은 코드가 아니라 IMAGE_TEMPLATES가 가리키는 JSON 파일이다. IMAGE_TEMPLATES 값은 JSON 문자열이 아니라 **파일 경로**다. 서비스는 기동할 때 images.load_templates로 한 번 읽는다. 파일을 바꾸면 재시작해야 반영된다. 형식은 templates.example.json과 같다. 저장소의 두 항목(example-profile, example-wide)은 구조 예시일 뿐 운영 템플릿이 아니다. 운영 템플릿(IMG-01~09)의 문구는 저장소에 넣지 않는다. .gitignore가 templates.json과 templates.draft.json을 막는다.
 
 ```json
-{"version": "img-v1",
- "templates": {"IMG-01": {
+{"version": "structure-example-1",
+ "templates": {"example-profile": {
    "title": "사람이 읽는 설명",
    "image_size": "square_hd",
-   "conditions": ["용도별 고정 조건. 예: face clearly visible"],
-   "composition": {"viewpoint": ["후보", "..."], "pose": ["..."], "distance": ["..."], "lighting": ["..."]}}}}
+   "conditions": ["single character portrait", "face clearly visible"],
+   "composition": {"viewpoint": ["eye level", "slightly high angle"], "pose": ["..."], "distance": ["..."], "lighting": ["..."]}}}}
 ```
 
-- 고정하는 것은 image_size(fal 프리셋만, 모두 1MP 이하라 건당 예약액이 유지된다)와 conditions뿐이다.
-- composition은 네 축이 모두 있어야 하고, 축마다 서로 다른 후보 2~32개를 둔다. 새 작업마다 서버가 시드(0~2^31-1)를 무작위로 정하고, 그 시드에서 축별 후보를 결정적으로 고른다. 고른 값과 시드, version은 metadata에 남아 같은 설정 버전에서 재현된다.
-- 최종 프롬프트는 "트리거, 고정 조건, 시점, 포즈, 거리, 빛, 자유 문장" 순서로 쉼표로 잇는다.
-- **할 일:** 실제 IMG-01~09 내용은 Notion P10-3에 있다. 이 작업에서는 읽지 못해 지어내지 않았다. 운영자가 P10-3을 보고 /opt/mn56-image/templates.json을 만든 뒤 version을 올린다. 파일이 없거나 IMAGE_TEMPLATES가 비어 있으면 템플릿 요청은 400 unknown_template이고 자유 프롬프트만 동작한다. 형식이 틀리면 서비스가 기동하지 않는다.
+### 스키마
+
+| 위치 | 규칙 (서비스 로더) | 추가 규칙 (check_templates.py) |
+|---|---|---|
+| 최상위 | 키는 정확히 version, templates | 중복 키 금지. json은 마지막 값을 조용히 쓴다 |
+| version | 영숫자와 `_.:-`, 1~128자. 작업 metadata의 template_version에 남는다 | — |
+| templates | ID → 템플릿 객체 | 1개 이상 |
+| 템플릿 ID | 영숫자와 `_.:-`, 1~128자. 요청의 template 값과 정확히 같아야 한다 | — |
+| title | 선택. 사람이 읽는 설명이고 프롬프트에 들어가지 않는다 | 문자열, 한 줄, 200자 이하 |
+| image_size | 필수. square_hd, square, portrait_4_3, portrait_16_9, landscape_4_3, landscape_16_9 중 하나. 모두 1MP 이하라 건당 예약액이 유지된다 | — |
+| conditions | 필수. 문자열 목록(빈 목록 가능). 각 항목은 공백만 있으면 안 되고 200자 이하 | 제어 문자·앞뒤 공백 금지 |
+| composition | 필수. viewpoint, pose, distance, lighting 네 축만, 모두 있어야 한다. 축마다 서로 다른 후보 2~32개, 각 200자 이하 | 제어 문자·앞뒤 공백 금지 |
+| 그 밖의 키 | 400이 아니라 **기동 실패**다(prompt_override 같은 재정의 금지) | — |
+| 최종 프롬프트 | 길이 상한 없음 | 최악의 경우(트리거 64바이트 + 조건 + 축별 최장 후보 + 자유 문장 2000바이트 + 구분자)가 자유 프롬프트 상한 8000바이트 이하 |
+
+- 자리표시 변수는 없다. `{name}` 같은 치환을 하지 않는다. 호출자가 바꿀 수 있는 것은 자유 문장 text(선택, UTF-8 2000바이트 이하) 하나뿐이다.
+- 고정하는 것은 image_size와 conditions뿐이다.
+- 새 작업마다 서버가 시드(0~2^31-1)를 무작위로 정하고, 그 시드에서 축별 후보를 결정적으로 고른다. 고른 값과 시드, version은 metadata에 남아 같은 설정 버전에서 재현된다. 후보 순서나 내용을 바꾸면 version을 올린다.
+- 최종 프롬프트는 "트리거, 고정 조건, 시점, 포즈, 거리, 빛, 자유 문장" 순서로 쉼표로 잇는다. 이 최종 프롬프트도 금지 목록 검사를 받는다.
+- IMAGE_TEMPLATES가 비어 있으면 템플릿 요청은 400 unknown_template이고 자유 프롬프트만 동작한다. 값이 있는데 파일이 없거나 형식이 틀리면 서비스가 기동하지 않는다(로그에는 "Invalid service configuration"만 남는다).
+
+### 오프라인 검사
+
+```sh
+python -EsB check_templates.py templates.json --blocklist blocklist.json
+```
+
+- 서비스와 같은 로더로 읽은 뒤 위 표의 추가 규칙을 검사한다. 통과하면 서비스도 그 파일로 기동한다.
+- `--blocklist`를 주면 고정 조건만으로, 또는 고정 조건과 후보 하나를 합쳐서 금지 목록에 걸리는지 본다. 조건이 걸리면 그 템플릿 요청은 모두 400 blocked가 된다. 후보 셋 이상의 조합까지는 보지 않는다.
+- 주어진 파일만 읽고 통신하지 않는다. 출력에는 version, 템플릿 ID, 크기, 오류 위치(예: `IMG-03.composition.pose[2]`)만 나오고 문구는 나오지 않는다. 그래서 비공개 파일을 검사해도 로그에 문구가 남지 않는다.
+- 종료 코드: 0 통과, 1 불합격, 2 사용법 오류. images.py가 botocore를 불러오므로 서비스 .venv(또는 requirements.txt로 만든 venv)의 python으로 실행한다.
+
+### 운영 적용 절차 (MN56, 관리자 승인 후)
+
+설정 변경과 재시작은 별도 승인을 받은 뒤에만 한다. 아래 순서대로 진행한다. 비밀 값은 출력하지 않는다.
+
+1. **사전 검사(무료, 오프라인):** 저장소 체크아웃의 이 디렉터리에서 준비한 파일을 검사한다. `/opt/mn56-image/.venv/bin/python -EsB check_templates.py <준비한 파일> --blocklist /opt/mn56-image/blocklist.json`. blocklist.json과 templates.json은 0644라 sudo가 필요 없다. 결과가 `ok`이고 ID 목록이 기대와 같아야 다음으로 간다.
+2. **백업:** `sudo cp -p /etc/mn56-image/service.env /etc/mn56-image/service.env.bak-<날짜>-pre-templates`. 현재 설치 디렉터리(`readlink -f /opt/mn56-image`)를 기록한다.
+3. **파일 위치와 권한:** `sudo install -o root -g root -m 0644 <준비한 파일> /opt/mn56-image/templates.json`. 링크를 따라 현재 설치 디렉터리(`/opt/.mn56-image-<sha>`)에 들어간다. 비밀이 아니고 DynamicUser가 읽어야 하므로 /etc/mn56-image(0700)가 아니라 여기에 0644로 둔다. 다시 검사한다: `/opt/mn56-image/.venv/bin/python -EsB check_templates.py /opt/mn56-image/templates.json --blocklist /opt/mn56-image/blocklist.json`.
+4. **env 설정:** service.env에 `IMAGE_TEMPLATES=/opt/mn56-image/templates.json` 한 줄을 둔다(링크 경로만 쓴다). 이미 빈 IMAGE_TEMPLATES 줄이 있으면 그 줄을 바꾸고, 없으면 추가한다. 파일 내용을 화면에 출력하지 않는다. `sudo grep -c '^IMAGE_TEMPLATES=' /etc/mn56-image/service.env`가 1이어야 한다.
+5. **서비스가 읽는지 확인(무료):** 서비스와 같은 환경으로 로더만 실행한다. `sudo systemd-run --pipe --wait --collect -p EnvironmentFile=/etc/mn56-image/service.env -p WorkingDirectory=/opt/mn56-image /opt/mn56-image/.venv/bin/python -EsB -c 'import os, images; v, t = images.load_templates(os.environ["IMAGE_TEMPLATES"]); print(v, sorted(t))'`. version과 ID 목록만 출력된다.
+6. **재시작:** `sudo systemctl restart mn56-image` 후 `systemctl is-active mn56-image`가 active이고, `systemctl show -p NRestarts mn56-image`가 늘지 않으며, `journalctl -u mn56-image -n 20`에 "Invalid service configuration"이 없어야 한다. `ss -ltn`에서 127.0.0.1:8787만 열려 있어야 한다.
+7. **확인용 무료 호출:** 파일에 **없는** ID로 템플릿 요청을 한 번 보낸다. 새 키라도 원장 행을 만들지 않고 fal을 부르지 않는다. 호출자 토큰은 환경에서만 읽고 출력하지 않는다.
+
+    ```sh
+    sudo systemd-run --pipe --wait --collect -p EnvironmentFile=/etc/mn56-image/service.env \
+      /opt/mn56-image/.venv/bin/python -IB -c '
+    import json, os, urllib.error, urllib.request
+    token = next(iter(json.loads(os.environ["IMAGE_CALLERS"]).values()))
+    req = urllib.request.Request("http://127.0.0.1:8787/v1/images", method="POST",
+        data=b"{\"mode\":\"template\",\"template\":\"example-not-installed\"}",
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                 "Idempotency-Key": "templates-check-free-1"})
+    try:
+        print(urllib.request.urlopen(req, timeout=10).status)
+    except urllib.error.HTTPError as e:
+        print(e.code, e.read().decode())'
+    ```
+
+    `400 {"error": "unknown_template"}`이면 정상이다. 이 응답은 fal과 정책 준비가 끝난 뒤에만 나온다. 503 model_unavailable이면 준비가 안 된 것이니 롤백한다. 등록된 ID로 보내는 요청은 **실제 생성(유료)** 이므로 이 단계에서 하지 않는다. 템플릿별 첫 생성은 비용 승인을 따로 받는다(fal 기준 1MP당 $0.021, 건당).
+8. **롤백:** 백업한 service.env를 되돌리고(`sudo cp -p /etc/mn56-image/service.env.bak-<날짜>-pre-templates /etc/mn56-image/service.env`) `sudo systemctl restart mn56-image`한다. 템플릿 요청은 다시 400 unknown_template이 되고 자유 프롬프트는 그대로 동작한다. templates.json은 남겨 둬도 된다. jobs.db는 건드리지 않는다. 이미 만든 작업의 metadata(template_id, template_version)는 그대로 남는다.
+9. **이후 재배포:** 새 설치 디렉터리를 만들 때 templates.json도 복사한다. 빠뜨리면 IMAGE_TEMPLATES가 없는 파일을 가리켜 서비스가 기동하지 않는다.
 
 금지 목록은 IMAGE_BLOCKLIST가 가리키는 JSON({"version", "terms", "combinations"})이며 필수다. blocklist.example.json은 형식만 보여 주는 최소 예시다. 운영 목록(카테고리: 성적 콘텐츠·미성년자 성적 표현, 폭력·유혈·자해, 혐오·차별, 실존 인물·사칭, 저작권 캐릭터·브랜드·화풍, 불법 행위, 개인정보, 프롬프트 우회)은 사용자가 정하고 **저장소에 커밋하지 않는다**. MN56에서만 /opt/mn56-image/blocklist.json(root 소유, 서비스가 읽을 수 있는 0644)으로 배포하며, .gitignore가 blocklist.json과 초안 blocklist.draft.json을 막는다. 검사는 공백·구두점을 지운 부분 문자열 일치라서 짧은 단어는 오탐이 크다(예: 고어→고어텍스, 로리→칼로리). 짧은 단어는 combinations로만 쓴다. 두 파일 모두 비밀이 아니고 DynamicUser가 읽어야 하므로 /etc/mn56-image(0700)가 아니라 /opt/mn56-image에 root 소유 0644로 둔다. 변경은 서비스 재시작 후 적용된다.
 

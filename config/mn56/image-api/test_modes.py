@@ -357,7 +357,7 @@ class StartupPolicyTests(unittest.TestCase):
         self.assertEqual((app.budget, app.cost), (0, 0))
         self.assertEqual(app.policy.limits(), (0, 0))
         self.assertTrue(app.policy.ready())
-        self.assertIn("EXAMPLE-PROFILE", app.policy.templates)
+        self.assertIn("example-profile", app.policy.templates)
 
     def test_bad_policy_config_stops(self):
         bad = self.root / "bad.json"

@@ -92,6 +92,11 @@ REQUIRED = (
     "test_loras.PreflightTests.test_every_key_checked",
     "test_loras.PreflightTests.test_any_missing_key",
     "test_loras.PreflightTests.test_invalid_blend",
+    "test_check_templates.CheckTemplatesTests.test_blocklist",
+    "test_check_templates.CheckTemplatesTests.test_example_passes_without_echoing_text",
+    "test_check_templates.CheckTemplatesTests.test_rules_beyond_loader",
+    "test_check_templates.CheckTemplatesTests.test_unreadable_or_loader_rejected",
+    "test_check_templates.CheckTemplatesTests.test_usage",
 )
 
 
@@ -155,8 +160,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 84 or len(set(REQUIRED)) != 84:
-        raise SystemExit("Expected 84 distinct baseline test IDs")
+    if len(REQUIRED) != 89 or len(set(REQUIRED)) != 89:
+        raise SystemExit("Expected 89 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)
