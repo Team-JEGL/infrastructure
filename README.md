@@ -182,3 +182,7 @@ scripts/postgres-restore.sh /secure/path/new-backup -p platform-data-restore -f 
 ## MN56 격리 통합 테스트 스택
 
 [MN56 스택 절차, 테스트 OAuth 클라이언트와 가입 E2E 결과](docs/mn56-stack.md)를 참고합니다.
+
+## MN56 이미지 생성 API
+
+[MN56 이미지 생성 API 호출 계약, 사용 가이드, 오류 코드, 한도·예산 확인 방법](config/mn56/image-api/README.md)을 참고합니다.

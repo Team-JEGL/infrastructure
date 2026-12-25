@@ -48,6 +48,154 @@ Idempotency-Key: <stable-operation-id>
 - 422 unsafe는 fal 안전 검사에 걸린 결과다. 재조회·재제출하지 않는다.
 - 400 입력 오류({} 또는 blocked, unknown_template), 401 인증 실패, 403 예산 거부, 429 daily_limit, 503 model_unavailable은 모델·LoRA·그림체 설정 누락 또는 미지원 모델이다. 전송 오류도 원래 키로만 복구한다.
 
+## 사용 가이드 (호출·응답·오류·한도 확인)
+
+### 독립 사용과 책임 경계
+
+이 서비스는 별도 Media/Asset 서비스가 없어도 같은 호스트의 승인된 호출자(`system_ai`, `ai_user`, `backend`)가 `POST http://127.0.0.1:8787/v1/images`만으로 **프롬프트 입력 → 이미지 생성 → 비공개 R2 저장 → 내부 수집용 서명 URL 반환**까지 독립적으로 사용할 수 있다. 외부 서비스 의존성은 fal 큐(`fal-ai/flux-2/lora`)와 비공개 R2 버킷뿐이다.
+
+다만 아래 책임은 이 API 범위에 포함되지 않는다.
+
+- **공개 URL·사이트 표시:** 응답 `url`은 5분(`expires_in=300`) 유효한 R2 SigV4 서명 GET URL이며 `url_use=asset_ingest_only`로 제한된다. 비공개 버킷에는 공개 도메인이 없으며 서명 없는 GET은 거부된다. 브라우저·외부 사용자에게 전달할 공개 URL 제공은 별도 Media/Asset 수집·배포 계층이 맡는다.
+- **최종 사용자별 한도:** `IMAGE_DAILY_PER_CALLER`는 서비스 토큰(호출자) 단위다. 개별 꺌 사용자 단위 제한은 백엔드가 강제한다.
+- **템플릿 설정:** 코드에 `mode=template`이 구현돼 있으나 `IMAGE_TEMPLATES`가 비어 있으면 `400 unknown_template`을 반환하고 자유 프롬프트(`mode=free`)만 동작한다.
+
+### 호출 예시 (curl)
+
+호출자별 서비스 토큰을 환경 변수 `IMAGE_TOKEN`에 담아 사용한다. 토큰과 반환된 서명 URL은 터미널 기록·로그에 남기지 않는다.
+
+#### 1) 자유 프롬프트 (`mode: "free"`)
+
+`image_size`는 `square_hd`(기본, 1024×1024), `square`, `portrait_4_3`, `portrait_16_9`, `landscape_4_3`, `landscape_16_9`만 허용한다.
+
+```sh
+IDEM_KEY="req-$(date +%Y%m%d%H%M%S)-001"
+curl -sS -X POST http://127.0.0.1:8787/v1/images \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $IMAGE_TOKEN" \
+  -H "Idempotency-Key: $IDEM_KEY" \
+  -d '{"mode":"free","prompt":"봄날의 골목길, 따뜻한 햇살","image_size":"square_hd"}'
+```
+
+#### 2) 템플릿 (`mode: "template"`)
+
+`IMAGE_TEMPLATES`에 정의된 템플릿 ID를 지정한다. `text`는 선택 입력(UTF-8 2000바이트 이하)이며 `image_size`와 고정 조건은 템플릿 정의를 따른다.
+
+```sh
+IDEM_KEY="tpl-$(date +%Y%m%d%H%M%S)-001"
+curl -sS -X POST http://127.0.0.1:8787/v1/images \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $IMAGE_TOKEN" \
+  -H "Idempotency-Key: $IDEM_KEY" \
+  -d '{"mode":"template","template":"IMG-01","text":"파란 모자를 쓴 사서"}'
+```
+
+#### 3) 진행 폴링과 서명 URL 재발급
+
+첫 요청은 보통 `202 {"id":"...","state":"queued"}`를 반환한다. 이 API는 호출자가 폴링할 때 상태를 전진시키므로, **같은 `Idempotency-Key`와 같은 요청 본문**으로 수 초(예: 3~5초) 간격으로 `200`이 나올 때까지 반복 호출한다. `200` 응답의 서명 URL이 5분 뒤 만료된 경우에도 같은 키와 본문으로 다시 `POST`하면 추가 과금·재생성 없이 새 서명 URL만 발급된다.
+
+```sh
+# 202(queued/busy)일 때 동일 IDEM_KEY·동일 본문으로 재호출해 200(stored)까지 완료
+curl -sS -X POST http://127.0.0.1:8787/v1/images \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $IMAGE_TOKEN" \
+  -H "Idempotency-Key: $IDEM_KEY" \
+  -d '{"mode":"free","prompt":"봄날의 골목길, 따뜻한 햇살","image_size":"square_hd"}'
+```
+
+### 응답 형식
+
+#### 진행 중 (`202 Accepted`)
+
+```json
+{"id": "<32자리 hex job id>", "state": "queued"}
+```
+
+동일 키 요청이 이미 처리 중이면 `state`는 `"busy"`다.
+
+#### 완료 (`200 OK`)
+
+```json
+{
+  "id": "<32자리 hex job id>",
+  "state": "stored",
+  "path": "illustrations/<job id>.png",
+  "url": "<300초 유효 R2 SigV4 서명 GET URL>",
+  "expires_in": 300,
+  "url_use": "asset_ingest_only",
+  "ai_generated": true,
+  "metadata": {
+    "ai_generated": true,
+    "training_use": "prohibited",
+    "mode": "free",
+    "model": "fal-ai/flux-2/lora",
+    "style_id": "starlit",
+    "lora_version": "v0001:1+v0002:0.3",
+    "seed": 928370440,
+    "template_id": null,
+    "template_version": null,
+    "composition": {},
+    "generation": {
+      "num_inference_steps": 28,
+      "guidance_scale": 2.5,
+      "acceleration": "regular",
+      "enable_prompt_expansion": false
+    }
+  }
+}
+```
+
+- `url`은 내부 수집 전용이다. 다운로드한 PNG에는 `IHDR` 직후 `XML:com.adobe.xmp`(`DigitalSourceType=trainedAlgorithmicMedia`)와 `MN56-Metadata` iTXt 청크가 포함된다.
+- 템플릿 모드에서는 `metadata.template_id`, `metadata.template_version`, `metadata.composition`(`viewpoint`, `pose`, `distance`, `lighting`)이 채워진다.
+
+### 오류 코드
+
+| HTTP | 응답 본문 | 원인 | 권장 대응 |
+| --- | --- | --- | --- |
+| `400` | `{}` | 잘못된 JSON·`Content-Type`, `Idempotency-Key` 형식 위반, 본문 16384B 초과, 미지원 필드(`model`·`seed` 등), 잘못된 `image_size`, 빈 프롬프트/길이 초과 | 요청 형식과 헤더를 수정해 재전송 |
+| `400` | `{"error":"blocked"}` | 금지어 또는 조합 금지 규칙에 걸림 (원장 미기록, fal 미호출) | 프롬프트/텍스트 수정 |
+| `400` | `{"error":"unknown_template"}` | 없는 템플릿 ID이거나 `IMAGE_TEMPLATES` 미설정 (원장 미기록, fal 미호출) | 템플릿 ID 또는 운영 `IMAGE_TEMPLATES` 설정 확인 |
+| `401` | `{}` | `Authorization: Bearer ...` 누락 또는 토큰 불일치 | 호출자 토큰 확인 |
+| `403` | `{"error":"budget_denied"}` | 누적 예약액 + `IMAGE_COST_CENTS`가 `IMAGE_BUDGET_CENTS` 초과(또는 `IMAGE_COST_CENTS < 6`) | 운영자 예산 확인·승인 전까지 중단 |
+| `404` | `{}` | `POST /v1/images` 외 경로·메서드 (`/health` 등 진단 경로는 의도적으로 미제공) | 경로와 메서드(`POST /v1/images`) 확인 |
+| `409` | `{"error":"key_conflict"}` | 같은 호출자·`Idempotency-Key`에 다른 요청 본문 전송 | 새 작업이면 새 키 발급, 재조회면 원래 본문 사용 |
+| `409` | `{"id":"...","state":"submission_unknown"}` | 예산 예약 후 fal 제출·큐 URL 저장 전 장애 | **자동 재제출·새 키 우회 금지.** 운영자가 fal 이력·청구 대조 후 처리 |
+| `422` | `{"id":"...","state":"failed"}` | fal 생성 실패(종결 상태, 예약 유지) | 재폴링·재제출 중단 |
+| `422` | `{"id":"...","state":"unsafe"}` | fal 안전 검사 미통과(`has_nsfw_concepts != [false]`, 미저장, 예약 유지) | 재폴링·재제출 중단, 프롬프트 검토 |
+| `429` | `{"error":"daily_limit"}` | 한국 시간(KST) 기준 호출자별(`IMAGE_DAILY_PER_CALLER`) 또는 전체(`IMAGE_DAILY_TOTAL`) 일일 한도 도달 | 다음 KST 날짜까지 대기 (동일 키 재조회·URL 재발급은 가능) |
+| `503` | `{"error":"model_unavailable"}` | 모델·LoRA·스타일·트리거 설정 누락 또는 불일치 | 운영자 설정 확인 |
+| `503` | `{"id":"...","state":"queued"\|"storage_pending"\|"stored"}` | 일시적 fal 조회·R2 저장·서명 오류 | **동일 키·동일 본문으로 재호출해 복구** (`storage_pending`은 SQLite 보관 PNG로 R2만 재시도) |
+| `503` | `{"error":"unavailable"}` | 처리되지 않은 내부 예외 | 서비스 로그(`journalctl -u mn56-image`) 확인 |
+
+### 한도와 예산 확인 방법
+
+공개 진단·잔여량 HTTP 엔드포인트는 제공하지 않는다. MN56 운영자가 읽기 전용으로 설정값과 SQLite 원장(`/var/lib/private/mn56-image/jobs.db`)을 확인한다.
+
+1. **설정 한도 확인(비밀 값 제외):** `/etc/mn56-image/service.env`에서 한도·예산 키만 필터링해 읽는다.
+
+```sh
+sudo grep -E '^IMAGE_(DAILY_TOTAL|DAILY_PER_CALLER|BUDGET_CENTS|COST_CENTS)=' /etc/mn56-image/service.env
+```
+
+2. **남은 예산 및 금일(KST) 사용량 조회(SQLite 읽기 전용):**
+
+```sh
+sudo python3 -c '
+import sqlite3
+from datetime import datetime, timedelta, timezone
+today = datetime.now(timezone(timedelta(hours=9))).date().isoformat()
+db = sqlite3.connect("file:/var/lib/private/mn56-image/jobs.db?mode=ro", uri=True)
+print("total_jobs, reserved_cents:", db.execute("SELECT count(*), coalesce(sum(cost),0) FROM jobs").fetchone())
+print("today_kst_total:", today, db.execute("SELECT count(*) FROM jobs WHERE day=?", (today,)).fetchone()[0])
+print("today_kst_by_caller:", db.execute("SELECT caller, count(*) FROM jobs WHERE day=? GROUP BY caller", (today,)).fetchall())
+print("by_state:", db.execute("SELECT state, count(*) FROM jobs GROUP BY state").fetchall())
+db.close()
+'
+```
+
+- 남은 원장 예산은 `IMAGE_BUDGET_CENTS - reserved_cents`다.
+- `jobs.db`의 `cost`는 건당 보수적 예약액(`IMAGE_COST_CENTS`, 최소 6센트)이며, 실제 fal 청구 금액은 fal 대시보드 또는 청구 조회 권한이 있는 키로 별도 대조한다.
+
 ## 템플릿 설정 (IMG-01~09)
 
 템플릿은 코드가 아니라 IMAGE_TEMPLATES가 가리키는 JSON 파일이다. 형식은 templates.example.json과 같다. 저장소의 두 항목(EXAMPLE-PROFILE, EXAMPLE-WIDE)은 구조 예시일 뿐 실제 IMG-01~09가 아니다.
