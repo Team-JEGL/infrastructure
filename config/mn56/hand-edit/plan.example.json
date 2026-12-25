@@ -1,0 +1,10 @@
+{
+  "image": "/path/outside/the/repository/illustration.png",
+  "image_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "prompt": "the same prompt text the illustration was generated with, without the trigger",
+  "trigger": "the_lora_trigger",
+  "seed": 123456789,
+  "generation": {"num_inference_steps": 28, "guidance_scale": 2.5, "acceleration": "regular"},
+  "loras": [{"version": "v0001", "scale": 1.0}, {"version": "v0002", "scale": 0.3}],
+  "hand": null
+}

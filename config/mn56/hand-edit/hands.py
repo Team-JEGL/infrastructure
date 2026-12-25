@@ -32,7 +32,7 @@ LEFT, RIGHT = (7, 9), (8, 10)   # (elbow, wrist)
 # Mask parameters (DESIGN.md "마스크 만들기"). Recorded with every mask.
 MASK = dict(box_scale=1.35, wrist_reach=0.5, forearm=0.45, capsule=0.6,
             fallback_scale=1.8, dilate=16, feather=24)
-CROP = dict(factor=1.6, minimum=512, maximum=1024, align=16)
+CROP = dict(factor=1.6, minimum=768, maximum=1024, align=16)
 
 
 def sha256_file(path):
@@ -117,7 +117,7 @@ def yolo(models, name, image, conf, iou):
     for i in nms(boxes, score, iou):
         x0, y0, x1, y1 = boxes[i]
         sx, sy = w / YOLO_SIZE, h / YOLO_SIZE
-        box = (int(max(0, x0 * sx)), int(max(0, y0 * sy)), int(min(w, x1 * sx)), int(min(h, y1 * sy)))
+        box = (max(0, round(x0 * sx)), max(0, round(y0 * sy)), min(w, round(x1 * sx)), min(h, round(y1 * sy)))
         rows.append((box, float(score[i])))
     return rows
 
