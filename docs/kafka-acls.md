@@ -11,7 +11,7 @@
 
 ## 토픽별 생산자·소비자·그룹·DLT
 
-[토픽 선언](../config/kafka/topic-contracts.json)과 각 서비스 저장소 `origin/main`의 코드·설정을 읽어 정리했습니다. 기준 커밋은 `acls.json`의 `sourceRevisions`입니다(auth `559dbc1`, challenge `4b76fab`, reward `1ce5185`, user `1fa8a97`, notification `06be1fb`, social `2fc0ca4`, content `0b0a344`, ai-agent `f4c8b81`). 근거를 찾지 못한 칸은 "확인 필요"로 둡니다.
+[토픽 선언](../config/kafka/topic-contracts.json)과 각 서비스 저장소 `origin/main`의 코드·설정을 읽어 정리했습니다. 기준 커밋은 `acls.json`의 `sourceRevisions`입니다(auth `559dbc1`, challenge `4b76fab`, reward `754bdcc`, user `1fa8a97`, notification `06be1fb`, social `2fc0ca4`, content `0b0a344`, ai-agent `f4c8b81`). 근거를 찾지 못한 칸은 "확인 필요"로 둡니다.
 
 | 토픽 | 생산자 | 소비자 | 소비 그룹 | DLT | 근거 |
 | --- | --- | --- | --- | --- | --- |
