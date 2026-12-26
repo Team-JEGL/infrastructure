@@ -1,18 +1,18 @@
-# 칭호 지급 이벤트 토픽·DLT·권한 (랩 05)
+# 칭호 지급·회수 이벤트 토픽·DLT·권한 (랩 05)
 
-Reward가 발행하는 `title.award.granted.v1` 이벤트를 User가 받기 위한 Kafka 구성입니다. 이름은 [토픽 선언](../config/kafka/topic-contracts.json)에, 권한은 [ACL 선언](../config/kafka/acls.json)에 둡니다.
+Reward가 발행하는 `title.award.granted.v1`과 `title.award.revoked.v1` 이벤트를 User가 받기 위한 Kafka 구성입니다. 이름은 [토픽 선언](../config/kafka/topic-contracts.json)에, 권한은 [ACL 선언](../config/kafka/acls.json)에 둡니다.
 
 ## 이름
 
 | 항목 | 이름 | 근거 |
 | --- | --- | --- |
-| 토픽 | `title.award.events` | Reward `GrantTitle.kt`와 스키마의 `x-topic`. 기존 `badge.award.events`와 같은 `<도메인>.<엔터티>.events` 규칙 |
-| 이벤트 타입 | `title.award.granted.v1` | CloudEvents `type`. 토픽 이름이 아니다 |
-| 소비 그룹 | `user-service-title` | User 랩 04(user-service #24)의 `USER_TITLE_AWARD_CONSUMER_GROUP` 기본값. 기존 그룹 `user-service-badge` 등과 같은 규칙 |
+| 토픽 | `title.award.events` | Reward `GrantTitle.kt`, `RevokeTitle.kt`와 common-contracts 1.7.0 스키마의 `x-topic`. 지급·회수 공유 토픽이며 기존 `badge.award.events`와 같은 `<도메인>.<엔터티>.events` 규칙 |
+| 이벤트 타입 | `title.award.granted.v1`, `title.award.revoked.v1` | CloudEvents `type`. 토픽 이름이 아니다. 두 이벤트 모두 `source=/reward-service`, `subject=title-award/<awardId>`, Kafka key `awardId`를 사용한다 |
+| 소비 그룹 | `user-service-title` | User 랩 04(user-service #24·#25·#31)의 `USER_TITLE_AWARD_CONSUMER_GROUP` 기본값. 기존 그룹 `user-service-badge` 등과 같은 규칙 |
 | DLT | `title.award.events.user-service.dlt` | User 랩 04의 `USER_TITLE_AWARD_DEAD_LETTER_TOPIC` 기본값. `<topic>.user-service.dlt` 규칙으로 배지·XP·레벨 DLT와 같다 |
 | 재처리 그룹 | `ops-dlt-replay` | `scripts/kafka-dlt-replay.sh`가 DLT에서 보낸 위치를 기록한다 |
 
-User의 칭호 소비자는 `USER_TITLE_AWARD_CONSUMER_ENABLED`(기본 `false`)로 켭니다. 그룹이나 DLT 이름을 환경 변수로 바꾸면 `config/kafka/acls.json`과 토픽 선언도 같은 이름으로 바꿔야 합니다. 그렇지 않으면 인가기가 있는 환경에서 소비와 DLT 쓰기가 거부됩니다. 칭호 회수 이벤트는 계약에 없어 이 범위에 넣지 않았습니다.
+User의 칭호 소비자는 `USER_TITLE_AWARD_CONSUMER_ENABLED`(기본 `false`) 하나로 지급과 회수를 함께 켭니다(user-service #24·#25·#31). `title.award.revoked.v1`(D-V41-59, common-contracts 1.6.0·1.7.0, 봉투 1.5.0)은 지급과 같은 공유 토픽·소비 그룹·DLT·ACL을 쓰므로 별도 토픽이나 ACL을 추가하지 않습니다. Reward 관리자 칭호 회수 API 플래그(`REWARD_TITLE_REVOCATION_ENABLED`, 기본 `false`, reward-service #21)는 토픽·ACL 준비와 모든 User 인스턴스의 칭호 소비자 활성화 뒤에 켭니다. 그룹이나 DLT 이름을 환경 변수로 바꾸면 `config/kafka/acls.json`과 토픽 선언도 같은 이름으로 바꿔야 합니다. 그렇지 않으면 인가기가 있는 환경에서 소비와 DLT 쓰기가 거부됩니다.
 
 토픽과 DLT는 선언에서 읽어 MN56 격리 스택(`scripts/resource-stack.sh`의 `provision_topics`)이 생성합니다. 브로커 자동 생성은 꺼져 있습니다.
 
@@ -73,6 +73,6 @@ Reward의 `title.award.events` 아웃박스 릴레이는 다음이 모두 끝난
 1. 대상 환경에 토픽과 DLT가 생성되어 있습니다.
 2. 대상 환경에서 위 권한 표가 적용되고 허용·거부가 확인되었습니다. 인가기가 없는 환경이면 그 사실과 한계를 기록하고 승인을 받습니다.
 3. 대상 환경에서 DLT 재처리 절차를 실행해 원본 토픽으로 돌아가는 것을 확인했습니다.
-4. User 랩 04의 칭호 소비자가 배포되고 `USER_TITLE_AWARD_CONSUMER_ENABLED=true`로 켜져 있으며, 그룹과 DLT 이름이 위 표와 같습니다.
+4. User의 칭호 지급·회수 소비자(user-service #24·#25·#31)가 모든 인스턴스에 배포되고 `USER_TITLE_AWARD_CONSUMER_ENABLED=true`로 켜져 있으며, 그룹과 DLT 이름이 위 표와 같습니다. Reward의 관리자 칭호 회수 플래그(`REWARD_TITLE_REVOCATION_ENABLED`, reward-service #21)도 이 조건을 충족한 뒤 켭니다.
 
 저장소의 격리 검증(`scripts/kafka-acl-check.sh`)은 1–3의 절차가 맞다는 근거일 뿐이며 환경별 확인을 대신하지 않습니다. MN56과 운영 적용은 사용자 승인 후 별도 작업으로 합니다.

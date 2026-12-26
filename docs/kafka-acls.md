@@ -5,13 +5,13 @@
 - 선언: [config/kafka/acls.json](../config/kafka/acls.json)
 - 적용·제거·검사 도구: [scripts/kafka-acls.sh](../scripts/kafka-acls.sh)
 - 격리 검증: [scripts/kafka-acl-check.sh](../scripts/kafka-acl-check.sh)
-- DLT 재처리: [scripts/kafka-dlt-replay.sh](../scripts/kafka-dlt-replay.sh), 절차는 [칭호 지급 이벤트 런북](title-award-events.md#dlt-재처리)
+- DLT 재처리: [scripts/kafka-dlt-replay.sh](../scripts/kafka-dlt-replay.sh), 절차는 [칭호 지급·회수 이벤트 런북](title-award-events.md#dlt-재처리)
 
 이 문서와 선언은 저장소 변경만 다룹니다. MN56이나 운영 Kafka에 적용하는 일은 권한 변경이므로 사용자 승인을 받은 뒤 별도 작업으로 합니다.
 
 ## 토픽별 생산자·소비자·그룹·DLT
 
-[토픽 선언](../config/kafka/topic-contracts.json)과 각 서비스 저장소 `origin/main`의 코드·설정을 읽어 정리했습니다. 기준 커밋은 `acls.json`의 `sourceRevisions`입니다(auth `559dbc1`, challenge `4b76fab`, reward `945b0c8`, user `4728071`, notification `06be1fb`, social `2fc0ca4`, content `0b0a344`, ai-agent `f4c8b81`). 근거를 찾지 못한 칸은 "확인 필요"로 둡니다.
+[토픽 선언](../config/kafka/topic-contracts.json)과 각 서비스 저장소 `origin/main`의 코드·설정을 읽어 정리했습니다. 기준 커밋은 `acls.json`의 `sourceRevisions`입니다(auth `559dbc1`, challenge `4b76fab`, reward `1ce5185`, user `1fa8a97`, notification `06be1fb`, social `2fc0ca4`, content `0b0a344`, ai-agent `f4c8b81`). 근거를 찾지 못한 칸은 "확인 필요"로 둡니다.
 
 | 토픽 | 생산자 | 소비자 | 소비 그룹 | DLT | 근거 |
 | --- | --- | --- | --- | --- | --- |
@@ -21,9 +21,9 @@
 | `reward.level.events` | reward-service | notification-service | `NOTIFICATION_CONSUMER_GROUP` 값 + `.web` | `NOTIFICATION_DLT_TOPIC` 값 | reward README·스키마 `x-topic`; notification `WebNotificationEvents.kt` |
 | | | user-service | `user-service-growth` | `reward.level.events.user-service.dlt` | user `RewardGrowth.kt`, `ProfileKafka.kt` |
 | `reward.experience.events` | reward-service | user-service | `user-service-growth` | `reward.experience.events.user-service.dlt` | reward README·스키마 `x-topic`; user `RewardGrowth.kt` |
-| `badge.award.events` | reward-service | notification-service | `NOTIFICATION_CONSUMER_GROUP` 값 + `.web` | `NOTIFICATION_DLT_TOPIC` 값 | reward `GrantBadge.kt`; notification `WebNotificationEvents.kt` |
-| | | user-service | `user-service-badge` | `badge.award.events.user-service.dlt` | user `BadgeOwnership.kt`, `ProfileKafka.kt` |
-| `title.award.events` | reward-service | user-service | `user-service-title` | `title.award.events.user-service.dlt` | reward `GrantTitle.kt`; user `TitleOwnership.kt`, `application.yml` |
+| `badge.award.events` | reward-service | notification-service | `NOTIFICATION_CONSUMER_GROUP` 값 + `.web` | `NOTIFICATION_DLT_TOPIC` 값 | reward `GrantBadge.kt`, `RevokeBadge.kt`; notification `WebNotificationEvents.kt` |
+| | | user-service | `user-service-badge` | `badge.award.events.user-service.dlt` | user `BadgeOwnership.kt`, `ProfileKafka.kt`, `application.yml` |
+| `title.award.events` | reward-service | user-service | `user-service-title` | `title.award.events.user-service.dlt` | reward `GrantTitle.kt`, `RevokeTitle.kt`; user `TitleOwnership.kt`, `ProfileKafka.kt`, `application.yml` |
 | `NOTIFICATION_DELIVERY_TOPIC` 값 (운영 값 확인 필요) | notification-service | notification-service | `NOTIFICATION_CONSUMER_GROUP` 값 | `NOTIFICATION_DLT_TOPIC` 값 | notification `EmailOutbox.kt`, `EmailEventListener.kt`, `application.yml` |
 | `user.profile.events` | user-service | social-service | `social-service-profile` | 없음 (DLT 발행 코드 없음) | user `ProfileOutbox.kt`; social `ProfileConsumer.kt` |
 | `social.relationship.events` | social-service | 확인 필요 (확인한 저장소에 소비자 없음) | 확인 필요 | 확인 필요 | social `RelationshipOutboxRelay.kt` |
@@ -39,7 +39,7 @@ ACL에 넣지 않은 토픽은 다음과 같습니다.
 
 `ai.agent.events`는 DL-P01에서 토픽 선언(`plannedTopics`, `draft`)과 ACL(생산자 `User:ai-agent-service`의 Write·Describe)을 함께 추가했습니다. ai-agent-service의 발행은 아직 기본으로 꺼져 있습니다(`AI_AGENT_KAFKA_ENABLED=false`). 봉투는 platform-common CloudEvent 봉투 1.6.0(common-contracts 1.7.0)이 `/ai-agent-service`와 `ai.*`를 허용합니다. 소비자가 없으므로 소비 그룹·DLT·재처리 대상은 없으며, 소비자가 생기면 그 서비스 PR에서 소비자·DLT ACL과 재처리 대상을 같이 추가합니다. MN56·운영 브로커에 토픽을 만들고 ACL을 적용하는 일은 별도 사용자 승인 뒤에 합니다.
 
-`badge.award.events`에는 배지 회수 이벤트 `badge.award.revoked.v1`(D-V41-59)이 같은 키(`awardId`)로 추가될 예정입니다(`plannedEventTypes`). 토픽·소비 그룹·DLT·재처리 대상이 그대로라 ACL은 바뀌지 않습니다.
+`badge.award.events`의 배지 회수 이벤트 `badge.award.revoked.v1`(D-V41-59, common-contracts 1.7.0)과 `title.award.events`의 칭호 회수 이벤트 `title.award.revoked.v1`(D-V41-59, common-contracts 1.6.0·1.7.0)은 각각 지급과 같은 공유 토픽·키(`awardId`)·생산자(`User:reward-service`)·소비자(`User:user-service`)·기존 소비 그룹(`user-service-badge`, `user-service-title`)·DLT·재처리 대상을 사용합니다. 따라서 회수 이벤트 선언에 따른 새 ACL 추가는 없습니다. `USER_BADGE_AWARD_CONSUMER_GROUP`, `USER_BADGE_AWARD_DEAD_LETTER_TOPIC`, `USER_TITLE_AWARD_CONSUMER_GROUP`, `USER_TITLE_AWARD_DEAD_LETTER_TOPIC`으로 기본 이름을 바꾸면 `acls.json`도 같은 이름으로 바꿔야 합니다. MN56·운영 브로커 적용은 별도 사용자 승인 뒤에 합니다.
 
 ## 권한 규칙
 

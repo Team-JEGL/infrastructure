@@ -3,12 +3,12 @@
   "purpose": "declaration-only",
   "brokerInventory": "unverified",
   "sourceRevisions": {
-    "ai-team": "4f760c8",
+    "ai-team": "0ccf8d5",
     "infrastructure": "6628968",
     "auth-service": "721999f",
-    "user-service": "280f4a49aa0c2dc2d24223e61e5ca2b814ea2317",
+    "user-service": "1fa8a97",
     "challenge-service": "1c5c7d8",
-    "reward-service": "48d47be",
+    "reward-service": "1ce5185",
     "notification-service": "afab561"
   },
   "topics": [
@@ -89,7 +89,8 @@
       "status": "producer-implemented",
       "producer": "reward-service",
       "eventTypes": [
-        "badge.award.granted.v1"
+        "badge.award.granted.v1",
+        "badge.award.revoked.v1"
       ],
       "consumers": [
         {
@@ -101,17 +102,21 @@
         {
           "service": "user-service",
           "group": "user-service-badge",
+          "groupEnv": "USER_BADGE_AWARD_CONSUMER_GROUP",
+          "enabledEnv": "USER_BADGE_AWARD_CONSUMER_ENABLED",
+          "enabledDefault": true,
+          "revocationEnabledEnv": "USER_BADGE_REVOCATION_CONSUMER_ENABLED",
+          "revocationEnabledDefault": false,
           "deadLetter": "user-badge"
         }
       ],
       "phase": "E3-04",
-      "plannedEventTypes": [
-        "badge.award.revoked.v1"
-      ],
-      "plannedEventTypesNote": "D-V41-59. Schema in platform-common common-contracts 1.7.0 (envelope 1.6.0); reward-service publishes it after DL-R02. Same topic, key and DLT as granted; notification-service ignores it.",
+      "decision": "D-V3-10, D-V41-59",
+      "producerRevocationEnabledEnv": "REWARD_BADGE_REVOCATION_ENABLED",
+      "producerRevocationEnabledDefault": false,
       "envelope": {
         "source": "/badge-service",
-        "dataschema": "urn:team-jegl:contracts:badge-service:event:badge.award.granted.v1",
+        "dataschema": "urn:team-jegl:contracts:badge-service:event:<type>",
         "subject": "award/<awardId>",
         "partitionkey": "<awardId>"
       }
@@ -121,7 +126,8 @@
       "status": "producer-implemented",
       "producer": "reward-service",
       "eventTypes": [
-        "title.award.granted.v1"
+        "title.award.granted.v1",
+        "title.award.revoked.v1"
       ],
       "consumers": [
         {
@@ -133,12 +139,12 @@
           "deadLetter": "user-title"
         }
       ],
-      "decision": "D-V41-45",
+      "decision": "D-V41-45, D-V41-59",
       "relay": "blocked-until-acl-and-replay-verified",
       "runbook": "docs/title-award-events.md",
       "envelope": {
         "source": "/reward-service",
-        "dataschema": "urn:team-jegl:contracts:reward-service:event:title.award.granted.v1",
+        "dataschema": "urn:team-jegl:contracts:reward-service:event:<type>",
         "subject": "title-award/<awardId>",
         "partitionkey": "<awardId>"
       }
@@ -465,8 +471,9 @@
     },
     {
       "id": "user-badge",
-      "status": "hardcoded",
-      "name": "badge.award.events.user-service.dlt"
+      "status": "configured",
+      "name": "badge.award.events.user-service.dlt",
+      "nameEnv": "USER_BADGE_AWARD_DEAD_LETTER_TOPIC"
     },
     {
       "id": "user-title",

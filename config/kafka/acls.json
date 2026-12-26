@@ -5,8 +5,8 @@
   "sourceRevisions": {
     "auth-service": "559dbc1",
     "challenge-service": "4b76fab",
-    "reward-service": "945b0c8",
-    "user-service": "4728071",
+    "reward-service": "1ce5185",
+    "user-service": "1fa8a97",
     "notification-service": "06be1fb",
     "social-service": "2fc0ca4",
     "content-service": "0b0a344",
