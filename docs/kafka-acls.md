@@ -5,7 +5,7 @@
 - 선언: [config/kafka/acls.json](../config/kafka/acls.json)
 - 적용·제거·검사 도구: [scripts/kafka-acls.sh](../scripts/kafka-acls.sh)
 - 격리 검증: [scripts/kafka-acl-check.sh](../scripts/kafka-acl-check.sh)
-- DLT 재처리: [scripts/kafka-dlt-replay.sh](../scripts/kafka-dlt-replay.sh), 절차는 [칭호 지급 이벤트 런북](title-award-events.md#dlt-재처리)
+- DLT 재처리: [scripts/kafka-dlt-replay.sh](../scripts/kafka-dlt-replay.sh), 절차는 [칭호 지급·회수 이벤트 런북](title-award-events.md#dlt-재처리)
 
 이 문서와 선언은 저장소 변경만 다룹니다. MN56이나 운영 Kafka에 적용하는 일은 권한 변경이므로 사용자 승인을 받은 뒤 별도 작업으로 합니다.
 
