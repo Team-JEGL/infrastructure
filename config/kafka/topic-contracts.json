@@ -8,7 +8,7 @@
     "auth-service": "721999f",
     "user-service": "1fa8a97",
     "challenge-service": "1c5c7d8",
-    "reward-service": "1ce5185",
+    "reward-service": "754bdcc",
     "notification-service": "afab561"
   },
   "topics": [
@@ -142,6 +142,8 @@
       "decision": "D-V41-45, D-V41-59",
       "relay": "blocked-until-acl-and-replay-verified",
       "runbook": "docs/title-award-events.md",
+      "producerRevocationEnabledEnv": "REWARD_TITLE_REVOCATION_ENABLED",
+      "producerRevocationEnabledDefault": false,
       "envelope": {
         "source": "/reward-service",
         "dataschema": "urn:team-jegl:contracts:reward-service:event:<type>",
