@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016 # Single-quoted snippets run in child shells on purpose.
-# Offline checks for PostgreSQL backup/restore database inventory, unprovisioned
-# DB failure reporting, and legacy backup compatibility. No Docker daemon needed.
+# Offline checks for PostgreSQL backup/restore database inventory, manifest
+# integrity, unprovisioned/non-empty target protection, partial failure
+# reporting, and explicit legacy 6-DB backup compatibility. No Docker daemon needed.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -83,7 +84,7 @@ check 'invalid, empty, legacy, and duplicate provision declarations are rejected
   ! postgres_load_provision_services_from "$dir/dup.txt" 2>/dev/null
 ' _ "$work"
 
-# 2. Fake docker CLI to exercise backup/restore preflight, format, and error paths
+# 2. Fake docker CLI to exercise backup/restore preflight, manifest, and error paths
 fake_bin="$work/bin"
 mkdir -p "$fake_bin"
 cat >"$fake_bin/docker" <<'SHIM'
@@ -105,29 +106,45 @@ done
 cmd=${args[$((i + 1))]}
 rest=("${args[@]:$((i + 2))}")
 
+find_dbname() {
+  local j
+  for ((j = 0; j < ${#rest[@]}; j++)); do
+    if [[ ${rest[$j]} == --dbname ]]; then
+      printf '%s\n' "${rest[$((j + 1))]}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 case $cmd in
   psql)
-    printf '%s\n' "${FAKE_PG_DBS:-}" | tr ' ' '\n' | sed '/^$/d' | sort
+    db=$(find_dbname)
+    if [[ $db == postgres ]]; then
+      printf '%s\n' "${FAKE_PG_DBS:-}" | tr ' ' '\n' | sed '/^$/d' | sort
+    else
+      if [[ " ${FAKE_NONEMPTY_DBS:-} " == *" $db "* ]]; then
+        printf '1\n'
+      else
+        printf '0\n'
+      fi
+    fi
     ;;
   pg_dump)
-    db=""
-    for ((j = 0; j < ${#rest[@]}; j++)); do
-      if [[ ${rest[$j]} == --dbname ]]; then
-        db=${rest[$((j + 1))]}
-      fi
-    done
-    [[ -n $db ]] || { echo "missing --dbname" >&2; exit 2; }
+    db=$(find_dbname)
+    if [[ -n ${FAKE_DUMP_FAIL_DB:-} && $db == "$FAKE_DUMP_FAIL_DB" ]]; then
+      echo "simulated pg_dump error on $db" >&2
+      exit 1
+    fi
     printf 'PGDMP-FAKE:%s\n' "$db"
     ;;
   pg_restore)
-    db=""
-    for ((j = 0; j < ${#rest[@]}; j++)); do
-      if [[ ${rest[$j]} == --dbname ]]; then
-        db=${rest[$((j + 1))]}
-      fi
-    done
-    [[ -n $db ]] || { echo "missing --dbname" >&2; exit 2; }
+    db=$(find_dbname)
     payload=$(cat)
+    if [[ -n ${FAKE_RESTORE_FAIL_DB:-} && $db == "$FAKE_RESTORE_FAIL_DB" ]]; then
+      echo "simulated pg_restore error on $db" >&2
+      exit 1
+    fi
     printf '%s=%s\n' "$db" "$payload" >>"$FAKE_RESTORE_LOG"
     ;;
   *)
@@ -165,15 +182,30 @@ check 'backup fails clearly when a single provisioned DB (community_db) is missi
   grep -Fq "community_db" "$err"
 ' _ "$fake_bin" "$all_dbs_str" "$work"
 
+check 'backup partial dump failure reports failing DB and leaves no manifest or SHA256SUMS' bash -c '
+  export PATH="$1:$PATH"
+  export FAKE_PG_DBS="postgres $2"
+  export FAKE_DUMP_FAIL_DB=community_db
+  err=$3/backup-partial.err
+  out_dir=$3/backup-partial
+  ! scripts/postgres-backup.sh "$out_dir" -f compose.data.yaml 2>"$err"
+  [[ ! -e $out_dir/BACKUP_MANIFEST && ! -e $out_dir/SHA256SUMS ]]
+  grep -Fq "Backup failed while dumping database: community_db" "$err"
+' _ "$fake_bin" "$all_dbs_str" "$work"
+
 full_backup="$work/backup-full"
-check 'backup dumps all 16 declared DBs and writes matching SHA256SUMS' bash -c '
+check 'backup writes format_version=2 BACKUP_MANIFEST, all 16 dumps, and matching SHA256SUMS' bash -c '
   export PATH="$1:$PATH"
   export FAKE_PG_DBS="postgres $2"
   scripts/postgres-backup.sh "$3" -f compose.data.yaml >/dev/null
-  [[ -f $3/SHA256SUMS ]]
-  [[ $(wc -l <"$3/SHA256SUMS") -eq 16 ]]
+  [[ -f $3/BACKUP_MANIFEST && -f $3/SHA256SUMS ]]
+  [[ $(head -n 1 "$3/BACKUP_MANIFEST") == "format_version=2" ]]
+  [[ $(wc -l <"$3/BACKUP_MANIFEST") -eq 17 ]]
+  [[ $(wc -l <"$3/SHA256SUMS") -eq 17 ]]
+  grep -Fq "  BACKUP_MANIFEST" "$3/SHA256SUMS"
   for db in $2; do
     [[ -f $3/$db.dump ]]
+    grep -Fxq "database=$db" "$3/BACKUP_MANIFEST"
     grep -Fq "  $db.dump" "$3/SHA256SUMS"
   done
   (cd "$3" && sha256sum -c SHA256SUMS >/dev/null)
@@ -187,7 +219,7 @@ check 'backup warns when an unmanaged DB exists alongside managed DBs' bash -c '
   grep -Fq "Warning: unmanaged PostgreSQL database(s) not included in backup: extra_custom_db" "$err"
 ' _ "$fake_bin" "$all_dbs_str" "$work"
 
-check 'restore restores all 16 DBs when target has all declared DBs' bash -c '
+check 'restore restores all 16 DBs from format_version=2 backup on empty target' bash -c '
   export PATH="$1:$PATH"
   export FAKE_PG_DBS="postgres $2"
   export FAKE_RESTORE_LOG=$4/restore-full.log
@@ -199,6 +231,86 @@ check 'restore restores all 16 DBs when target has all declared DBs' bash -c '
   for db in $2; do
     grep -Fxq "$db=PGDMP-FAKE:$db" "$FAKE_RESTORE_LOG"
   done
+' _ "$fake_bin" "$all_dbs_str" "$full_backup" "$work"
+
+check 'restore supports historical valid format_version=2 backup with fewer declared DBs and reports omitted ones' bash -c '
+  export PATH="$1:$PATH"
+  export FAKE_PG_DBS="postgres $2"
+  export FAKE_RESTORE_LOG=$4/restore-hist-v2.log
+  : >"$FAKE_RESTORE_LOG"
+  dir=$4/backup-hist-v2
+  cp -r -- "$3" "$dir"
+  rm -- "$dir/commerce_db.dump"
+  grep -vx "database=commerce_db" "$3/BACKUP_MANIFEST" >"$dir/BACKUP_MANIFEST"
+  (
+    cd -- "$dir"
+    dbs=()
+    while IFS= read -r line; do
+      [[ $line == database=* ]] && dbs+=("${line#database=}")
+    done <BACKUP_MANIFEST
+    sha256sum -- BACKUP_MANIFEST "${dbs[@]/%/.dump}" >SHA256SUMS
+  )
+  err=$4/restore-hist-v2.err
+  scripts/postgres-restore.sh "$dir" -f compose.data.yaml >/dev/null 2>"$err"
+  [[ $(wc -l <"$FAKE_RESTORE_LOG") -eq 15 ]]
+  grep -Fq "Note: format_version=2 backup omits currently declared provisioned database(s): commerce_db" "$err"
+' _ "$fake_bin" "$all_dbs_str" "$full_backup" "$work"
+
+check 'regression: simultaneous omission of dump file and its SHA256SUMS line fails before any restore' bash -c '
+  export PATH="$1:$PATH"
+  export FAKE_PG_DBS="postgres $2"
+  export FAKE_RESTORE_LOG=$4/restore-both-omitted.log
+  : >"$FAKE_RESTORE_LOG"
+  dir=$4/bad-both-omitted
+  cp -r -- "$3" "$dir"
+  rm -- "$dir/community_db.dump"
+  grep -v "  community_db.dump$" "$3/SHA256SUMS" >"$dir/SHA256SUMS"
+  err=$4/restore-both-omitted.err
+  ! scripts/postgres-restore.sh "$dir" -f compose.data.yaml >/dev/null 2>"$err"
+  [[ ! -s $FAKE_RESTORE_LOG ]]
+  grep -Fq "Database(s) listed in BACKUP_MANIFEST are missing from SHA256SUMS: community_db" "$err"
+' _ "$fake_bin" "$all_dbs_str" "$full_backup" "$work"
+
+check 'regression: missing BACKUP_MANIFEST metadata fails both without and with --legacy-6db on 16-DB backup' bash -c '
+  export PATH="$1:$PATH"
+  export FAKE_PG_DBS="postgres $2"
+  export FAKE_RESTORE_LOG=$4/restore-no-manifest.log
+  : >"$FAKE_RESTORE_LOG"
+
+  # Case A: BACKUP_MANIFEST file deleted while SHA256SUMS still mentions it
+  dir_a=$4/bad-no-manifest-a
+  cp -r -- "$3" "$dir_a"
+  rm -- "$dir_a/BACKUP_MANIFEST"
+  err_a=$4/restore-no-manifest-a.err
+  ! scripts/postgres-restore.sh "$dir_a" -f compose.data.yaml >/dev/null 2>"$err_a"
+  grep -Fq "Missing backup metadata (BACKUP_MANIFEST):" "$err_a"
+
+  # Case B: Both BACKUP_MANIFEST file and its SHA256SUMS row deleted from 16-DB backup
+  dir_b=$4/bad-no-manifest-b
+  cp -r -- "$3" "$dir_b"
+  rm -- "$dir_b/BACKUP_MANIFEST"
+  grep -v "  BACKUP_MANIFEST$" "$3/SHA256SUMS" >"$dir_b/SHA256SUMS"
+  ! scripts/postgres-restore.sh "$dir_b" -f compose.data.yaml >/dev/null 2>&1
+  ! scripts/postgres-restore.sh --legacy-6db "$dir_b" -f compose.data.yaml >/dev/null 2>&1
+
+  # Case C: Unsupported format_version or edited manifest without checksum match
+  dir_c=$4/bad-version
+  cp -r -- "$3" "$dir_c"
+  sed "1s/^format_version=2$/format_version=99/" "$3/BACKUP_MANIFEST" >"$dir_c/BACKUP_MANIFEST"
+  ! scripts/postgres-restore.sh "$dir_c" -f compose.data.yaml >/dev/null 2>&1
+
+  dir_d=$4/bad-manifest-tampered
+  cp -r -- "$3" "$dir_d"
+  grep -vx "database=community_db" "$3/BACKUP_MANIFEST" >"$dir_d/BACKUP_MANIFEST"
+  ! scripts/postgres-restore.sh "$dir_d" -f compose.data.yaml >/dev/null 2>&1
+
+  # Case D: BACKUP_MANIFEST present but omitted from SHA256SUMS
+  dir_e=$4/bad-manifest-unhashed
+  cp -r -- "$3" "$dir_e"
+  grep -v "  BACKUP_MANIFEST$" "$3/SHA256SUMS" >"$dir_e/SHA256SUMS"
+  ! scripts/postgres-restore.sh "$dir_e" -f compose.data.yaml >/dev/null 2>&1
+
+  [[ ! -s $FAKE_RESTORE_LOG ]]
 ' _ "$fake_bin" "$all_dbs_str" "$full_backup" "$work"
 
 check 'restore fails before pg_restore when target is missing provisioned DBs' bash -c '
@@ -214,6 +326,32 @@ check 'restore fails before pg_restore when target is missing provisioned DBs' b
   grep -Fq "social_db" "$err"
 ' _ "$fake_bin" "$legacy_dbs_str" "$full_backup" "$work"
 
+check 'restore refuses non-empty target DB before touching any database' bash -c '
+  export PATH="$1:$PATH"
+  export FAKE_PG_DBS="postgres $2"
+  export FAKE_NONEMPTY_DBS="auth_db community_db"
+  export FAKE_RESTORE_LOG=$4/restore-nonempty.log
+  : >"$FAKE_RESTORE_LOG"
+  err=$4/restore-nonempty.err
+  ! scripts/postgres-restore.sh "$3" -f compose.data.yaml 2>"$err"
+  [[ ! -s $FAKE_RESTORE_LOG ]]
+  grep -Fq "Refusing to restore into non-empty target PostgreSQL database(s): auth_db community_db" "$err"
+' _ "$fake_bin" "$all_dbs_str" "$full_backup" "$work"
+
+check 'restore partial failure reports failed DB and already-restored DBs without hiding state' bash -c '
+  export PATH="$1:$PATH"
+  export FAKE_PG_DBS="postgres $2"
+  export FAKE_RESTORE_FAIL_DB=reward_db
+  export FAKE_RESTORE_LOG=$4/restore-partial.log
+  : >"$FAKE_RESTORE_LOG"
+  err=$4/restore-partial.err
+  ! scripts/postgres-restore.sh "$3" -f compose.data.yaml 2>"$err"
+  grep -Fq "Restore failed on database: reward_db" "$err"
+  grep -Fq "Partial restore state: already restored database(s): auth_db user_db" "$err"
+  grep -Fq "Do not rerun restore against this partially restored volume" "$err"
+  [[ $(wc -l <"$FAKE_RESTORE_LOG") -eq 2 ]]
+' _ "$fake_bin" "$all_dbs_str" "$full_backup" "$work"
+
 legacy_backup="$work/backup-legacy"
 mkdir -p "$legacy_backup"
 for db in "${POSTGRES_LEGACY_DATABASES[@]}"; do
@@ -224,31 +362,67 @@ done
   sha256sum -- "${POSTGRES_LEGACY_DATABASES[@]/%/.dump}" >SHA256SUMS
 )
 
-check 'restore accepts legacy 6-DB backup on 6-DB target and reports omitted provisioned DBs' bash -c '
+check 'legacy 6-DB backup is rejected without explicit --legacy-6db flag' bash -c '
   export PATH="$1:$PATH"
   export FAKE_PG_DBS="postgres $2"
-  export FAKE_RESTORE_LOG=$4/restore-legacy-6.log
+  export FAKE_RESTORE_LOG=$4/restore-legacy-implicit.log
   : >"$FAKE_RESTORE_LOG"
-  err=$4/restore-legacy-6.err
-  scripts/postgres-restore.sh "$3" -f compose.data.yaml >/dev/null 2>"$err"
-  [[ $(wc -l <"$FAKE_RESTORE_LOG") -eq 6 ]]
-  grep -Fq "Note: older backup omits declared provisioned database(s):" "$err"
-  grep -Fq "community_db" "$err"
-  grep -Fq "social_db" "$err"
+  err=$4/restore-legacy-implicit.err
+  ! scripts/postgres-restore.sh "$3" -f compose.data.yaml >/dev/null 2>"$err"
+  [[ ! -s $FAKE_RESTORE_LOG ]]
+  grep -Fq "Missing backup metadata (BACKUP_MANIFEST):" "$err"
+  grep -Fq -- "--legacy-6db" "$err"
 ' _ "$fake_bin" "$legacy_dbs_str" "$legacy_backup" "$work"
 
-check 'restore accepts legacy 6-DB backup on 16-DB target and reports omitted provisioned DBs' bash -c '
+check 'explicit --legacy-6db restores exact 6-DB legacy backup on 6-DB and 16-DB targets' bash -c '
+  export PATH="$1:$PATH"
+  export FAKE_RESTORE_LOG=$5/restore-legacy-6.log
+  : >"$FAKE_RESTORE_LOG"
+  err6=$5/restore-legacy-6.err
+  FAKE_PG_DBS="postgres $2" scripts/postgres-restore.sh --legacy-6db "$4" -f compose.data.yaml >/dev/null 2>"$err6"
+  [[ $(wc -l <"$FAKE_RESTORE_LOG") -eq 6 ]]
+  grep -Fq "Note: restoring legacy 6-DB backup (--legacy-6db); omitted declared provisioned database(s):" "$err6"
+  grep -Fq "community_db" "$err6"
+  grep -Fq "social_db" "$err6"
+
+  export FAKE_RESTORE_LOG=$5/restore-legacy-16.log
+  : >"$FAKE_RESTORE_LOG"
+  err16=$5/restore-legacy-16.err
+  FAKE_PG_DBS="postgres $3" scripts/postgres-restore.sh --legacy-6db "$4" -f compose.data.yaml >/dev/null 2>"$err16"
+  [[ $(wc -l <"$FAKE_RESTORE_LOG") -eq 6 ]]
+  grep -Fq "Note: restoring legacy 6-DB backup (--legacy-6db);" "$err16"
+' _ "$fake_bin" "$legacy_dbs_str" "$all_dbs_str" "$legacy_backup" "$work"
+
+check 'explicit --legacy-6db rejects v2 manifest backups, 5-DB backups, 7-DB backups, and extra dump files' bash -c '
   export PATH="$1:$PATH"
   export FAKE_PG_DBS="postgres $2"
-  export FAKE_RESTORE_LOG=$4/restore-legacy-16.log
+  export FAKE_RESTORE_LOG=$5/restore-legacy-bad.log
   : >"$FAKE_RESTORE_LOG"
-  err=$4/restore-legacy-16.err
-  scripts/postgres-restore.sh "$3" -f compose.data.yaml >/dev/null 2>"$err"
-  [[ $(wc -l <"$FAKE_RESTORE_LOG") -eq 6 ]]
-  grep -Fq "Note: older backup omits declared provisioned database(s):" "$err"
-' _ "$fake_bin" "$all_dbs_str" "$legacy_backup" "$work"
 
-check 'restore rejects missing SHA256SUMS, tampered dump, missing legacy DB, unknown DB, unverified dump, and bad line' bash -c '
+  # v2 backup with BACKUP_MANIFEST
+  ! scripts/postgres-restore.sh --legacy-6db "$3" -f compose.data.yaml >/dev/null 2>&1
+
+  # 5-DB legacy backup (missing notification_db)
+  cp -r -- "$4" "$5/legacy-5db"
+  rm -- "$5/legacy-5db/notification_db.dump"
+  grep -v "  notification_db.dump$" "$4/SHA256SUMS" >"$5/legacy-5db/SHA256SUMS"
+  ! scripts/postgres-restore.sh --legacy-6db "$5/legacy-5db" -f compose.data.yaml >/dev/null 2>&1
+
+  # 7-DB backup (6 legacy + social_db without manifest)
+  cp -r -- "$4" "$5/legacy-7db"
+  cp -- "$3/social_db.dump" "$5/legacy-7db/social_db.dump"
+  (cd "$5/legacy-7db" && sha256sum -- social_db.dump >>SHA256SUMS)
+  ! scripts/postgres-restore.sh --legacy-6db "$5/legacy-7db" -f compose.data.yaml >/dev/null 2>&1
+
+  # 6-DB legacy backup with stray unverified community_db.dump
+  cp -r -- "$4" "$5/legacy-stray"
+  cp -- "$3/community_db.dump" "$5/legacy-stray/community_db.dump"
+  ! scripts/postgres-restore.sh --legacy-6db "$5/legacy-stray" -f compose.data.yaml >/dev/null 2>&1
+
+  [[ ! -s $FAKE_RESTORE_LOG ]]
+' _ "$fake_bin" "$all_dbs_str" "$full_backup" "$legacy_backup" "$work"
+
+check 'restore rejects missing SHA256SUMS, tampered dump, unknown DB, unverified dump, and bad line' bash -c '
   export PATH="$1:$PATH"
   export FAKE_PG_DBS="postgres $2"
   export FAKE_RESTORE_LOG=$5/restore-bad.log
@@ -264,27 +438,22 @@ check 'restore rejects missing SHA256SUMS, tampered dump, missing legacy DB, unk
   printf "corrupted\n" >>"$5/bad-tampered/community_db.dump"
   ! scripts/postgres-restore.sh "$5/bad-tampered" -f compose.data.yaml >/dev/null 2>&1
 
-  # Missing legacy DB in SHA256SUMS
-  cp -r -- "$4" "$5/bad-missing-legacy"
-  rm -- "$5/bad-missing-legacy/notification_db.dump"
-  grep -v "notification_db.dump" "$4/SHA256SUMS" >"$5/bad-missing-legacy/SHA256SUMS"
-  ! scripts/postgres-restore.sh "$5/bad-missing-legacy" -f compose.data.yaml >/dev/null 2>&1
-
-  # Unknown DB in SHA256SUMS
-  cp -r -- "$4" "$5/bad-unknown"
+  # Unknown DB in BACKUP_MANIFEST & SHA256SUMS
+  cp -r -- "$3" "$5/bad-unknown"
   printf "PGDMP-FAKE:rogue_db\n" >"$5/bad-unknown/rogue_db.dump"
-  (cd "$5/bad-unknown" && sha256sum -- rogue_db.dump >>SHA256SUMS)
+  printf "database=rogue_db\n" >>"$5/bad-unknown/BACKUP_MANIFEST"
+  (cd "$5/bad-unknown" && sha256sum -- BACKUP_MANIFEST *_db.dump >SHA256SUMS)
   ! scripts/postgres-restore.sh "$5/bad-unknown" -f compose.data.yaml >/dev/null 2>&1
 
-  # Unverified dump file present on disk but omitted from SHA256SUMS
-  cp -r -- "$4" "$5/bad-unverified"
-  cp -- "$3/community_db.dump" "$5/bad-unverified/community_db.dump"
-  ! scripts/postgres-restore.sh "$5/bad-unverified" -f compose.data.yaml >/dev/null 2>&1
+  # Unverified stray *_db.dump file on disk
+  cp -r -- "$3" "$5/bad-stray"
+  printf "PGDMP-FAKE:stray_db\n" >"$5/bad-stray/stray_db.dump"
+  ! scripts/postgres-restore.sh "$5/bad-stray" -f compose.data.yaml >/dev/null 2>&1
 
-  # Path traversal / malformed entry
+  # Path traversal / malformed entry in SHA256SUMS
   cp -r -- "$4" "$5/bad-path"
   printf "0000000000000000000000000000000000000000000000000000000000000000  ../auth_db.dump\n" >>"$5/bad-path/SHA256SUMS"
-  ! scripts/postgres-restore.sh "$5/bad-path" -f compose.data.yaml >/dev/null 2>&1
+  ! scripts/postgres-restore.sh --legacy-6db "$5/bad-path" -f compose.data.yaml >/dev/null 2>&1
 
   [[ ! -s $FAKE_RESTORE_LOG ]]
 ' _ "$fake_bin" "$all_dbs_str" "$full_backup" "$legacy_backup" "$work"

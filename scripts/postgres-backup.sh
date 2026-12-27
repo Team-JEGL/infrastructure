@@ -63,13 +63,24 @@ fi
 mkdir -- "$backup_dir"
 
 for database in "${POSTGRES_DATABASES[@]}"; do
-  "${compose[@]}" exec -T --user postgres postgres \
-    pg_dump --username postgres --format custom --dbname "$database" </dev/null >"$backup_dir/$database.dump"
+  if ! "${compose[@]}" exec -T --user postgres postgres \
+    pg_dump --username postgres --format custom --dbname "$database" </dev/null >"$backup_dir/$database.dump"; then
+    echo "Backup failed while dumping database: $database (incomplete backup directory without SHA256SUMS: $backup_dir)" >&2
+    exit 1
+  fi
 done
+
+{
+  printf 'format_version=2\n'
+  for database in "${POSTGRES_DATABASES[@]}"; do
+    printf 'database=%s\n' "$database"
+  done
+} >"$backup_dir/BACKUP_MANIFEST.incomplete"
+mv -- "$backup_dir/BACKUP_MANIFEST.incomplete" "$backup_dir/BACKUP_MANIFEST"
 
 (
   cd -- "$backup_dir"
-  sha256sum -- "${POSTGRES_DATABASES[@]/%/.dump}" >SHA256SUMS.incomplete
+  sha256sum -- BACKUP_MANIFEST "${POSTGRES_DATABASES[@]/%/.dump}" >SHA256SUMS.incomplete
   mv -- SHA256SUMS.incomplete SHA256SUMS
 )
 echo 'Backup complete.'

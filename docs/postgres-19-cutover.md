@@ -121,7 +121,7 @@ SQL
    scripts/postgres-restore.sh "$REHEARSAL_BACKUP" --env-file "$PROD_ENV_FILE" -p pg19-rehearsal \
      -f compose.data.yaml -f compose.data.production.yaml -f "$PG19_OVERRIDE"
    ```
-   (초기 6개 DB만 담은 구형 백업은 `postgres-provision.sh` 없이도 복원할 수 있다.)
+   (초기 6개 DB만 담은 구형 백업은 `postgres-provision.sh` 없이 `--legacy-6db` 옵션을 명시해 복원할 수 있다.)
    7-2 역이관(19 data-only 덤프를 새 18에 적재)도 리허설 프로젝트에서 한 번 실행해 둔다.
    끝나면 프로젝트 이름이 `pg19-rehearsal`인지 확인한 뒤 내린다.
 7. 전환 창과 관찰 기간에는 애플리케이션 배포, 특히 Flyway 새 마이그레이션을 동결한다(7-2의 무손실 역이관 조건).
@@ -165,7 +165,8 @@ printf '%s\n' "TS=$TS" "BK=$BK" "LOGIN_ROLES=$LOGIN_ROLES" >"$BACKUP_ROOT/cutove
 if (( ${#extra_dbs[@]} )); then printf '%s\n' "${extra_dbs[@]}"; fi >"$BACKUP_ROOT/cutover-$TS.extra-dbs"
 ```
 
-`SHA256SUMS`가 없으면 백업이 끝나지 않은 것이다. 스키마 덤프는 7-2 역이관에 사용한다.
+`BACKUP_MANIFEST` 또는 `SHA256SUMS`가 없으면 백업이 끝나지 않은 것이다. 스키마 덤프는 7-2 역이관에 사용한다.
+복원 전 대상 DB가 비어 있지 않으면 `postgres-restore.sh`가 복원을 거부한다. 복원이 도중에 실패하면 출력된 기복원 DB 목록을 확인하고 부분 복원된 19 데이터 디렉터리를 재사용하지 않고 7-1로 복귀하거나 4단계부터 새 19 초기화로 다시 진행한다.
 
 ## 4. 18 클러스터 보존과 19 기동
 
