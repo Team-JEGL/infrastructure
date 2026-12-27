@@ -53,8 +53,10 @@ echo SPA >/srv/web/current/index.html
 echo JS >/srv/web/current/assets/app.js
 echo CSS >/srv/web/current/assets/app.css
 cat >/tmp/check.conf <<'NGINX'
+error_log /tmp/edge-error.log info;
 events {}
 http {
+    access_log /tmp/edge-access.log combined;
     include /edge.conf;
 }
 NGINX
@@ -79,7 +81,7 @@ master_process off;
 error_log /dev/null;
 events {}
 http {
-    log_format probe "$request $http_cookie $http_x_csrf_token";
+    log_format probe "$request $http_cookie $http_x_csrf_token $http_referer";
     server {
         include /tmp/listener;
         access_log /tmp/requests probe;
@@ -162,6 +164,25 @@ for bad in '/api//v1/session' '/api/v1/%73ession' '/x/../api/v1/session' \
     case "$(probe "$bad")" in 400|404) ;; *) echo "Unexpected route: $bad"; exit 1 ;; esac
 done
 [ ! -s /tmp/requests ]
+# Check before mock restarts truncate the request log. The sentinel never goes to stdout.
+marker=synthetic-verification-sentinel
+verify_url="https://ggyaal.com/verify?token=$marker"
+check_privacy() {
+    for file in /tmp/edge-access.log /tmp/edge-error.log /tmp/requests /tmp/body /tmp/headers; do
+        rc=0
+        grep -aFq "$marker" "$file" || rc=$?
+        [ "$rc" = 1 ] || { echo "Verification marker check failed: $file" >&2; exit 1; }
+    done
+}
+for page in /verify /verify-email /VERIFY/; do
+    [ "$(probe "$page?token=$marker")" = 200 ]
+    header 'Referrer-Policy: no-referrer'
+    header 'Cache-Control: no-store'
+    check_privacy
+done
+[ "$(probe /api/v1/session -H "Referer: $verify_url")" = 200 ]
+grep -q '/api/v1/session' /tmp/requests
+check_privacy
 for page in / /profile '/verify?token=fake' '/verify-email?token=fake'; do
     [ "$(probe "$page")" = 200 ]
     header 'Content-Type: text/html'
@@ -200,6 +221,9 @@ blocked_bff() {
     reject ggyaal.com "$callback" 502
 }
 blocked_bff
+[ "$(probe /api/v1/session -H "Referer: $verify_url")" = 502 ]
+check_privacy
+echo 'Verification link and downstream Referer/log checks OK'
 for occupant in plain other untrusted; do
     start_mock "$occupant"
     # Prove the replacement is actually listening before checking denial.
@@ -215,7 +239,7 @@ start_mock bff
 expect "$callback" "$callback ggyaal.com https [] ggyaal.com 443 test=fake fake"
 stop_mock
 echo 'BFF stop, replacement identity rejection and restart OK'
-for path in /api/v1/accounts /api/v1/email-verifications /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.edge-ready /.env /assets/missing.js; do
+for path in /api/v1/registrations /api/v1/accounts /api/v1/email-verifications /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.edge-ready /.env /assets/missing.js; do
     reject ggyaal.com "$path"
 done
 reject invalid.example /
