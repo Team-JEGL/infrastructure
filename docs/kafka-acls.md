@@ -11,7 +11,7 @@
 
 ## 토픽별 생산자·소비자·그룹·DLT
 
-[토픽 선언](../config/kafka/topic-contracts.json)과 각 서비스 저장소 `origin/main`의 코드·설정을 읽어 정리했습니다. 기준 커밋은 `acls.json`의 `sourceRevisions`입니다(auth `559dbc1`, challenge `4b76fab`, reward `754bdcc`, user `1fa8a97`, notification `06be1fb`, social `2fc0ca4`, content `0b0a344`, ai-agent `f4c8b81`). 근거를 찾지 못한 칸은 "확인 필요"로 둡니다.
+[토픽 선언](../config/kafka/topic-contracts.json)과 각 서비스 저장소 `origin/main`의 코드·설정을 읽어 정리했습니다. 기준 커밋은 `acls.json`의 `sourceRevisions`입니다(auth `559dbc1`, challenge `4b76fab`, reward `754bdcc`, user `1fa8a97`, notification `06be1fb`, social `dc44715`, community `7436e10`, content `0b0a344`, ai-agent `f4c8b81`). 근거를 찾지 못한 칸은 "확인 필요"로 둡니다.
 
 | 토픽 | 생산자 | 소비자 | 소비 그룹 | DLT | 근거 |
 | --- | --- | --- | --- | --- | --- |
@@ -26,10 +26,16 @@
 | `title.award.events` | reward-service | user-service | `user-service-title` | `title.award.events.user-service.dlt` | reward `GrantTitle.kt`, `RevokeTitle.kt`; user `TitleOwnership.kt`, `ProfileKafka.kt`, `application.yml` |
 | `NOTIFICATION_DELIVERY_TOPIC` 값 (운영 값 확인 필요) | notification-service | notification-service | `NOTIFICATION_CONSUMER_GROUP` 값 | `NOTIFICATION_DLT_TOPIC` 값 | notification `EmailOutbox.kt`, `EmailEventListener.kt`, `application.yml` |
 | `user.profile.events` | user-service | social-service | `social-service-profile` | 없음 (DLT 발행 코드 없음) | user `ProfileOutbox.kt`; social `ProfileConsumer.kt` |
+| `user.profile.events` | user-service | community-service | `community-profile-v1` | 없음 | Community `ProfileProjection.kt` |
+| `community.space.events` | community-service | 없음 | — | 없음 | `CommunityEvents.kt` |
+| `community.membership.events` | community-service | 없음 | — | 없음 | `CommunityEvents.kt` |
+| `community.policy.events` | community-service | 없음 | — | 없음 | `CommunityEvents.kt` |
 | `social.relationship.events` | social-service | 확인 필요 (확인한 저장소에 소비자 없음) | 확인 필요 | 확인 필요 | social `RelationshipOutboxRelay.kt` |
 | `content.catalog.events` | content-service | 확인 필요 (확인한 저장소에 소비자 없음) | 확인 필요 | 확인 필요 | content `ContentEvents.kt`(`topicOf`), `OutboxAdapters.kt` |
 | `content.preference.events` | content-service | 확인 필요 (확인한 저장소에 소비자 없음) | 확인 필요 | 확인 필요 | content `ContentEvents.kt`(`topicOf`), `OutboxAdapters.kt` |
 | `ai.agent.events` | ai-agent-service | 없음 (등록된 소비자 없음) | — | — | ai-agent `AgentEvents.kt`(`AGENT_TOPIC`), `AgentOutboxRelay.kt` |
+
+[C2 운영 토픽 준비](topic-contracts.md#c2-운영-토픽-준비)를 먼저 확인합니다.
 
 `user.profile.events`, `social.relationship.events`, `content.*` 세 토픽은 토픽 선언에서 아직 `plannedTopics`(`draft`)이지만, 발행 코드가 기본으로 켜져 있어 ACL에 넣었습니다. 인가를 켠 뒤 ACL이 없으면 발행이 거부되기 때문입니다.
 

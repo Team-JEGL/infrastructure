@@ -8,7 +8,8 @@
     "reward-service": "754bdcc",
     "user-service": "1fa8a97",
     "notification-service": "06be1fb",
-    "social-service": "2fc0ca4",
+    "social-service": "dc44715",
+    "community-service": "7436e10",
     "content-service": "0b0a344",
     "ai-agent-service": "f4c8b81"
   },
@@ -19,6 +20,7 @@
     "user-service": "User:user-service",
     "notification-service": "User:notification-service",
     "social-service": "User:social-service",
+    "community-service": "User:community-service",
     "content-service": "User:content-service",
     "ai-agent-service": "User:ai-agent-service",
     "ops-dlt-replay": "User:ops-dlt-replay"
@@ -123,8 +125,27 @@
         {
           "principal": "social-service",
           "group": "social-service-profile"
+        },
+        {
+          "principal": "community-service",
+          "group": "community-profile-v1"
         }
       ]
+    },
+    {
+      "name": "community.space.events",
+      "producers": ["community-service"],
+      "consumers": []
+    },
+    {
+      "name": "community.membership.events",
+      "producers": ["community-service"],
+      "consumers": []
+    },
+    {
+      "name": "community.policy.events",
+      "producers": ["community-service"],
+      "consumers": []
     },
     {
       "name": "social.relationship.events",

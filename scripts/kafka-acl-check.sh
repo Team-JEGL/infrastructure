@@ -16,17 +16,10 @@ export USER_PROFILE_DEAD_LETTER_TOPIC=acl-check.user-profile.dlt
 parallel=${KAFKA_ACL_CHECK_PARALLEL:-4}
 topic=title.award.events
 dlt=title.award.events.user-service.dlt
-image=$(docker compose --env-file .env.example -f compose.yaml config --format json | jq -er '.services.kafka.image')
-name="kafka-acl-check-$(cat /proc/sys/kernel/random/uuid)"
-work=$(umask 077 && mktemp -d)
-cleanup() {
-  status=$?
-  if (( status != 0 )); then timeout 20 docker logs --tail 40 "$name" 2>&1 || true; fi
-  timeout 30 docker rm -f "$name" >/dev/null 2>&1 || true
-  rm -rf -- "$work"
-  exit "$status"
-}
-trap cleanup EXIT
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --contracts-only ) ]]; then
+  echo "Usage: $0 [--contracts-only]" >&2
+  exit 2
+fi
 
 plan=$(bash scripts/kafka-acls.sh --plan)
 acl_rows=$(awk -F'\t' '$1 == "ACL"' <<<"$plan")
@@ -43,12 +36,12 @@ has_acl() { # PRINCIPAL FLAG NAME OPERATION
 contract=$(jq -er '
   def topic_name: .name // ($ENV[.nameEnv] // error("unset " + .nameEnv));
   ([.deadLetters[] | {key: .id, value: (.name // ($ENV[.nameEnv] // error("unset " + .nameEnv)))}] | from_entries) as $dlts |
-  (.topics[] | select(.status != "smoke-only") | topic_name as $t |
+  ((.topics[], (.plannedTopics[] | select(.producer))) | select(.status != "smoke-only") | topic_name as $t |
     ["TOPIC", $t],
     ["ACL", "User:" + .producer, "--topic", $t, "Write"],
     (.consumers[] |
       ["CONSUMER", "User:" + .service, $t, (.group // (($ENV[.groupEnv] // error("unset " + .groupEnv)) + (.groupSuffix // "")))],
-      ["ACL", "User:" + .service, "--topic", $dlts[.deadLetter], "Write"])),
+      (select(has("deadLetter")) | ["ACL", "User:" + .service, "--topic", $dlts[.deadLetter], "Write"]))),
   ((.topics[], .plannedTopics[]) | select(.status != "smoke-only") | ["KNOWN", topic_name]),
   (.deadLetters[] | select(.name) | ["DLT", .name]) | @tsv
 ' config/kafka/topic-contracts.json)
@@ -70,7 +63,46 @@ while IFS=$'\t' read -r _ d s; do
   [[ $got == "$s" ]] || { echo "FAIL contract: replay $d -> $s, contract says $got" >&2; contract_failures=1; }
 done <<<"$replay_rows"
 (( contract_failures == 0 )) || exit 1
+# A new event type requires a fresh compaction review. Check the complete
+# community grant set so a stray group, DLT or additional operation fails.
+jq -e '
+  [.plannedTopics[] | select(.name == "user.profile.events")] as $profiles |
+  ($profiles | length) == 1 and
+  ($profiles[0] | .producer == "user-service" and .key == "userId" and
+    .config["cleanup.policy"] == "compact" and
+    (.eventTypes | sort) == ["user.profile.created.v1", "user.profile.updated.v1"] and
+    (.consumers | sort_by(.service)) == [
+      {service:"community-service", group:"community-profile-v1"},
+      {service:"social-service", group:"social-service-profile"}]) and
+  ([.plannedTopics[] | select(.producer == "community-service") | .name] | sort) ==
+    ["community.membership.events", "community.policy.events", "community.space.events"]
+' config/kafka/topic-contracts.json >/dev/null || { echo "FAIL C2 topic contracts" >&2; exit 1; }
+
+diff -u <(
+  {
+    for t in community.{membership,policy,space}.events; do
+      printf -- '--topic %s Describe\n--topic %s Write\n' "$t" "$t"
+    done
+    echo '--topic user.profile.events Read'
+    echo '--topic user.profile.events Describe'
+    echo '--group community-profile-v1 Read'
+  } | sort
+) <(awk -F'\t' '$2 == "User:community-service" {print $3, $4, $5}' <<<"$acl_rows" | sort)
 echo "PASS acls.json matches config/kafka/topic-contracts.json"
+
+if [[ ${1:-} == --contracts-only ]]; then exit 0; fi
+
+image=$(docker compose --env-file .env.example -f compose.yaml config --format json | jq -er '.services.kafka.image')
+name="kafka-acl-check-$(cat /proc/sys/kernel/random/uuid)"
+work=$(umask 077 && mktemp -d)
+cleanup() {
+  status=$?
+  if (( status != 0 )); then timeout 20 docker logs --tail 40 "$name" 2>&1 || true; fi
+  timeout 30 docker rm -f "$name" >/dev/null 2>&1 || true
+  rm -rf -- "$work"
+  exit "$status"
+}
+trap cleanup EXIT
 
 # An env value that is not a plain resource name (spaces, "*", "<", ">") is refused before any
 # kafka-acls.sh call, so it can never become a wildcard or a split argument. A docker shim

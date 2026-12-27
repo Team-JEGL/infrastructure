@@ -27,3 +27,38 @@ Community 입력 토픽에도 D-V3-05의 `<topic>.<consumer-group>.dlt` 패턴�
 `title.award.events`는 지급(`title.award.granted.v1`)과 회수(`title.award.revoked.v1`, D-V41-59, common-contracts 1.6.0·1.7.0, 봉투 1.5.0)를 같은 공유 토픽으로 사용한다. 두 이벤트 모두 `source=/reward-service`, `subject=title-award/<awardId>`, `dataschema=urn:team-jegl:contracts:reward-service:event:<type>`, Kafka key `awardId`를 쓰므로 회수용 토픽·DLT·ACL을 따로 만들지 않는다. Reward의 칭호 회수 발행은 reward-service #21의 `reward.title.revocation.enabled`(`REWARD_TITLE_REVOCATION_ENABLED`, 기본 `false`)로 제어한다. User 소비 그룹은 `user-service-title`, DLT는 기존 User 규칙에 따라 `title.award.events.user-service.dlt`다. 두 이름은 user-service #24에서 정한 기본값이며 `USER_TITLE_AWARD_CONSUMER_GROUP`, `USER_TITLE_AWARD_DEAD_LETTER_TOPIC`으로 바꿀 수 있다. User는 별도 회수 flag 없이 `user.title-award.consumer.enabled`(`USER_TITLE_AWARD_CONSUMER_ENABLED`, 기본 `false`) 하나로 지급과 회수를 함께 켠다(user-service #24·#25·#31). 활성화 순서: 토픽 준비 → user-service 소비자 flag(`USER_TITLE_AWARD_CONSUMER_ENABLED=true`) → reward 생산자 flag(`REWARD_TITLE_REVOCATION_ENABLED=true`). 참고로 common-contracts 1.7.0의 `title.award.revoked.v1.schema.json`에는 `x-consumers` 키가 없고 `common-contracts/docs/events/title.award.revoked.v1.md`에도 소비자 서비스명이 없으며, 소비자 `user-service`는 ai-team `EVENTS.md`에 명시되어 있다. 환경 변수로 이름을 바꾸면 ACL도 같은 이름으로 바꿔야 한다. 이 토픽은 처음으로 [DLT 재처리 도구](../scripts/kafka-dlt-replay.sh)를 갖는다. [ACL 선언](../config/kafka/acls.json)은 모든 토픽을 함께 다루며 토픽별 생산자·소비자·그룹·DLT와 인가 전환 절차는 [Kafka ACL 전체 선언](kafka-acls.md)에 있다. 토픽의 `relay` 값은 Reward 릴레이를 켜기 전에 [런북](title-award-events.md)의 권한·재처리 확인이 필요하다는 뜻이다.
 
 이 목록은 선언 전용이다. 브로커 자동 생성은 현재 Compose 구성에서 꺼져 있다. 토픽을 프로비저닝하는 후속 작업은 환경별 이름, 파티션 수, 복제 계수, 보존 정책과 ACL을 확인한 뒤 별도로 진행한다.
+
+## C2 운영 토픽 준비
+
+운영 적용은 별도 승인 대상이다. 기존 테스트 스택이 `topics`를 자동 순회하므로 C2 네 토픽은 `plannedTopics`에 유지한다. 여기에 기록한 발행자·소비자는 코드 기준이며 `config`는 운영 목표값이다. `bash scripts/kafka-acl-check.sh --contracts-only`로 브로커 없이 계약과 ACL을 검사한다.
+
+1. 운영 Compose의 `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`와 대상 브로커의 실효 설정을 확인한다. 승인된 관리 클라이언트 설정 파일 경로와 대상 주소를 사용한다. 서비스에는 생성 권한을 주지 않는다.
+2. `user.profile.events`, `community.space.events`, `community.membership.events`, `community.policy.events` 각각에 대해 아래 조회를 먼저 수행한다. 파티션 수, 복제 계수, 보존 기간과 Community 세 토픽의 정리 정책은 미결이다. 처리량·순서 보장·복구 범위와 브로커 수를 검토해 확정하기 전에는 생성하지 않는다. 테스트 스택 수치를 운영에 그대로 쓰지 않는다.
+3. 목록 조회가 성공하고 토픽이 없을 때만 승인된 값으로 생성한다. 기존 토픽은 덮어쓰지 않는다. 아래 Bash 예시는 승인된 기본 설정이 요구 사항과 일치할 때 사용한다.
+
+```bash
+admin=(--bootstrap-server "${BOOTSTRAP:?}" --command-config "${ADMIN_CONFIG:?}")
+kafka-topics.sh "${admin[@]}" --list
+# 아래는 누락된 토픽 한 개에 대해서만 실행
+args=()
+case "${TOPIC:?}" in
+  user.profile.events) args=(--config cleanup.policy=compact) ;;
+  community.space.events|community.membership.events|community.policy.events) ;;
+  *) exit 1 ;;
+esac
+kafka-topics.sh "${admin[@]}" --create --topic "$TOPIC" \
+  --partitions "${PARTITIONS:?}" --replication-factor "${REPLICATION_FACTOR:?}" "${args[@]}"
+```
+
+4. 기존·신규 토픽 모두 다음 명령으로 파티션 수, 복제 계수, 리더와 ISR, 실효 `cleanup.policy`, `retention.ms`, `delete.retention.ms`를 대조한다. 프로필은 `compact` 단독이어야 한다. 불일치하면 중단하고 별도 변경 승인을 받는다. 기존 데이터의 키와 외부 소비자도 확인한 뒤 [ACL 검증](kafka-acls.md)을 마치고 서비스를 시작한다.
+
+```bash
+kafka-topics.sh "${admin[@]}" --describe --topic "${TOPIC:?}"
+kafka-configs.sh "${admin[@]}" --describe --entity-type topics --entity-name "$TOPIC" --all
+```
+
+### 프로필 압축과 탈퇴 처리
+
+2026-12-27 결정에 따라 프로필만 압축한다. User `1fa8a97`의 `ProfileOutbox.kt`는 생성·수정 모두 userId 문자열을 partition_key에 저장하고 릴레이가 그대로 Kafka 키로 보낸다. 서비스 main 검색에서 찾은 두 소비자 모두 키와 본문 ID를 대조한다. Community `7436e10`의 `ProfileProjection.kt`와 Social `dc44715`의 `ProfileConsumer.kt`·`KnownUsers.kt`는 created.v1과 updated.v1 어느 쪽으로도 존재를 중복 없이 기록한다. 따라서 마지막 수정만 남아도 현재 투영을 복원할 수 있다. 이력이나 생성 시점에만 필요한 처리, 다른 의미의 이벤트 또는 새 소비자를 추가할 때는 압축 적합성을 재검토한다. 압축은 파티션별이므로 키 직렬화나 파티션 수 변경도 사전 검토한다.
+
+**탈퇴 처리 제안(미확정·미구현)** — 압축만으로 마지막 사용자 ID는 사라지지 않는다. 같은 키에 Kafka null 값인 tombstone을 발행하고 두 소비자가 키로 투영을 삭제하도록 먼저 준비하는 방안을 권장한다. 현재 소비자는 이 삭제를 지원하지 않는다. 지연된 수정의 재발행을 막고 최대 소비 중단·재구축 시간에 맞춰 tombstone 보존과 누락 시 재동기화를 설계한다. 실제 정리는 비동기이며 백업 삭제도 별도다. 대안은 별도 탈퇴 이벤트로 삭제를 추적하는 방법이다. 이것만으로 원래 토픽의 ID는 지워지지 않아 토픽 재구축 등 추가 정리가 필요하다.
