@@ -21,7 +21,39 @@ if [[ $# -gt 1 || ( $# -eq 1 && $1 != --contracts-only ) ]]; then
   exit 2
 fi
 
+# Exercise the default apply path without contacting Docker. Never inherit a custom ACL file.
+unset KAFKA_ACLS_FILE
+work=$(umask 077 && mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/mock"
+cat >"$work/mock/docker" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$ACL_CALLS"
+SH
+chmod 700 "$work/mock/docker"
+default_plan=$(bash scripts/kafka-acls.sh --plan)
+ACL_CALLS="$work/calls" PATH="$work/mock:$PATH" bash scripts/kafka-acls.sh --apply \
+  --container none --bootstrap none:0 --command-config none >/dev/null
+if grep -q 'community' "$work/calls" || grep -q 'community' <<<"$default_plan"; then
+  echo "FAIL Community must not be in the default ACLs" >&2
+  exit 1
+fi
+grep -F 'User:social-service ' "$work/calls" | grep -F -- '--operation Describe' | grep -Fq -- '--topic user.profile.events'
+grep -F 'User:social-service ' "$work/calls" | grep -F -- '--operation Read' | grep -Fq -- '--topic user.profile.events'
+grep -F 'User:social-service ' "$work/calls" | grep -F -- '--operation Read' | grep -Fq -- '--group social-service-profile'
+echo "PASS default apply excludes Community and retains Social profile access"
+
+# Test-only extension, assembled inside the disposable check directory.
+jq '
+  .principals["community-service"] = "User:community-service" |
+  (.topics[] | select(.name == "user.profile.events").consumers) +=
+    [{principal:"community-service", group:"community-profile-v1"}] |
+  .topics += [("space", "membership", "policy") |
+    {name:("community." + . + ".events"), producers:["community-service"], consumers:[]}]
+' config/kafka/acls.json >"$work/isolated.json"
+export KAFKA_ACLS_FILE="$work/isolated.json"
 plan=$(bash scripts/kafka-acls.sh --plan)
+diff -u <(echo "$default_plan") <(grep -v 'User:community-service' <<<"$plan")
 acl_rows=$(awk -F'\t' '$1 == "ACL"' <<<"$plan")
 consumer_rows=$(awk -F'\t' '$1 == "CONSUMER"' <<<"$plan")
 replay_rows=$(awk -F'\t' '$1 == "REPLAY"' <<<"$plan")
@@ -88,13 +120,12 @@ diff -u <(
     echo '--group community-profile-v1 Read'
   } | sort
 ) <(awk -F'\t' '$2 == "User:community-service" {print $3, $4, $5}' <<<"$acl_rows" | sort)
-echo "PASS acls.json matches config/kafka/topic-contracts.json"
+echo "PASS isolated ACLs match config/kafka/topic-contracts.json"
 
 if [[ ${1:-} == --contracts-only ]]; then exit 0; fi
 
 image=$(docker compose --env-file .env.example -f compose.yaml config --format json | jq -er '.services.kafka.image')
 name="kafka-acl-check-$(cat /proc/sys/kernel/random/uuid)"
-work=$(umask 077 && mktemp -d)
 cleanup() {
   status=$?
   if (( status != 0 )); then timeout 20 docker logs --tail 40 "$name" 2>&1 || true; fi
@@ -195,6 +226,16 @@ if out=$(acls --verify) && grep -q '^VERIFIED' <<<"$out"; then
   pass "broker ACLs equal the declaration ($(wc -l <<<"$acl_rows") ACLs, ${#topics[@]} topics)"
 else
   fail "verify after apply: $out"
+fi
+
+# The same broker must fail default verification for exactly the nine test grants.
+if out=$(KAFKA_ACLS_FILE='' acls --verify 2>&1); then
+  fail "default verify accepted Community ACLs"
+elif [[ $(grep -c '^EXTRA ' <<<"$out") == 9 && $(grep -c '^EXTRA .*User:community-service' <<<"$out") == 9 ]] &&
+  ! grep -q '^MISSING ' <<<"$out"; then
+  pass "default verify flags all nine Community ACLs as extra and misses none"
+else
+  fail "unexpected default verify result: $out"
 fi
 
 total() { # TOPIC: sum of end offsets, read as admin
