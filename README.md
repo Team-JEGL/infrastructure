@@ -37,7 +37,7 @@ Invoke-WebRequest -Uri http://127.0.0.1:19080/ -TimeoutSec 10
 Invoke-RestMethod -Uri http://127.0.0.1:19080/actuator/health -TimeoutSec 10
 ```
 
-아래 일회성 검증은 별도 PowerShell 세션에서 실행합니다. 진행 전에 미사용 호스트 포트를 골라 지정합니다. 호스트 클라이언트는 Apache Kafka 4.3.1 배포판과 Java로 실행합니다.
+아래 일회성 검증은 별도 PowerShell 세션에서 실행합니다. 진행 전에 19080이 비어 있는지 확인하고 미사용 브로커 포트를 지정합니다. 호스트 클라이언트는 Apache Kafka 4.3.1 배포판과 Java로 실행합니다.
 
 ```powershell
 $phaseProject = "phase01-$([guid]::NewGuid().ToString('N'))"
@@ -105,7 +105,7 @@ networks:
 
 ## CI와 보안 검사
 
-`.github/workflows/phase01.yaml`은 GitHub Actions에서 Compose 정적 검사, ShellCheck, Linux 통합 테스트, Git 이력 Gitleaks 검사를 수행하도록 정의합니다. PR과 `main` push에서 워크플로를 실행합니다. Dependabot은 GitHub Actions와 Compose 이미지 업데이트를 확인합니다. 통합 테스트는 UUID 프로젝트와 전용 네트워크를 사용하고 자신이 만든 볼륨만 정리합니다. Linux 로컬 검증에는 `jq`가 필요합니다. `bash scripts/smoke.sh`로 실행하며 필요하면 `KAFKA_HOST_PORT` 에 미사용 포트를 지정합니다. 명령 성공 여부와 종료 코드를 확인합니다.
+`.github/workflows/phase01.yaml`은 GitHub Actions에서 Compose 정적 검사, ShellCheck, Linux 통합 테스트, Git 이력 Gitleaks 검사를 수행하도록 정의합니다. PR과 `main` push에서 워크플로를 실행합니다. Dependabot은 GitHub Actions와 Compose 이미지 업데이트를 확인합니다. 통합 테스트는 UUID 프로젝트와 전용 네트워크를 사용하고 자신이 만든 볼륨만 정리합니다. Linux 로컬 검증에는 `jq`, Python 3 및 PyYAML이 필요합니다. `bash scripts/smoke.sh`로 실행하며 필요하면 `KAFKA_HOST_PORT`에 미사용 포트를 지정합니다. 명령 성공 여부와 종료 코드를 확인합니다.
 
 Git으로 이관한 뒤 로컬 Gitleaks가 있다면 `gitleaks git --redact .`로 이력을 검사하고, 커밋 전 산출물은 `gitleaks dir --redact .`로 검사합니다. 실제 환경 파일과 키는 Git 밖에 보관합니다.
 

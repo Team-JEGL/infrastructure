@@ -12,6 +12,7 @@ readonly KAFKA_UI_PORT=19080
 export KAFKA_NETWORK_NAME="$project-kafka"
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
+bash scripts/web-port-check.sh
 compose=(docker compose --env-file .env.example -p "$project" -f compose.yaml -f compose.local.yaml)
 kcat() {
   local network=$1 bootstrap=$2

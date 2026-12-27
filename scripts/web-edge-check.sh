@@ -31,7 +31,7 @@ request() {
       --header 'X-Forwarded-Prefix: /evil' --header 'CF-Connecting-IP: spoof' \
       --header 'Authorization: Bearer fake' --header 'Cookie: test=fake' \
       --header 'X-CSRF-Token: fake' --header "CF-Ray: ${ray-test}" \
-      --header "X-Forwarded-Proto: ${proto-https}"  "http://127.0.0.1:8080$2"
+      --header "X-Forwarded-Proto: ${proto-https}" "http://127.0.0.1:8080$2"
 }
 expect() {
     actual=$(request ggyaal.com "$1" 2>/dev/null)
@@ -53,7 +53,7 @@ expect /assets/app.js JS
 for route in session auth/login 'auth/callback?code=fake&state=test' auth/logout me/profile; do
     expect "/api/v1/$route" "/api/v1/$route ggyaal.com https [] ggyaal.com 443 test=fake fake"
 done
-for path in /api/v1/accounts /api/v1/email-verifications /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.env /assets/missing.js; do
+for path in /api/v1/accounts /api/v1/email-verifications /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.edge-ready /.env /assets/missing.js; do
     reject ggyaal.com "$path"
 done
 reject invalid.example /
