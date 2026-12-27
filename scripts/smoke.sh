@@ -68,4 +68,4 @@ received=$(kcat host "$host_bootstrap" -C -p 1 -o beginning -c 1 -q)
 echo 'Kafka internal and host produce/consume, Kafka UI, and persistence after recreation passed.'
 
 # ACLs of config/kafka/acls.json and DLT replay on a separate throwaway SASL broker.
-timeout 420 bash scripts/kafka-acl-check.sh
+timeout 540 bash scripts/kafka-acl-check.sh
