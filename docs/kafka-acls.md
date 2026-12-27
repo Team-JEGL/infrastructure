@@ -11,6 +11,8 @@
 
 ## 토픽별 생산자·소비자·그룹·DLT
 
+**Community 네 행은 격리 검사 전용입니다.** 기본 선언에는 Community 주체·발행·소비·그룹 권한이 없습니다. 기본 적용은 기존 Social의 프로필 읽기와 그룹 권한을 유지합니다. 기존 Community 권한이 있다면 적용만으로 사라지지 않습니다. 기본 검증에서 `EXTRA`로 탐지하면 전환을 중단하고 권한 출처와 영향을 조사합니다. 승인 없이 제거하거나 예외 처리하지 않습니다. C2 코드 기준은 `topic-contracts.json`의 Community `7436e10`, Social `dc44715`입니다.
+
 [토픽 선언](../config/kafka/topic-contracts.json)과 각 서비스 저장소 `origin/main`의 코드·설정을 읽어 정리했습니다. 기준 커밋은 `acls.json`의 `sourceRevisions`입니다(auth `559dbc1`, challenge `4b76fab`, reward `754bdcc`, user `1fa8a97`, notification `06be1fb`, social `2fc0ca4`, content `0b0a344`, ai-agent `f4c8b81`). 근거를 찾지 못한 칸은 "확인 필요"로 둡니다.
 
 | 토픽 | 생산자 | 소비자 | 소비 그룹 | DLT | 근거 |
@@ -26,10 +28,16 @@
 | `title.award.events` | reward-service | user-service | `user-service-title` | `title.award.events.user-service.dlt` | reward `GrantTitle.kt`, `RevokeTitle.kt`; user `TitleOwnership.kt`, `ProfileKafka.kt`, `application.yml` |
 | `NOTIFICATION_DELIVERY_TOPIC` 값 (운영 값 확인 필요) | notification-service | notification-service | `NOTIFICATION_CONSUMER_GROUP` 값 | `NOTIFICATION_DLT_TOPIC` 값 | notification `EmailOutbox.kt`, `EmailEventListener.kt`, `application.yml` |
 | `user.profile.events` | user-service | social-service | `social-service-profile` | 없음 (DLT 발행 코드 없음) | user `ProfileOutbox.kt`; social `ProfileConsumer.kt` |
+| `user.profile.events` | user-service | community-service | `community-profile-v1` | 없음 | 격리 전용 · Community `ProfileProjection.kt` |
+| `community.space.events` | community-service | 없음 | — | 없음 | 격리 전용 · `CommunityEvents.kt` |
+| `community.membership.events` | community-service | 없음 | — | 없음 | 격리 전용 · `CommunityEvents.kt` |
+| `community.policy.events` | community-service | 없음 | — | 없음 | 격리 전용 · `CommunityEvents.kt` |
 | `social.relationship.events` | social-service | 확인 필요 (확인한 저장소에 소비자 없음) | 확인 필요 | 확인 필요 | social `RelationshipOutboxRelay.kt` |
 | `content.catalog.events` | content-service | 확인 필요 (확인한 저장소에 소비자 없음) | 확인 필요 | 확인 필요 | content `ContentEvents.kt`(`topicOf`), `OutboxAdapters.kt` |
 | `content.preference.events` | content-service | 확인 필요 (확인한 저장소에 소비자 없음) | 확인 필요 | 확인 필요 | content `ContentEvents.kt`(`topicOf`), `OutboxAdapters.kt` |
 | `ai.agent.events` | ai-agent-service | 없음 (등록된 소비자 없음) | — | — | ai-agent `AgentEvents.kt`(`AGENT_TOPIC`), `AgentOutboxRelay.kt` |
+
+[C2 운영 토픽 준비](topic-contracts.md#c2-운영-토픽-준비)를 먼저 확인합니다.
 
 `user.profile.events`, `social.relationship.events`, `content.*` 세 토픽은 토픽 선언에서 아직 `plannedTopics`(`draft`)이지만, 발행 코드가 기본으로 켜져 있어 ACL에 넣었습니다. 인가를 켠 뒤 ACL이 없으면 발행이 거부되기 때문입니다.
 
@@ -89,6 +97,7 @@ ACL에 넣지 않은 토픽은 다음과 같습니다.
 bash scripts/kafka-acls.sh            # 적용할 ACL을 한 줄에 하나씩 출력 (비어 있는 변수는 <VAR>로 표시)
 bash scripts/kafka-acls.sh --plan     # 이름을 풀어 쓴 ACL·소비자·재처리 목록 (TSV)
 
+# 기본 선언은 Community 권한을 부여하지 않습니다.
 # 아래 셋은 관리자 클라이언트 설정으로 Kafka 컨테이너 안에서 실행합니다.
 opts=(--container <kafka 컨테이너> --bootstrap kafka:29092 --command-config /etc/kafka/secrets/<관리자 클라이언트 설정>)
 bash scripts/kafka-acls.sh --apply "${opts[@]}"    # 선언한 ACL 전부 추가 (이미 있으면 그대로)
@@ -100,7 +109,9 @@ bash scripts/kafka-acls.sh --remove "${opts[@]}"   # 선언한 ACL 전부 제거
 
 ## 인가를 켜는 순서
 
-순서는 **ACL 적용 → 검사 → 인가 켜기**입니다.
+아래 절차는 기본 선언에만 적용됩니다. [C2 운영 적용 차단 조건](topic-contracts.md#운영-적용-차단-조건)을 준수합니다. 이 절차로 Community를 활성화할 수 없습니다. 인가기가 없거나 미등록 리소스를 기본 허용하는 전환 구간에도 Community를 기동하지 않습니다.
+
+승인 후 순서는 **ACL 적용 → 검사 → 인가 켜기**입니다.
 
 KRaft 브로커는 인가기(`authorizer.class.name`)가 설정되어 있어야 ACL을 저장합니다. 그래서 "ACL 먼저"는 인가기를 열린 상태(`allow.everyone.if.no.acl.found=true`)로 둔 채 ACL을 넣는다는 뜻입니다. 열린 상태에서도 ACL이 하나라도 생긴 리소스는 바로 ACL대로 제한됩니다. 그러므로 3단계는 일부만 나눠서 넣지 않고 `--apply` 한 번으로 전체를 넣습니다.
 
@@ -138,6 +149,8 @@ KRaft 브로커는 인가기(`authorizer.class.name`)가 설정되어 있어야 
 
 `bash scripts/kafka-acl-check.sh`(CI의 `Infrastructure checks / kafka`가 `scripts/smoke.sh` 끝에서 실행)는 네트워크 없는 일회용 SASL 브로커를 `allow.everyone.if.no.acl.found=false`로 띄우고 비밀번호를 실행마다 무작위로 만듭니다. 환경별 이름에는 검사 전용 값(`acl-check.*`)을 씁니다.
 
+- 계약의 `productionDisabledServices`에서 Community 비활성을 확인하고 기본 프로필 권한을 User의 Write·Describe와 Social의 Read·Describe 및 그룹 Read로 한정합니다. 외부 ACL·계약 파일 경로를 초기화하고 로컬 Docker 소켓만 씁니다. 운영 Compose 선언은 오프라인으로 검사합니다. 격리 브로커에서 인가 클래스, 자동 생성 비활성, PLAIN 설정을 조회하고 ACL 적용 전 Community의 프로필 읽기 거부를 확인합니다. 운영 브로커의 실효 설정은 [승인 후 별도 확인](topic-contracts.md#승인-후-생성-및-확인)합니다.
+- 모의 Docker로 기본 적용에서 Community가 제외되고 Social 읽기가 유지되는지 확인합니다. 검사 임시 디렉터리에서만 Community 권한 9개를 합칩니다. 격리 브로커에서 합친 선언은 검증에 통과하고 기본 선언으로 검증하면 누락 없이 9개 모두 `EXTRA`로 실패해야 합니다.
 - 선언 대조: 토픽 선언의 모든 생산자·소비자·그룹·DLT에 ACL이 있고, ACL의 모든 토픽이 토픽 선언에 있으며, 재처리 DLT의 원본 토픽이 양쪽에서 같은지 확인합니다.
 - `--apply` 뒤 `--verify`가 `VERIFIED`인지 확인합니다.
 - 쓰기: 토픽마다 쓰기 권한이 있는 모든 주체의 쓰기가 성공하고, 권한 없는 주체(가능하면 그 토픽의 소비자)는 `TopicAuthorizationException`으로 거부되며, 토픽마다 허용된 쓰기 수만큼만 레코드가 쌓였는지 확인합니다.

@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "purpose": "declaration-only",
+  "productionDisabledServices": ["community-service"],
   "brokerInventory": "unverified",
   "sourceRevisions": {
     "ai-team": "0ccf8d5",
@@ -9,7 +10,9 @@
     "user-service": "1fa8a97",
     "challenge-service": "1c5c7d8",
     "reward-service": "754bdcc",
-    "notification-service": "afab561"
+    "notification-service": "afab561",
+    "community-service": "7436e10",
+    "social-service": "dc44715"
   },
   "topics": [
     {
@@ -203,6 +206,21 @@
       "eventTypes": [
         "user.profile.created.v1",
         "user.profile.updated.v1"
+      ],
+      "producer": "user-service",
+      "key": "userId",
+      "config": {
+        "cleanup.policy": "compact"
+      },
+      "consumers": [
+        {
+          "service": "community-service",
+          "group": "community-profile-v1"
+        },
+        {
+          "service": "social-service",
+          "group": "social-service-profile"
+        }
       ]
     },
     {
@@ -239,7 +257,9 @@
         "community.space.created.v1",
         "community.space.status-changed.v1",
         "community.space.opening-settled.v1"
-      ]
+      ],
+      "producer": "community-service",
+      "consumers": []
     },
     {
       "name": "community.membership.events",
@@ -249,14 +269,18 @@
         "community.membership.member-left.v1",
         "community.membership.role-changed.v1",
         "community.membership.invitation-created.v1"
-      ]
+      ],
+      "producer": "community-service",
+      "consumers": []
     },
     {
       "name": "community.policy.events",
       "status": "draft",
       "eventTypes": [
         "community.policy.updated.v1"
-      ]
+      ],
+      "producer": "community-service",
+      "consumers": []
     },
     {
       "name": "activity.record.events",
