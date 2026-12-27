@@ -20,6 +20,8 @@ KRaft의 `metadata.version`을 4.3으로 확정한 볼륨은 4.1.2에서 재사�
 - 재생성 가능한 로컬 테스트 데이터는 미사용 Compose 프로젝트 이름과 별도 Kafka 네트워크를 지정해 새 볼륨에서 시작하고 토픽과 테스트 데이터를 다시 만듭니다.
 - CI의 `scripts/smoke.sh`는 실행마다 새 UUID 프로젝트와 볼륨을 만들고 종료 시 해당 실행의 볼륨을 정리합니다. 재실행 또는 이전 이미지 검증에도 새 볼륨을 사용합니다.
 
+[PR #82 대비 Kafka 4.4.0 전환·복구 계획](docs/kafka-4.4-transition.md)은 향후 검토용입니다. 현재 기준은 4.3.1입니다.
+
 ## Windows Local 기동
 
 Linux 컨테이너 모드의 Docker Engine과 Docker Compose v2가 필요합니다. PowerShell에서 실행합니다. 이미 `.env`가 있으면 기존 파일을 사용합니다. 포트 사용 여부는 `docker ps`와 `Get-NetTCPConnection -State Listen`으로 확인하고, 포트가 겹치면 `.env`의 두 포트에 미사용 포트 번호를 지정합니다.
