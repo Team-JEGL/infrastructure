@@ -4,12 +4,17 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 [[ -f compose.data.yaml && -x scripts/postgres-backup.sh && -x scripts/postgres-restore.sh ]]
 
+# shellcheck source=scripts/postgres-databases.sh
+source scripts/postgres-databases.sh
+postgres_load_databases
+
 project="phase02-$(cat /proc/sys/kernel/random/uuid)"
 scratch=$(mktemp -d)
 source=(docker compose --env-file .env.example -p "$project" -f compose.data.yaml)
 target=(docker compose --env-file .env.example -p "$project-restore" -f compose.data.yaml -f compose.data.production.yaml)
-legacy=(auth user reward challenge badge notification)
-migration=(social content recommendation activity schedule deliberation moderation asset community commerce)
+legacy_target=(docker compose --env-file .env.example -p "$project-legacy-restore" -f compose.data.yaml -f compose.data.production.yaml)
+legacy=("${POSTGRES_LEGACY_SERVICES[@]}")
+migration=("${POSTGRES_PROVISION_SERVICES[@]}")
 services=("${legacy[@]}")
 export DATA_SECRET_DIR="$scratch/secrets"
 
@@ -17,10 +22,12 @@ cleanup() {
   local status=$?
   timeout 60 "${source[@]}" down --volumes || status=1
   timeout 60 "${target[@]}" down --volumes || status=1
+  timeout 60 "${legacy_target[@]}" down --volumes || status=1
   rm -rf -- "$scratch"
   exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 mkdir -m 700 "$DATA_SECRET_DIR"
 for name in postgres "${legacy[@]}" "${migration[@]}" redis; do
@@ -60,7 +67,7 @@ check_access() {
 check_admin_access() {
   local host failure
   [[ $(timeout 30 "${active[@]}" exec -T --user postgres postgres \
-    psql -X -U postgres -d postgres -Atc 'SELECT current_user') == postgres ]]
+    psql -X -U postgres -d postgres -Atc 'SELECT current_user' </dev/null) == postgres ]]
   for host in postgres 127.0.0.1; do
     # Use the real fixture password so an authentication failure cannot pass.
     # shellcheck disable=SC2016
@@ -68,7 +75,7 @@ check_admin_access() {
       PGPASSWORD=$(cat /run/secrets/postgres.password)
       export PGPASSWORD
       exec psql -X -h "$1" -U postgres -d postgres -Atc "SELECT 1"
-    ' _ "$host" 2>&1); then
+    ' _ "$host" </dev/null 2>&1); then
       echo "Unexpected postgres superuser TCP access through $host" >&2
       return 1
     fi
@@ -85,17 +92,36 @@ redis() {
   ' _ "$@" <"$DATA_SECRET_DIR/redis.password"
 }
 
+seed_rows() {
+  local role
+  for role in "$@"; do
+    pg "$role" "${role}_db" \
+      "CREATE TABLE smoke (id integer PRIMARY KEY, value text NOT NULL);
+       INSERT INTO smoke VALUES (1, '$project-$role'), (2, '한글-$role');"
+  done
+}
+
 check_rows() {
   local role
   for role in "${services[@]}"; do
-    [[ $(pg "$role" "${role}_db" 'SELECT value FROM smoke') == "$project-$role" ]]
-    [[ $(pg "$role" "${role}_db" "UPDATE smoke SET value = value RETURNING current_user") == "${role}_service" ]]
+    [[ $(pg "$role" "${role}_db" 'SELECT value FROM smoke WHERE id = 1') == "$project-$role" ]]
+    [[ $(pg "$role" "${role}_db" 'SELECT value FROM smoke WHERE id = 2') == "한글-$role" ]]
+    [[ $(pg "$role" "${role}_db" "UPDATE smoke SET value = value WHERE id = 1 RETURNING current_user") == "${role}_service" ]]
+  done
+}
+
+data_snapshot() {
+  local role
+  for role in "${services[@]}"; do
+    pg "$role" "${role}_db" "
+      SELECT '${role}_db|owner|' || tableowner FROM pg_tables WHERE schemaname = 'public' AND tablename = 'smoke';
+      SELECT '${role}_db|row|' || id || '|' || value FROM smoke ORDER BY id;"
   done
 }
 
 admin() {
   timeout 30 "${active[@]}" exec -T --user postgres postgres \
-    psql -X -q -v ON_ERROR_STOP=1 --username postgres --dbname postgres -Atc "$1"
+    psql -X -q -v ON_ERROR_STOP=1 --username postgres --dbname postgres -Atc "$1" </dev/null
 }
 
 check_inventory() {
@@ -134,10 +160,22 @@ timeout 180 "${source[@]}" up -d --wait --wait-timeout 150 postgres redis
 check_inventory
 check_access
 check_admin_access
-for role in "${services[@]}"; do
-  pg "$role" "${role}_db" "CREATE TABLE smoke (value text NOT NULL); INSERT INTO smoke VALUES ('$project-$role');"
-done
+seed_rows "${services[@]}"
+data_snapshot >"$scratch/source-legacy.snapshot"
 legacy_catalog=$(catalog_snapshot)
+
+# Backup must fail clearly and leave no backup directory while provisioned DBs are absent.
+if unprovisioned_output=$(timeout 180 scripts/postgres-backup.sh "$scratch/unprovisioned-backup" \
+  --env-file .env.example -p "$project" -f compose.data.yaml 2>&1); then
+  echo "Backup unexpectedly succeeded before provisioning declaration DBs" >&2
+  exit 1
+fi
+[[ ! -e $scratch/unprovisioned-backup ]]
+[[ $unprovisioned_output == *"Missing expected PostgreSQL database(s) (not provisioned):"* ]]
+for role in "${migration[@]}"; do
+  [[ $unprovisioned_output == *"${role}_db"* ]] || { echo "$unprovisioned_output" >&2; exit 1; }
+done
+echo 'Backup rejected unprovisioned cluster with full missing-DB report.'
 
 # Fail preflight on the last declaration entry, before any role or DB is added.
 mv -- "$DATA_SECRET_DIR/commerce.password" "$scratch/commerce.password"
@@ -161,15 +199,13 @@ services+=("${migration[@]}")
 check_inventory
 check_access
 check_admin_access
-for role in "${migration[@]}"; do
-  pg "$role" "${role}_db" "CREATE TABLE smoke (value text NOT NULL); INSERT INTO smoke VALUES ('$project-$role');"
-done
+seed_rows "${migration[@]}"
 provision
 [[ $(catalog_snapshot) == "$upgraded_catalog" ]]
 check_rows
 echo 'Existing volume upgrade, secret validation, legacy preservation and provisioning rerun passed.'
 
-[[ $(timeout 30 "${source[@]}" exec -T redis redis-cli --raw ping) == *NOAUTH* ]]
+[[ $(timeout 30 "${source[@]}" exec -T redis redis-cli --raw ping </dev/null) == *NOAUTH* ]]
 [[ $(redis PING) == PONG ]]
 [[ $(redis SET phase02:smoke "$project") == OK ]]
 [[ $(redis WAITAOF 1 0 5000 | head -n 1) == 1 ]]
@@ -193,13 +229,67 @@ check_rows
 echo 'Database access matrix, authenticated Redis and volume persistence passed.'
 echo 'Kafka cleanup left the PostgreSQL and Redis volumes intact.'
 
+data_snapshot >"$scratch/source-all.snapshot"
 timeout 180 scripts/postgres-backup.sh "$scratch/backup" --env-file .env.example -p "$project" -f compose.data.yaml
+[[ $(wc -l <"$scratch/backup/SHA256SUMS") -eq ${#POSTGRES_DATABASES[@]} ]]
+timeout 60 "${source[@]}" down --volumes
+
+# Restore full backup into a fresh project: must fail before provisioning, then succeed after provisioning.
 timeout 180 "${target[@]}" up -d --wait --wait-timeout 150 postgres
 active=("${target[@]}")
-services=("${legacy[@]}")
+if target_missing_output=$(timeout 180 scripts/postgres-restore.sh "$scratch/backup" \
+  --env-file .env.example -p "$project-restore" -f compose.data.yaml -f compose.data.production.yaml 2>&1); then
+  echo "Restore unexpectedly succeeded before target provisioning" >&2
+  exit 1
+fi
+[[ $target_missing_output == *"Missing target PostgreSQL database(s) (not provisioned):"* ]]
+for role in "${migration[@]}"; do
+  [[ $target_missing_output == *"${role}_db"* ]] || { echo "$target_missing_output" >&2; exit 1; }
+done
 [[ $(pg auth auth_db "SELECT to_regclass('public.smoke') IS NULL") == t ]]
+echo 'Restore rejected unprovisioned target before modifying any database.'
+
+timeout 200 bash scripts/postgres-provision.sh "$DATA_SECRET_DIR" \
+  --env-file .env.example -p "$project-restore" -f compose.data.yaml -f compose.data.production.yaml
+services=("${legacy[@]}" "${migration[@]}")
+for role in "${services[@]}"; do
+  [[ $(pg "$role" "${role}_db" "SELECT to_regclass('public.smoke') IS NULL") == t ]]
+done
 timeout 180 scripts/postgres-restore.sh "$scratch/backup" --env-file .env.example -p "$project-restore" -f compose.data.yaml -f compose.data.production.yaml
+data_snapshot >"$scratch/target-all.snapshot"
+diff -u "$scratch/source-all.snapshot" "$scratch/target-all.snapshot"
+check_inventory
 check_rows
 check_access
 check_admin_access
-echo 'All six PostgreSQL databases restored to a fresh project with data, ownership and isolation.'
+timeout 60 "${target[@]}" down --volumes
+echo "All ${#services[@]} PostgreSQL databases backed up and restored to a fresh project with verified content, ownership and isolation."
+
+# Backward compatibility: restore a legacy 6-DB backup into an unprovisioned 6-DB target.
+mkdir -m 700 "$scratch/legacy-backup"
+for role in "${legacy[@]}"; do
+  cp -- "$scratch/backup/${role}_db.dump" "$scratch/legacy-backup/${role}_db.dump"
+done
+(
+  cd -- "$scratch/legacy-backup"
+  sha256sum -- "${legacy[@]/%/_db.dump}" >SHA256SUMS
+)
+timeout 180 "${legacy_target[@]}" up -d --wait --wait-timeout 150 postgres
+active=("${legacy_target[@]}")
+services=("${legacy[@]}")
+[[ $(pg auth auth_db "SELECT to_regclass('public.smoke') IS NULL") == t ]]
+legacy_restore_err="$scratch/legacy-restore.err"
+timeout 180 scripts/postgres-restore.sh "$scratch/legacy-backup" \
+  --env-file .env.example -p "$project-legacy-restore" -f compose.data.yaml -f compose.data.production.yaml \
+  2>"$legacy_restore_err"
+grep -Fq "Note: older backup omits declared provisioned database(s):" "$legacy_restore_err"
+for role in "${migration[@]}"; do
+  grep -Fq "${role}_db" "$legacy_restore_err"
+done
+data_snapshot >"$scratch/legacy-target.snapshot"
+diff -u "$scratch/source-legacy.snapshot" "$scratch/legacy-target.snapshot"
+check_inventory
+check_rows
+check_access
+check_admin_access
+echo 'Legacy 6-DB backup restored to a fresh unprovisioned project with verified content, ownership and isolation.'

@@ -125,7 +125,7 @@ bash scripts/postgres-provision.sh /path/to/protected/secrets \
   --env-file .env -p EXISTING_PROJECT -f compose.data.yaml
 ```
 
-현재 프로젝트가 운영 Compose 조합을 사용한다면 동일한 파일 조합과 프로젝트 이름을 지정합니다. 스크립트는 모든 비밀번호 파일을 확인한 뒤 컨테이너의 Unix 소켓으로 접속합니다. 재실행 시 기존 계정의 비밀번호가 유지됩니다. `badge_db`를 포함한 초기 DB 6개와 기존 백업·복구 범위는 그대로 유지됩니다. `user_db`의 `pg_trgm` 활성화는 E1에서 해당 기능이 필요할 때 별도로 적용합니다.
+현재 프로젝트가 운영 Compose 조합을 사용한다면 동일한 파일 조합과 프로젝트 이름을 지정합니다. 스크립트는 모든 비밀번호 파일을 확인한 뒤 컨테이너의 Unix 소켓으로 접속합니다. 재실행 시 기존 계정의 비밀번호가 유지됩니다. `badge_db`를 포함한 초기 DB 6개는 그대로 유지되며, `scripts/postgres-backup.sh`와 `scripts/postgres-restore.sh`는 초기 DB 6개와 `config/postgres/provision-databases.txt`에 선언된 모든 프로비저닝 DB를 함께 다룹니다. `user_db`의 `pg_trgm` 활성화는 E1에서 해당 기능이 필요할 때 별도로 적용합니다.
 
 Kafka 서비스 계약 인계는 [Topic·DLT 선언 문서](docs/topic-contracts.md)를 참고합니다.
 
@@ -146,6 +146,8 @@ Local과 Development는 `compose.data.yaml`을 사용하고, Production은 `comp
 | `badge_db` | `badge_service` |
 | `notification_db` | `notification_service` |
 
+초기 DB 6개 외에 [DB 선언 목록](config/postgres/provision-databases.txt)에 등록된 서비스(`social`, `content`, `recommendation`, `activity`, `schedule`, `deliberation`, `moderation`, `asset`, `community`, `commerce`)는 `scripts/postgres-provision.sh`로 `<service>_db`와 `<service>_service`를 생성합니다.
+
 서비스 계정은 자신의 DB에만 접속할 수 있고, 해당 DB의 `public` 스키마에서 Flyway 마이그레이션을 실행할 수 있습니다. 내부 네트워크의 서비스 계정은 SCRAM으로 인증합니다. DB 소유자와 백업·복구 관리자인 `postgres`의 TCP 접속은 `config/postgres/pg_hba.conf`가 거부합니다. 관리 스크립트는 컨테이너 안에서 PostgreSQL OS 사용자로 실행하고 Unix 소켓의 peer 인증을 사용합니다.
 
 ### 비밀 파일과 실행
@@ -165,17 +167,18 @@ PostgreSQL 19.0 볼륨은 `/var/lib/postgresql`에 마운트하고, 데이터는
 
 ### PostgreSQL 백업과 복구
 
-Bash에서 저장소 루트를 기준으로 실행합니다. 백업은 6개 DB의 custom archive와 체크섬을 접근 제한된 새 디렉터리에 작성합니다. 각 DB는 독립 스냅샷이므로 여러 DB의 동일 시점이 필요할 때는 쓰기를 먼저 중지합니다. 글로벌 역할과 비밀번호는 신규 인스턴스에서 비밀 파일과 초기화 스크립트로 제공하고, Redis AOF는 이 PostgreSQL 백업에 포함되지 않습니다.
+Bash에서 저장소 루트를 기준으로 실행합니다. 백업과 복구 스크립트는 `scripts/postgres-databases.sh`를 공유해 초기 DB 6개와 [DB 선언 목록](config/postgres/provision-databases.txt)의 모든 프로비저닝 DB(총 16개)를 단일 기준으로 다룹니다. 백업은 각 DB의 custom archive(`<db>.dump`)와 `SHA256SUMS` 체크섬을 접근 제한된 새 디렉터리에 작성합니다. 선언된 DB 중 프로비저닝되지 않은 DB가 있으면 백업 스크립트는 조용히 건너뛰지 않고 누락된 DB 목록을 출력한 뒤 실패합니다(`scripts/postgres-provision.sh`를 먼저 실행). 각 DB는 독립 스냅샷이므로 여러 DB의 동일 시점이 필요할 때는 쓰기를 먼저 중지합니다. 글로벌 역할과 비밀번호는 신규 인스턴스에서 비밀 파일과 초기화·프로비저닝 스크립트로 제공하고, Redis AOF는 이 PostgreSQL 백업에 포함되지 않습니다.
 
 ```sh
 scripts/postgres-backup.sh /secure/path/new-backup -p platform-data-local -f compose.data.yaml
 docker compose -p platform-data-restore -f compose.data.yaml up -d --wait postgres
+bash scripts/postgres-provision.sh /path/to/protected/secrets -p platform-data-restore -f compose.data.yaml
 scripts/postgres-restore.sh /secure/path/new-backup -p platform-data-restore -f compose.data.yaml
 ```
 
-별도 프로젝트의 새 PostgreSQL 볼륨에 복구합니다. 스크립트는 복구 전에 파일 체크섬을 대조하고, 각 DB를 단일 트랜잭션으로 복구합니다. 일부 DB 복구 후 실패하면 실패한 대상의 로그를 조사하고 새 대상에서 다시 검증합니다. `SHA256SUMS`가 없는 디렉터리는 백업 작업이 완료되지 않은 상태입니다. 백업 주기·보존 기간·RPO/RTO는 미확정이며 예약 작업을 구성하지 않습니다.
+별도 프로젝트의 새 PostgreSQL 볼륨에 복구합니다. 스크립트는 복구 전에 `SHA256SUMS` 형식·체크섬과 대상 PostgreSQL의 DB 존재 여부를 먼저 대조하고, 백업에 포함된 DB 중 대상에 프로비저닝되지 않은 DB가 있으면 복구를 시작하기 전에 누락 목록을 보고하고 실패합니다. 기존 백업 형식(`<db>.dump` + `SHA256SUMS`)을 유지하므로 초기 DB 6개만 담긴 예전 백업처럼 프로비저닝 DB가 적은 백업도 복구할 수 있으며, 이 경우 백업에 포함되지 않은 선언 DB 목록을 안내 메시지로 출력합니다. 각 DB는 단일 트랜잭션으로 복구합니다. 일부 DB 복구 후 실패하면 실패한 대상의 로그를 조사하고 새 대상에서 다시 검증합니다. `SHA256SUMS`가 없는 디렉터리는 백업 작업이 완료되지 않은 상태입니다. 백업 주기·보존 기간·RPO/RTO는 미확정이며 예약 작업을 구성하지 않습니다.
 
-`bash scripts/data-smoke.sh`는 Linux Docker 호스트에서 각 PostgreSQL 서비스 계정의 접속 허용·거부, Redis 인증, 두 컨테이너의 재생성 후 데이터, 별도 프로젝트 복구 후 데이터·권한을 검증합니다. CI는 추가로 Compose 환경별 포트·볼륨·이미지 설정과 ShellCheck를 검사합니다.
+`bash scripts/postgres-backup-check.sh`는 Docker 없이 DB 목록 단일 기준 일치, 미프로비저닝 DB 실패 보고, 구형 백업 복구 호환성을 오프라인으로 검증합니다. `bash scripts/data-smoke.sh`는 Linux Docker 호스트에서 각 PostgreSQL 서비스 계정의 접속 허용·거부, Redis 인증, 두 컨테이너의 재생성 후 데이터, 미프로비저닝 상태 백업·복구 거부, 전체 16개 DB 백업·복구 후 내용·권한 비교 및 구형 6개 DB 백업 복구 호환성을 일회용 격리 프로젝트에서 검증합니다. CI는 추가로 Compose 환경별 포트·볼륨·이미지 설정과 ShellCheck를 검사합니다.
 
 ## 기존 백엔드 통합 스모크
 
