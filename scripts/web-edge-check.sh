@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Fixtures must not inherit the caller's direct assignments or offset.
+for inherited in "${!MN56_PORT_@}"; do unset "$inherited"; done
 cd "$(dirname "$0")/.."
 image=nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
 bash scripts/web-port-check.sh
@@ -14,6 +16,17 @@ done
 umask 077
 fixtures=$(mktemp -d)
 trap 'rm -rf -- "$fixtures"' EXIT
+# Exercise both checks on disposable copies. No service is ever started.
+mkdir "$fixtures/scripts"
+cp scripts/{resource-stack,web-port-check}.sh "$fixtures/scripts/"
+cp .env.example compose{,.local}.yaml "$fixtures/"
+printf 'services:\n  probe:\n    image: scratch\n    network_mode: host\n' >"$fixtures/compose.bad.yaml"
+if bash "$fixtures/scripts/web-port-check.sh" >"$fixtures/result" 2>&1; then exit 1; fi
+grep -q 'host or unreviewed network mode' "$fixtures/result"
+sed -i '/^services:$/a\  probe: {image: scratch, network_mode: host}' "$fixtures/compose.local.yaml"
+if bash "$fixtures/scripts/web-port-check.sh" >"$fixtures/result" 2>&1; then exit 1; fi
+grep -q 'rendered host network' "$fixtures/result"
+echo 'static and rendered host network rejection OK'
 # Ephemeral test PKI. Only the public CA and mock server files enter the container.
 mkdir "$fixtures/mock"
 openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
@@ -38,6 +51,7 @@ ln -s previous /srv/web/current
 echo NEXT >/srv/web/candidate/index.html
 echo SPA >/srv/web/current/index.html
 echo JS >/srv/web/current/assets/app.js
+echo CSS >/srv/web/current/assets/app.css
 cat >/tmp/check.conf <<'NGINX'
 events {}
 http {
@@ -69,7 +83,24 @@ http {
     server {
         include /tmp/listener;
         access_log /tmp/requests probe;
+        location = /api/v1/auth/login {
+            add_header Set-Cookie "sid=fake; Path=/; Secure; HttpOnly; SameSite=Lax";
+            return 302 "https://issuer.invalid/login?state=fake";
+        }
+        location ~ ^/api/v1/(me/profile|auth/logout)$ {
+            if ($request_method = GET) { return 200 "$request_uri"; }
+            # Record the received precondition without applying it to the echo fixture.
+            proxy_set_header X-Original-Match $http_if_match;
+            proxy_set_header If-Match "";
+            proxy_set_header X-Test-Body $request_body;
+            proxy_pass http://127.0.0.1:29082;
+        }
         location / { return 200 "$request_uri $host $http_x_forwarded_proto [$http_forwarded$http_x_forwarded_for$http_x_real_ip$http_cf_connecting_ip$http_authorization$http_x_forwarded_prefix] $http_x_forwarded_host $http_x_forwarded_port $http_cookie $http_x_csrf_token"; }
+    }
+    server {
+        listen 127.0.0.1:29082;
+        access_log off;
+        return 200 "$request_method $request_uri $http_content_type $http_origin $http_sec_fetch_site $http_x_csrf_token $http_cookie $http_x_original_match $http_x_test_body";
     }
 }
 NGINX
@@ -112,9 +143,56 @@ expect /profile SPA
 expect "/verify?token=fake" SPA
 expect /assets/app.js JS
 start_mock bff
-for route in session auth/login 'auth/callback?code=fake&state=test' auth/logout me/profile; do
+probe() {
+    route=$1
+    shift
+    curl --silent --show-error --path-as-is --max-time 3 --noproxy '*' \
+        -D /tmp/headers -o /tmp/body -w '%{http_code}' \
+        -H 'Host: ggyaal.com' -H 'CF-Ray: test' -H 'X-Forwarded-Proto: https' \
+        "$@" "http://127.0.0.1:8080$route"
+}
+header() {
+    tr -d '\r' </tmp/headers | grep -Fix "$1" >/dev/null || { echo "Missing $1"; exit 1; }
+}
+for bad in '/api//v1/session' '/api/v1/%73ession' '/x/../api/v1/session' \
+    '/api/v1/./session' '/api/v1/session%0A' '/api/v1/session%0D%0A' \
+    '/api/v1/session%3Fadmin' '/api/v1/session;admin' '/api/v1/session%2Fadmin' \
+    '/api/v1/session/' '/API/v1/session' '/api/v1/session-extra' '/api/v1/auth/callback%23x' \
+    '/api/v1/session%252Fadmin' '/api/v1/session%5Cadmin' '/api/v1/session%00'; do
+    case "$(probe "$bad")" in 400|404) ;; *) echo "Unexpected route: $bad"; exit 1 ;; esac
+done
+[ ! -s /tmp/requests ]
+for page in / /profile '/verify?token=fake' '/verify-email?token=fake'; do
+    [ "$(probe "$page")" = 200 ]
+    header 'Content-Type: text/html'
+    header "Content-Security-Policy: frame-ancestors 'none'"
+    header 'X-Content-Type-Options: nosniff'
+    case "$page" in
+        /verify*) header 'Referrer-Policy: no-referrer' ;;
+        *) header 'Referrer-Policy: strict-origin' ;;
+    esac
+done
+[ "$(probe /assets/app.js)" = 200 ]
+header 'Content-Type: application/javascript'
+[ "$(probe /assets/app.css)" = 200 ]
+header 'Content-Type: text/css'
+[ "$(probe /api/v1/auth/login)" = 302 ]
+header 'Location: https://issuer.invalid/login?state=fake'
+header 'Set-Cookie: sid=fake; Path=/; Secure; HttpOnly; SameSite=Lax'
+header 'Referrer-Policy: no-referrer'
+for route in session 'auth/callback?code=fake%2B%2F%3D&state=test%26x%3Fy'; do
     expect "/api/v1/$route" "/api/v1/$route ggyaal.com https [] ggyaal.com 443 test=fake fake"
 done
+[ "$(probe /api/v1/me/profile)" = 200 ]
+[ "$(cat /tmp/body)" = /api/v1/me/profile ]
+write_probe() {
+    [ "$(probe "$1" -X "$2" -H "Content-Type: $3" -H 'Origin: https://ggyaal.com' \
+        -H 'Sec-Fetch-Site: same-origin' -H 'X-CSRF-Token: fake' -H 'Cookie: sid=fake' \
+        -H 'If-Match: "v1"' --data-binary "$4")" = 200 ]
+    [ "$(cat /tmp/body)" = "$2 $1 $3 https://ggyaal.com same-origin fake sid=fake \"v1\" $4" ]
+}
+write_probe /api/v1/auth/logout POST application/x-www-form-urlencoded 'confirm=true'
+write_probe /api/v1/me/profile PATCH application/merge-patch+json '{"name":"test"}'
 callback='/api/v1/auth/callback?code=fake&state=test'
 stop_mock
 blocked_bff() {

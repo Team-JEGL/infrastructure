@@ -9,6 +9,8 @@
 # recreated with, so the rendered model must keep the Test Guard owner labels
 # and memswap_limit that mn56-stack.sh start gave it.
 set -euo pipefail
+# Fixtures must not inherit the caller's direct assignments or offset.
+for inherited in "${!MN56_PORT_@}"; do unset "$inherited"; done
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -37,7 +39,7 @@ check 'direct BFF port rejected' reject_reserved 0 MN56_PORT_18087=29081
 for base in 18025 18080 18081 18082 18083 18084 18085 18086 18087 18088 18333 18443; do
   check "offset collision rejected for $base" reject_reserved "$((29081 - base))"
 done
-check 'highest valid offset' mn56_ports 47092
+check 'highest valid offset' bash -c 'source scripts/resource-stack.sh && mn56_ports 47092 && [[ $MN56_PORT_18443 == 65535 ]]'
 
 # Labels and limits every recreated Kafka must carry (guard_override_json).
 guard_labels='["jegl.boot","jegl.created","jegl.mode","jegl.owner.pid","jegl.owner.pidstart","jegl.owner.run","jegl.state","jegl.test","jegl.ttl"]'
@@ -80,6 +82,10 @@ variant() {
   mn56_e2e_compose "$state" "$project" 0
   check "[$name] Guard override is the last compose file" test "${compose[-1]}" = "$state/jegl-guard.yaml"
   config=$("${compose[@]}" config --format json)
+  check "[$name] no host networking or reserved ports" jqe '
+    all(.services[]; .network_mode != "host" and
+      all(.ports[]?; .host_ip == "127.0.0.1" and
+        (.published | tonumber | . > 0 and . != 8080 and . != 29081)))' <<<"$config"
   check "[$name] Kafka keeps the jegl.* owner labels after start kafka" kafka_guarded "$config" "$state"
   check "[$name] every service is labelled and swap-limited" jqe '
     all(.services[]; .labels["jegl.test"] == "true" and (.memswap_limit | tonumber) == (.mem_limit | tonumber) + 64 * 1048576)' \

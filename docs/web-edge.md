@@ -81,12 +81,43 @@ Nginx는 매 연결에서 전용 CA 체인과 web-bff.internal 이름을 검증�
    DNS·터널·메일은 유지하고 원인을 해결한 뒤 검증된 릴리스로만 재개한다. DB·볼륨·키는 되돌리거나 삭제하지 않는다. 이전 앱과 스키마가
    호환되지 않으면 전환을 보류한다.
 
+## 경로, 응답 헤더와 브라우저 계약
+
+- 수정 전 격리 시험에서 중복 슬래시, %73으로 시작하는 session, 상위 경로를 거친
+  session이 200으로 처리됐다. 끝의 %0A는 curl이 정상 HTTP 응답으로 읽지 못했다.
+  정적 검토에서 제기한 경로 해석 차이로 다른 API에 접근하거나 권한을 우회한
+  사례는 확인하지 못했다.
+- 원본 경로와 정규화 경로가 같은 경우에만 허용 목록으로 전달한다. 정규식은
+  절대 끝에서 종료하며 proxy_pass에 디코딩된 URI를 조립하지 않는다. 경로의
+  퍼센트 인코딩, 역슬래시, 세미콜론, 중복 슬래시와 점 세그먼트를 거부한다.
+  현재 SPA와 자산도 인코딩이 필요 없는 경로를 전제로 한다. 쿼리는 별도로 다루며
+  콜백의 인코딩된 값과 순서를 보존한다. 잘못된 경로 16개는 격리 시험에서
+  400 또는 404였고 모의 BFF 요청은 0건이었다.
+- SPA는 frame-ancestors 'none'과 nosniff를 사용한다. Nginx 이미지에
+  /etc/nginx/mime.types가 필요하다. HTML은 text/html, JS는 application/javascript,
+  CSS는 text/css로 응답해야 한다. 누락된 자산은 404로 처리하고 실제 빌드의
+  확장자와 압축 자산도 전환 전에 확인한다.
+- 일반 화면은 strict-origin, /verify와 /verify-email 및 API는 no-referrer를 쓴다.
+  외부 통신을 가로챈 Chromium 합성 시험에서 동일 출처 폼 POST는 no-referrer에서
+  Origin이 문자열 null이었고 strict-origin에서는 출처가 유지됐다. 두 정책 모두
+  동일 출처 fetch POST의 Origin은 유지됐고 Referer에 쿼리가 포함되지 않았다.
+  SPA 내부 이동은 기존 문서의 정책을 유지하므로 인증 URL을 즉시 정리한다.
+- platform-web 87821de의 로그아웃은 API POST다. web-bff 0b3e73f는
+  X-CSRF-Token을 요구하므로 일반 폼 단독 제출은 지원하지 않는다. 폼 UI는
+  submit을 가로채 동일 출처 fetch에 CSRF 헤더를 넣어야 한다. 프록시는 Origin을
+  만들어내지 않는다. Auth 서버의 로그아웃 폼과 해당 문서의 정책은 별도 검증한다.
+  모의 POST/PATCH 시험은 본문, Origin, CSRF, 쿠키, If-Match 전달을 검증한다.
+  로그인 302 Location과 Set-Cookie 속성 보존도 확인한다. 실제 세션 종료나
+  브라우저의 쿠키 저장까지 입증하는 시험은 아니다.
+
 ## 로컬 확인
 
 Kafka UI는 루프백 19080 고정이다. 예전 KAFKA_UI_PORT=8080은 무시된다.
 기존 컨테이너의 매핑은 자동 변경되지 않는다. 재시작 정책과 종전 매핑도 확인한다.
 `bash scripts/web-port-check.sh`는 Docker Compose, jq, Python 3, PyYAML로
-기본 포트·내보낸 환경 변수·구형 UI 설정을 검사한다. 별도 .env나 수동 override는
+기본 포트·내보낸 환경 변수·구형 UI 설정을 검사한다. 정적 YAML의 host 및
+미검토 network_mode와 렌더링된 로컬 Compose의 host 모드를 거부한다.
+MN56 네 가지 렌더링 조합도 오프라인 검사한다. 별도 .env나 수동 override는
 실제 적용할 Compose 조합을 config --format json으로 렌더링하고 ports 필드만
 검사한다. 8080 또는 29081 포함 범위, 임의 포트, host 네트워크는 허용하지 않는다.
 MN56 진입점은 직접 지정과 저장된 오프셋 계산 결과를 모두 검사한다.
@@ -95,6 +126,9 @@ stop/reset에서만 안전한 기본 포트로 모델을 읽는다. 중단은 st
 수동 Compose 실행과 다른 프로세스의 bind는 저장소 검사로 통제할 수 없다.
 관리 도구를 터널 네임스페이스에서 실행하지 않는다.
 
+PR의 web-edge CI는 고정 digest 이미지를 먼저 받아 같은 격리 시험을 실행한다.
+시험 스크립트는 외부 MN56_PORT_*를 지우고 자체 음성 사례를 주입한다.
+실제 사전 검사인 web-port-check.sh는 호출자의 변수를 그대로 검사한다.
 OpenSSL과 고정한 Nginx 이미지가 로컬에 있을 때 `bash scripts/web-edge-check.sh`를 실행한다.
 외부 네트워크와 포트 공개 없이 임시 정적 파일 및 모의 upstream으로 GET 경로,
 전달 헤더, 차단 목록, 최초·중단 503, 링크 전환·복귀를 확인한다. 임시 CA로 BFF 중단,

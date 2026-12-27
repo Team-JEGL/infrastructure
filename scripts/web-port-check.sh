@@ -9,6 +9,7 @@ KAFKA_UI_PORT=8080 KAFKA_HOST_PORT=9092 timeout 15 docker compose --env-file .en
   -f compose.yaml -f compose.local.yaml config --format json |
   jq -e '(.services["kafka-ui"].ports | length == 1 and
     .[0].host_ip == "127.0.0.1" and .[0].published == "19080" and .[0].target == 8080)
+    and (if any(.services[]; .network_mode == "host") then error("rendered host network") else true end)
     and all(.services[].ports[]?; .published != "8080" and .published != "29081")' >/dev/null
 # Read YAML without instantiating custom Compose tags. Reject unfamiliar mappings.
 python3 - <<'PY'
@@ -20,6 +21,8 @@ import yaml
 for path in Path(".").glob("compose*.yaml"):
     config = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
     for service, spec in config.get("services", {}).items():
+        if "network_mode" in spec and spec["network_mode"] not in ("none", "bridge"):
+            raise SystemExit(f"{path}: {service}: host or unreviewed network mode")
         for mapping in spec.get("ports", []):
             match = re.fullmatch(r"127\.0\.0\.1:(\d+|\$\{(\w+):(?:-(\d+)|\?[^}]+)\}):\d+", str(mapping))
             if not match:
