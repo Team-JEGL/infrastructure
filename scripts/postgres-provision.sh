@@ -9,26 +9,14 @@ fi
 secret_dir=$1
 shift
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-mapfile -t services <"$script_dir/../config/postgres/provision-databases.txt"
-(("${#services[@]}" > 0)) || { echo "Empty provisioning declaration" >&2; exit 1; }
+# shellcheck source=scripts/postgres-databases.sh
+source "$script_dir/postgres-databases.sh"
+postgres_load_provision_services
+services=("${POSTGRES_PROVISION_SERVICES[@]}")
 declare -A encoded_passwords=()
 
 # Finish loading every password before opening an administrative connection.
 for service in "${services[@]}"; do
-  if [[ ! $service =~ ^[a-z][a-z0-9_]{0,54}$ ]]; then
-    echo "Invalid service name in provisioning declaration" >&2
-    exit 1
-  fi
-  case $service in
-    auth|user|reward|challenge|badge|notification)
-      echo "Legacy service is outside the provisioning declaration: $service" >&2
-      exit 1
-      ;;
-  esac
-  if [[ -v encoded_passwords[$service] ]]; then
-    echo "Duplicate service in provisioning declaration: $service" >&2
-    exit 1
-  fi
   file="$secret_dir/$service.password"
   if [[ ! -f $file || ! -r $file ]]; then
     echo "Missing or unreadable password file: $file" >&2

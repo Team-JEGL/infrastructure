@@ -50,7 +50,9 @@ DC=(docker compose "${compose_args[@]}")
 PGVOL=${PG_PROJECT}_postgres-data
 I18=postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
 I19=postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
-legacy_dbs=(auth_db user_db reward_db challenge_db badge_db notification_db)
+source scripts/postgres-databases.sh
+postgres_load_databases
+managed_dbs=("${POSTGRES_DATABASES[@]}")
 FP_SQL=$BACKUP_ROOT/verify-fingerprint.sql
 pg() { "${DC[@]}" exec -T --user postgres postgres psql -X -v ON_ERROR_STOP=1 -U postgres "$@"; }
 vol() { docker run --rm --network none -v "$PGVOL:/var/lib/postgresql" --entrypoint bash "$1" -ec "$2"; }
@@ -80,15 +82,16 @@ SQL
 ## 1. 사전 점검 (무중단)
 
 1. 실행 중인 PostgreSQL 이미지가 위 18.7 digest인지 확인하고, `docker volume inspect "$PGVOL"`로 볼륨 이름을 확인한다.
-2. **provision DB 범위 확인.** `postgres-backup.sh`와 `postgres-restore.sh`는 초기 DB 6개만 다룬다.
-   `scripts/postgres-provision.sh`로 만든 DB(`config/postgres/provision-databases.txt`)가 있으면 `extra_dbs`에 담긴다.
-   이 DB들은 3·5·7-2단계에서 따로 덤프·복원·검증한다.
+2. **provision DB 및 추가 DB 범위 확인.** `postgres-backup.sh`와 `postgres-restore.sh`는 초기 DB 6개와
+   `config/postgres/provision-databases.txt`에 선언된 모든 프로비저닝 DB(`managed_dbs`)를 함께 다룬다.
+   선언된 DB 중 프로비저닝되지 않은 DB가 있으면 백업이 실패하므로 먼저 `scripts/postgres-provision.sh` 상태를 확인한다.
+   선언 목록 밖의 별도 `*_db`가 있으면 `extra_dbs`에 담겨 3·5·7-2단계에서 따로 덤프·복원·검증한다.
    ```bash
    mapfile -t all_dbs < <(pg -d postgres -At -c "SELECT datname FROM pg_database WHERE datname LIKE '%\_db' ORDER BY 1")
-   mapfile -t extra_dbs < <(printf '%s\n' "${all_dbs[@]}" | grep -vxF -f <(printf '%s\n' "${legacy_dbs[@]}") || true)
+   mapfile -t extra_dbs < <(printf '%s\n' "${all_dbs[@]}" | grep -vxF -f <(printf '%s\n' "${managed_dbs[@]}") || true)
    printf 'extra: %s\n' "${extra_dbs[@]}"
    ```
-   `extra_dbs`가 비어 있지 않으면 `PROVISION_SECRET_DIR`에 같은 서비스 비밀번호 파일이 있는지 확인한다.
+   `PROVISION_SECRET_DIR`에 `config/postgres/provision-databases.txt`의 모든 서비스 비밀번호 파일이 있는지 확인한다.
 3. 확장·로케일·체크섬·역할을 기록한다. 예상값은 다음과 같다.
    - 확장: `plpgsql`(필요 시 `user_db`의 `pg_trgm`)
    - 로케일·인코딩: libc `en_US.utf8`, UTF8
@@ -113,9 +116,12 @@ SQL
    ```bash
    docker compose --env-file "$PROD_ENV_FILE" -p pg19-rehearsal -f compose.data.yaml -f compose.data.production.yaml \
      -f "$PG19_OVERRIDE" up -d --wait postgres
+   scripts/postgres-provision.sh "$PROVISION_SECRET_DIR" --env-file "$PROD_ENV_FILE" -p pg19-rehearsal \
+     -f compose.data.yaml -f compose.data.production.yaml -f "$PG19_OVERRIDE"
    scripts/postgres-restore.sh "$REHEARSAL_BACKUP" --env-file "$PROD_ENV_FILE" -p pg19-rehearsal \
      -f compose.data.yaml -f compose.data.production.yaml -f "$PG19_OVERRIDE"
    ```
+   (초기 6개 DB만 담은 구형 백업은 `postgres-provision.sh` 없이 `--legacy-6db` 옵션을 명시해 복원할 수 있다.)
    7-2 역이관(19 data-only 덤프를 새 18에 적재)도 리허설 프로젝트에서 한 번 실행해 둔다.
    끝나면 프로젝트 이름이 `pg19-rehearsal`인지 확인한 뒤 내린다.
 7. 전환 창과 관찰 기간에는 애플리케이션 배포, 특히 Flyway 새 마이그레이션을 동결한다(7-2의 무손실 역이관 조건).
@@ -149,7 +155,7 @@ scripts/postgres-backup.sh "$BK" "${compose_args[@]}"
 for db in "${extra_dbs[@]}"; do
   "${DC[@]}" exec -T --user postgres postgres pg_dump -U postgres --format custom -d "$db" >"$BK/$db.dump"
 done
-for db in "${legacy_dbs[@]}" "${extra_dbs[@]}"; do
+for db in "${managed_dbs[@]}" "${extra_dbs[@]}"; do
   "${DC[@]}" exec -T --user postgres postgres pg_dump -U postgres --schema-only -Fc -d "$db" >"$BK/$db.schema.dump"
   fp "$db" >"$BK/$db.fp18.txt"
 done
@@ -159,7 +165,8 @@ printf '%s\n' "TS=$TS" "BK=$BK" "LOGIN_ROLES=$LOGIN_ROLES" >"$BACKUP_ROOT/cutove
 if (( ${#extra_dbs[@]} )); then printf '%s\n' "${extra_dbs[@]}"; fi >"$BACKUP_ROOT/cutover-$TS.extra-dbs"
 ```
 
-`SHA256SUMS`가 없으면 백업이 끝나지 않은 것이다. 스키마 덤프는 7-2 역이관에 사용한다.
+`BACKUP_MANIFEST` 또는 `SHA256SUMS`가 없으면 백업이 끝나지 않은 것이다. 스키마 덤프는 7-2 역이관에 사용한다.
+복원 전 대상 DB가 비어 있지 않으면 `postgres-restore.sh`가 복원을 거부한다. 복원이 도중에 실패하면 출력된 기복원 DB 목록을 확인하고 부분 복원된 19 데이터 디렉터리를 재사용하지 않고 7-1로 복귀하거나 4단계부터 새 19 초기화로 다시 진행한다.
 
 ## 4. 18 클러스터 보존과 19 기동
 
@@ -180,15 +187,13 @@ git checkout <이 변경이 병합된 리비전>
 ## 5. 복원·analyze·검증
 
 ```bash
-if (( ${#extra_dbs[@]} )); then
-  scripts/postgres-provision.sh "$PROVISION_SECRET_DIR" "${compose_args[@]}"
-fi
+scripts/postgres-provision.sh "$PROVISION_SECRET_DIR" "${compose_args[@]}"
 scripts/postgres-restore.sh "$BK" "${compose_args[@]}"
 for db in "${extra_dbs[@]}"; do
   "${DC[@]}" exec -T --user postgres postgres pg_restore --exit-on-error --single-transaction -U postgres -d "$db" <"$BK/$db.dump"
 done
 "${DC[@]}" exec -T --user postgres postgres vacuumdb -U postgres --all --analyze-only --jobs 4
-for db in "${legacy_dbs[@]}" "${extra_dbs[@]}"; do check_fp "$db" "$BK/$db.fp18.txt"; done
+for db in "${managed_dbs[@]}" "${extra_dbs[@]}"; do check_fp "$db" "$BK/$db.fp18.txt"; done
 ```
 
 추가 확인 항목:
@@ -225,7 +230,7 @@ vol "$I18" '
   mv /var/lib/postgresql/18/docker.preserved /var/lib/postgresql/18/docker'
 "${DC[@]}" up -d --no-deps --wait postgres
 set_login LOGIN "$LOGIN_ROLES"
-for db in "${legacy_dbs[@]}" "${extra_dbs[@]}"; do check_fp "$db" "$BK/$db.fp18.txt"; done
+for db in "${managed_dbs[@]}" "${extra_dbs[@]}"; do check_fp "$db" "$BK/$db.fp18.txt"; done
 ```
 
 **`$LOGIN_ROLES`의 LOGIN 복구를 빠뜨리면 애플리케이션이 접속하지 못한다.** 지문이 일치하면 6과 같은 순서로 기동한다.
@@ -253,7 +258,7 @@ for db in "${legacy_dbs[@]}" "${extra_dbs[@]}"; do check_fp "$db" "$BK/$db.fp18.
 BK19=$BACKUP_ROOT/pg19-after-writes-$(date -u +%Y%m%dT%H%MZ); mkdir -m 700 "$BK19"
 printf 'BK19=%s\n' "$BK19" >>"$BACKUP_ROOT/cutover-$TS.env"
 scripts/postgres-backup.sh "$BK19/full" "${compose_args[@]}"   # 19 전체 보존
-for db in "${legacy_dbs[@]}" "${extra_dbs[@]}"; do
+for db in "${managed_dbs[@]}" "${extra_dbs[@]}"; do
   "${DC[@]}" exec -T --user postgres postgres pg_dump -U postgres --data-only --disable-triggers -d "$db" >"$BK19/$db.data.sql"
   fp "$db" >"$BK19/$db.fp19.txt"
 done
@@ -263,10 +268,8 @@ vol "$I18" '
   test ! -e /var/lib/postgresql/18/docker
   mv /var/lib/postgresql/19/docker /var/lib/postgresql/19/docker.after-writes'
 "${DC[@]}" up -d --no-deps --wait postgres     # 18 새 클러스터 초기화(LOGIN 역할, 빈 DB 6개)
-if (( ${#extra_dbs[@]} )); then
-  scripts/postgres-provision.sh "$PROVISION_SECRET_DIR" "${compose_args[@]}"
-fi
-for db in "${legacy_dbs[@]}" "${extra_dbs[@]}"; do
+scripts/postgres-provision.sh "$PROVISION_SECRET_DIR" "${compose_args[@]}"
+for db in "${managed_dbs[@]}" "${extra_dbs[@]}"; do
   "${DC[@]}" exec -T --user postgres postgres pg_restore -U postgres --exit-on-error --single-transaction -d "$db" <"$BK/$db.schema.dump"
   { echo 'BEGIN;'; cat "$BK19/$db.data.sql"; echo 'COMMIT;'; } | pg -q -d "$db" >/dev/null
   check_fp "$db" "$BK19/$db.fp19.txt"

@@ -12,7 +12,9 @@ timeout 480 bash scripts/postgres-upgrade-test.sh
 Docker 이미지 캐시는 남는다. 강제 종료 시에는 러너를 폐기한다.
 
 기존 scripts/postgres-backup.sh 및 scripts/postgres-restore.sh의 custom 덤프와
-SHA-256 검증을 참고했다. 기존 도구는 6개 DB가 미리 준비된 경로를 사용한다.
+BACKUP_MANIFEST·SHA-256 검증을 참고했다. 기존 도구는 초기 6개 DB와
+config/postgres/provision-databases.txt에 선언된 프로비저닝 DB가 미리 준비된
+빈 대상 DB 경로를 사용한다(초기 6개 DB만 담은 이전 백업은 --legacy-6db로 복구 가능).
 이 테스트는 합성 DB 하나에서 역할을 먼저 복원하고 pg_restore --create로 DB 소유권과
 ACL까지 재현한다. 초기 관리자 postgres의 중복 CREATE만 제외해 역할 부여자를 유지한다.
 

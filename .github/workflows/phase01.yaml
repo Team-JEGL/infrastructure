@@ -61,7 +61,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint data scripts
-        run: shellcheck scripts/data-smoke.sh scripts/postgres-{init,provision,backup,restore}.sh
+        run: shellcheck scripts/data-smoke.sh scripts/postgres-{databases,init,provision,backup,restore,backup-check}.sh
+      - name: Check PostgreSQL backup/restore inventory and compatibility
+        run: bash scripts/postgres-backup-check.sh
       - name: Check image pins, volume mounts and internal networking
         run: |
           assert_data_config() {
