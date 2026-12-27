@@ -6,7 +6,7 @@ Kafka 4.3.1 KRaft 단일 브로커와 읽기 전용 Kafbat UI 구성입니다. K
 
 | 환경 | Compose 파일 | 접근 |
 | --- | --- | --- |
-| Local | `compose.yaml` + `compose.local.yaml` | 앱 컨테이너 `kafka:29092`, 호스트 `127.0.0.1:9092`, UI `http://127.0.0.1:8080` |
+| Local | `compose.yaml` + `compose.local.yaml` | 앱 컨테이너 `kafka:29092`, 호스트 `127.0.0.1:9092`, UI `http://127.0.0.1:19080` |
 | Development | `compose.yaml` | 동일 Compose 네트워크에서 `kafka:29092`, UI `kafka-ui:8080`. 기본 구성은 격리된 개발 환경의 테스트 데이터용 |
 | Production | `compose.production.yaml` 단독 | 내부 `kafka:29092` SASL_SSL 및 ACL. 운영용 보안 파일과 승인 필요 |
 
@@ -24,7 +24,7 @@ KRaft의 `metadata.version`을 4.3으로 확정한 볼륨은 4.1.2에서 재사�
 
 ## Windows Local 기동
 
-Linux 컨테이너 모드의 Docker Engine과 Docker Compose v2가 필요합니다. PowerShell에서 실행합니다. 이미 `.env`가 있으면 기존 파일을 사용합니다. 포트 사용 여부는 `docker ps`와 `Get-NetTCPConnection -State Listen`으로 확인하고, 포트가 겹치면 `.env`의 두 포트에 미사용 포트 번호를 지정합니다.
+Linux 컨테이너 모드의 Docker Engine과 Docker Compose v2가 필요합니다. PowerShell에서 실행합니다. 이미 `.env`가 있으면 기존 파일을 사용합니다. 포트 사용 여부는 `docker ps`와 `Get-NetTCPConnection -State Listen`으로 확인하고, UI는 19080 고정이며 충돌하면 기동을 보류합니다. 브로커는 `KAFKA_HOST_PORT`로 조정하고 터널 전용 8080은 사용하지 않습니다.
 
 ```powershell
 if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example' -Destination '.env' -ErrorAction Stop }
@@ -33,8 +33,8 @@ $phaseCompose = @('--env-file', '.env', '-p', $phaseProject, '-f', 'compose.yaml
 docker compose @phaseCompose config --quiet
 docker compose @phaseCompose up -d --wait --wait-timeout 150 kafka kafka-ui
 docker compose @phaseCompose ps
-Invoke-WebRequest -Uri http://127.0.0.1:8080/ -TimeoutSec 10
-Invoke-RestMethod -Uri http://127.0.0.1:8080/actuator/health -TimeoutSec 10
+Invoke-WebRequest -Uri http://127.0.0.1:19080/ -TimeoutSec 10
+Invoke-RestMethod -Uri http://127.0.0.1:19080/actuator/health -TimeoutSec 10
 ```
 
 아래 일회성 검증은 별도 PowerShell 세션에서 실행합니다. 진행 전에 미사용 호스트 포트를 골라 지정합니다. 호스트 클라이언트는 Apache Kafka 4.3.1 배포판과 Java로 실행합니다.
@@ -43,10 +43,9 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/actuator/health -TimeoutSec 10
 $phaseProject = "phase01-$([guid]::NewGuid().ToString('N'))"
 $env:KAFKA_NETWORK_NAME = "$phaseProject-kafka"
 $env:KAFKA_HOST_PORT = '19092'
-$env:KAFKA_UI_PORT = '18080'
 $phaseCompose = @('--env-file', '.env.example', '-p', $phaseProject, '-f', 'compose.yaml', '-f', 'compose.local.yaml')
 docker compose @phaseCompose up -d --wait --wait-timeout 150 kafka kafka-ui
-$phaseUi = "http://127.0.0.1:${env:KAFKA_UI_PORT}"
+$phaseUi = "http://127.0.0.1:19080"
 Invoke-WebRequest -Uri "$phaseUi/" -TimeoutSec 10
 $phaseOnline = $false
 for ($phaseAttempt = 0; $phaseAttempt -lt 12; $phaseAttempt++) {
@@ -106,7 +105,7 @@ networks:
 
 ## CI와 보안 검사
 
-`.github/workflows/phase01.yaml`은 GitHub Actions에서 Compose 정적 검사, ShellCheck, Linux 통합 테스트, Git 이력 Gitleaks 검사를 수행하도록 정의합니다. PR과 `main` push에서 워크플로를 실행합니다. Dependabot은 GitHub Actions와 Compose 이미지 업데이트를 확인합니다. 통합 테스트는 UUID 프로젝트와 전용 네트워크를 사용하고 자신이 만든 볼륨만 정리합니다. Linux 로컬 검증에는 `jq`가 필요합니다. `bash scripts/smoke.sh`로 실행하며 필요하면 `KAFKA_HOST_PORT` 및 `KAFKA_UI_PORT`에 미사용 포트를 지정합니다. 명령 성공 여부와 종료 코드를 확인합니다.
+`.github/workflows/phase01.yaml`은 GitHub Actions에서 Compose 정적 검사, ShellCheck, Linux 통합 테스트, Git 이력 Gitleaks 검사를 수행하도록 정의합니다. PR과 `main` push에서 워크플로를 실행합니다. Dependabot은 GitHub Actions와 Compose 이미지 업데이트를 확인합니다. 통합 테스트는 UUID 프로젝트와 전용 네트워크를 사용하고 자신이 만든 볼륨만 정리합니다. Linux 로컬 검증에는 `jq`가 필요합니다. `bash scripts/smoke.sh`로 실행하며 필요하면 `KAFKA_HOST_PORT` 에 미사용 포트를 지정합니다. 명령 성공 여부와 종료 코드를 확인합니다.
 
 Git으로 이관한 뒤 로컬 Gitleaks가 있다면 `gitleaks git --redact .`로 이력을 검사하고, 커밋 전 산출물은 `gitleaks dir --redact .`로 검사합니다. 실제 환경 파일과 키는 Git 밖에 보관합니다.
 
