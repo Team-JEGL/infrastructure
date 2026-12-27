@@ -219,3 +219,7 @@ scripts/postgres-restore.sh --legacy-6db /secure/path/old-6db-backup -p platform
 ## MN56 이미지 생성 API
 
 [MN56 이미지 생성 API 호출 계약, 사용 가이드, 오류 코드, 한도·예산 확인 방법](config/mn56/image-api/README.md)을 참고합니다.
+
+## 웹 공개 사전 검토
+
+[ggyaal.com 동일 출처 구성 및 롤백](docs/web-edge.md)
