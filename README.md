@@ -24,7 +24,7 @@ KRaft의 `metadata.version`을 4.3으로 확정한 볼륨은 4.1.2에서 재사�
 
 ## Windows Local 기동
 
-Linux 컨테이너 모드의 Docker Engine과 Docker Compose v2가 필요합니다. PowerShell에서 실행합니다. 이미 `.env`가 있으면 기존 파일을 사용합니다. 포트 사용 여부는 `docker ps`와 `Get-NetTCPConnection -State Listen`으로 확인하고, UI는 19080 고정이며 충돌하면 기동을 보류합니다. 브로커는 `KAFKA_HOST_PORT`로 조정하고 터널 전용 8080은 사용하지 않습니다.
+Linux 컨테이너 모드의 Docker Engine과 Docker Compose v2가 필요합니다. PowerShell에서 실행합니다. 이미 `.env`가 있으면 기존 파일을 사용합니다. 포트 사용 여부는 `docker ps`와 `Get-NetTCPConnection -State Listen`으로 확인하고, UI는 19080 고정이며 충돌하면 기동을 보류합니다. 브로커는 `KAFKA_HOST_PORT`로 조정하고 터널 전용 8080과 BFF 전용 29081은 사용하지 않습니다.
 
 ```powershell
 if (-not (Test-Path -LiteralPath '.env')) { Copy-Item -LiteralPath '.env.example' -Destination '.env' -ErrorAction Stop }

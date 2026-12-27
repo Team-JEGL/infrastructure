@@ -37,6 +37,22 @@ MX/SPF/DKIM/DMARC 및 발신 도메인을 확인하고 기존 설정과 복귀 �
   간주하지 않는다. docs/resource-measurement.md의 ARM 실측 공백을 해소하고
   동시 로그인 피크, DB·Kafka 보존량, 백업 공간과 두 릴리스 공존 여유를 확인한다.
 
+## 프록시가 확인하는 BFF 신원
+
+구현한 경로는 cloudflared → 루프백 HTTP 8080 → Nginx → 루프백 HTTPS 29081이다.
+Nginx는 매 연결에서 전용 CA 체인과 web-bff.internal 이름을 검증하고 SNI를 보낸다.
+검증 전에는 쿠키·CSRF·콜백 쿼리를 전송하지 않는다. 연결 거절, 평문, 다른 이름,
+미신뢰 인증서에는 502로 종료한다. 평문 대체 경로나 다른 서버 재시도는 없다.
+
+**운영 선행 조건** — BFF가 직접 TLS를 종료하고 web-bff.internal DNS SAN이 있는
+서버 인증서와 전용 개인키를 사용해야 한다. 다른 서비스와 키·와일드카드 인증서를
+공유하지 않는다. 전용 발급 범위와 키 접근 격리를 확인하고 프록시에는 공개 CA만
+/etc/nginx/web-bff-ca.pem에 읽기 전용으로 제공한다. 파일이 없으면 nginx -t가
+실패한다. 회전 시 신·구 신뢰 체인과 복귀할 인증서의 유효기간을 확인한다.
+다른 프로세스가 가로챌 수 있는 평문 TCP로 TLS 종단 뒤에 재전달하지 않는다.
+이 PR은 운영 인증서 발급·BFF 서버 TLS 설정·호스트 접근 제어를 수행하지 않는다.
+해당 조건을 입증하지 못하면 준비 표시를 두지 않고 503을 유지한다.
+
 ## 승인 후 전환 및 복귀
 
 1. 기존 터널의 루프백 HTTP 8080과 ggyaal.com Host를 보존한다. 외부 HTTPS만
@@ -50,9 +66,7 @@ MX/SPF/DKIM/DMARC 및 발신 도메인을 확인하고 기존 설정과 복귀 �
    BFF로 보낼 헤더는 허용 목록으로 제한하고 HTTPS·호스트·포트를 재설정한다.
    쿼리·쿠키·토큰 기록 없이 상태별 집계를 준비한다.
 2. 검수한 Vite dist만 /srv/web/releases/<SHA>에 두고 이전 해시 자산도 유지한다.
-   Nginx http 문맥에 별도 upstream web_bff를 정의한다. 예시는 같은 호스트의
-   전용 BFF 소켓을 쓰는 `upstream web_bff { server 127.0.0.1:29081; }`이다.
-   config/web/ggyaal.conf를 포함하고 nginx -t로 확인한다. 외부 포트를 열지 않는다.
+   Nginx http 문맥에 upstream 정의를 포함한 config/web/ggyaal.conf를 포함하고 nginx -t로 확인한다. 외부 포트를 열지 않는다.
 3. 이전 링크·설정·BFF 이미지 digest를 기록한다. 별도 후보 환경에서 실제 빌드,
    Secure/HttpOnly 쿠키, CSRF, 로그인·콜백·프로필 GET/PATCH·로그아웃과
    금지 경로를 합성 계정으로 검증한다. 실패하면 전환하지 않는다.
@@ -74,12 +88,18 @@ Kafka UI는 루프백 19080 고정이다. 예전 KAFKA_UI_PORT=8080은 무시된
 `bash scripts/web-port-check.sh`는 Docker Compose, jq, Python 3, PyYAML로
 기본 포트·내보낸 환경 변수·구형 UI 설정을 검사한다. 별도 .env나 수동 override는
 실제 적용할 Compose 조합을 config --format json으로 렌더링하고 ports 필드만
-검사한다. 8080 포함 범위, 임의 포트, host 네트워크는 허용하지 않는다.
+검사한다. 8080 또는 29081 포함 범위, 임의 포트, host 네트워크는 허용하지 않는다.
+MN56 진입점은 직접 지정과 저장된 오프셋 계산 결과를 모두 검사한다.
+예를 들어 18080 + 11001은 BFF와 충돌하므로 거부한다. 이전 충돌 state는
+stop/reset에서만 안전한 기본 포트로 모델을 읽는다. 중단은 stop을 사용한다.
+수동 Compose 실행과 다른 프로세스의 bind는 저장소 검사로 통제할 수 없다.
 관리 도구를 터널 네임스페이스에서 실행하지 않는다.
 
-고정한 Nginx 이미지가 로컬에 있을 때 `bash scripts/web-edge-check.sh`를 실행한다.
+OpenSSL과 고정한 Nginx 이미지가 로컬에 있을 때 `bash scripts/web-edge-check.sh`를 실행한다.
 외부 네트워크와 포트 공개 없이 임시 정적 파일 및 모의 upstream으로 GET 경로,
-전달 헤더, 차단 목록, 최초·중단 503, 링크 전환·복귀를 확인한다. 실제 TLS·OIDC·쓰기 동작은 별도다.
+전달 헤더, 차단 목록, 최초·중단 503, 링크 전환·복귀를 확인한다. 임시 CA로 BFF 중단,
+평문 점유, 동일 CA의 잘못된 이름, 미신뢰 CA의 동일 이름, 정상 재기동을 시험하고
+대체 서버 요청 로그에 합성 쿠키와 콜백이 없는지 검사한다. 운영 TLS·OIDC·쓰기는 별도다.
 
 ## 가입 기능을 열기 전 확인할 사항
 

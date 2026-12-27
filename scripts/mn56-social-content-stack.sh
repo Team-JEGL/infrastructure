@@ -12,7 +12,7 @@ mn56_social_content_compose() {
     user|admin) ;;
     *) echo 'Invalid MN56 Social/Content state mode.' >&2; return 2 ;;
   esac
-  export MN56_PORT_18087=$((18087 + port_offset)) MN56_PORT_18088=$((18088 + port_offset))
+  mn56_ports "$port_offset" || return
   compose+=(-f compose.mn56-social-content.yaml)
 }
 

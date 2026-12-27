@@ -73,6 +73,8 @@ fi
 
 offset=0
 if [[ -f $state/port-offset ]]; then offset=$(cat "$state/port-offset"); fi
+# Legacy states may collide. Stop/down select by project and never publish ports.
+case $action in stop|reset) offset=0 ;; esac
 mn56_ports "$offset"
 uuid=$(cat "$state/project-id")
 kafka_id=$(cat "$state/kafka-id")
@@ -146,7 +148,8 @@ check_config() {
     jq -e --arg project "$project" --argjson services "$service_count" --argjson ports "$port_count" '
       .name == $project and (.services | length == $services) and
       all(.services[]; (.image | test("@sha256:[a-f0-9]{64}$")) and
-        (all(.ports[]?; .host_ip == "127.0.0.1")) and
+        (all(.ports[]?; .host_ip == "127.0.0.1" and
+          (.published | tonumber | . > 0 and . != 8080 and . != 29081))) and
         (.privileged // false | not) and
         (.network_mode // "" | . != "host")) and
       ([.services[].ports[]?] | length == $ports) and

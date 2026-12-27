@@ -127,7 +127,20 @@ mn56_ports() {
     echo 'MN56 port offset must be an integer from 0 to 47092.' >&2
     return 2
   }
-  for port in 18025 18080 18081 18082 18083 18084 18085 18086 18333 18443; do
+  # Validate all variants before exporting anything, including Social/Content.
+  local -a bases=(18025 18080 18081 18082 18083 18084 18085 18086 18087 18088 18333 18443)
+  local candidate
+  for port in "${bases[@]}"; do
+    name=MN56_PORT_$port
+    for candidate in "${!name:-$port}" "$((port + offset))"; do
+      if [[ ! $candidate =~ ^[1-9][0-9]{0,4}$ || $candidate -gt 65535 ||
+            $candidate == 8080 || $candidate == 29081 ]]; then
+        printf '%s: reserved or invalid host port.\n' "$name" >&2
+        return 2
+      fi
+    done
+  done
+  for port in "${bases[@]}"; do
     name=MN56_PORT_$port
     printf -v "$name" '%d' "$((port + offset))"
     export "${name?}"

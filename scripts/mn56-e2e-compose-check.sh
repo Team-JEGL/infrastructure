@@ -26,6 +26,19 @@ check() {
 }
 jqe() { jq -e "$@" >/dev/null; }
 
+reject_reserved() (
+  local rc=0
+  if [[ -n ${2:-} ]]; then export "${2?}"; fi
+  mn56_ports "$1" 2>/dev/null || rc=$?
+  [[ $rc == 2 ]]
+)
+check 'direct tunnel port rejected' reject_reserved 0 MN56_PORT_18080=8080
+check 'direct BFF port rejected' reject_reserved 0 MN56_PORT_18087=29081
+for base in 18025 18080 18081 18082 18083 18084 18085 18086 18087 18088 18333 18443; do
+  check "offset collision rejected for $base" reject_reserved "$((29081 - base))"
+done
+check 'highest valid offset' mn56_ports 47092
+
 # Labels and limits every recreated Kafka must carry (guard_override_json).
 guard_labels='["jegl.boot","jegl.created","jegl.mode","jegl.owner.pid","jegl.owner.pidstart","jegl.owner.run","jegl.state","jegl.test","jegl.ttl"]'
 kafka_guarded() { # CONFIG_JSON STATE
