@@ -37,11 +37,12 @@ reject() {
 }
 expect / SPA
 expect /profile SPA
+expect "/verify?token=fake" SPA
 expect /assets/app.js JS
 for route in session auth/login 'auth/callback?code=fake&state=test' auth/logout me/profile; do
     expect "/api/v1/$route" "/api/v1/$route ggyaal.com https []"
 done
-for path in /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.env /assets/missing.js; do
+for path in /api/v1/accounts /api/v1/email-verifications /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.env /assets/missing.js; do
     reject ggyaal.com "$path"
 done
 reject invalid.example /

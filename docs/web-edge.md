@@ -58,3 +58,46 @@ MX/SPF/DKIM/DMARC 및 발신 도메인을 확인하고 기존 설정과 복귀 �
 고정한 Nginx 이미지가 로컬에 있을 때 `bash scripts/web-edge-check.sh`를 실행한다.
 외부 네트워크와 포트 공개 없이 임시 정적 파일 및 모의 upstream으로 GET 경로,
 전달 헤더, 차단 목록, 링크 전환·복귀를 확인한다. 실제 TLS·OIDC·쓰기 동작은 별도다.
+
+## 가입 기능을 열기 전 확인할 사항
+
+**도메인 차단 사유** — ggyaal.com의 502를 반환하는 기존 경로와 원본 소유자를 확인해야 한다.
+별도 Auth 호스트(후보 auth.ggyaal.com)의 DNS·인증서·원본 라우팅과 발신 도메인
+검증도 미확정이다. www는 루트 접속의 필수 조건이 아니다. 원본을 복구해도 아래
+서비스 준비가 끝나기 전에는 가입을 열 수 없다.
+
+**배포 차단 사유** — Auth 4ac214c, user-service 1fa8a97 및
+config/kafka/topic-contracts.json 기준이다. 아래 값은 등록 계획이며 권한을 부여하지 않는다.
+
+1. Auth issuer의 브라우저 진입점은 GET /oauth2/authorize, GET·POST /login,
+   필요한 경우 GET·POST /login/mfa, discovery의 end_session_endpoint
+   (/connect/logout 및 확인 폼)이다. Auth 자체 세션·CSRF와 리디렉션을 보존한다.
+   앱의 POST /api/v1/auth/logout과 OP 로그아웃은 각각 확인한다. Auth가 요구하는
+   id_token_hint와 BFF의 토큰 비노출 방식이 호환되는지 확인 전에는 통합 로그아웃을
+   보장할 수 없다. discovery·JWKS·토큰 엔드포인트는 서비스에서 접근 가능해야 한다.
+   Auth 경로를 앱 SPA로 보내거나 Auth API 전체를 공개하지 않는다.
+2. Auth의 web-bff 클라이언트 service-scopes에만 auth.account:register를 계획한다.
+   BFF 서버가 private_key_jwt로 client_credentials 토큰(aud=auth-service)을 받아
+   내부 HTTPS POST /api/v1/accounts 및 /api/v1/email-verifications에 사용한다.
+   사용자 BFF_SCOPES·브라우저·Vite 환경에는 넣지 않는다. 진행 중인 BFF의 실제 외부
+   POST 경로와 요청 규격, CSRF·요청 제한·계정 열거 방지 시험이 확정된 뒤에만
+   해당 두 경로를 별도로 허용한다. 현재 설정은 Auth 직접 호출을 차단한다.
+3. auth.account.verification-page 후보는 https://ggyaal.com/verify 이다.
+   Auth가 token 쿼리를 붙인다. 프론트 라우트 합의 후 확정하고, 직접 새로고침 시
+   SPA를 반환한다. 토큰을 메모리로 읽고 즉시 주소에서 제거한다. 외부 분석 스크립트와
+   쿼리 로깅을 금지한다. 메일 스캐너의 GET만으로 활성화하지 않고 사용자 확인 뒤
+   BFF로 POST한다. 만료·재사용·잘못된 토큰도 시험한다.
+4. svc-auth-service의 notification.email:send(aud=notification-service),
+   HTTPS notification-url 및 token-uri, 발송 outbox의 공유 32바이트 AES 키
+   (auth.account.verification-outbox-key), notification DB와 발송 공급자가 필요하다.
+   미발송 건이 남은 동안 키를 유지한다.
+5. 이메일 확인 성공 시 Auth PostgreSQL에서 활성화와 outbox 삽입을 함께 커밋한다.
+   릴레이가 auth.account.events에 auth.account.activated.v1을 발행하고
+   user-service-profile 그룹이 소비한다. 생산·소비·그룹 ACL, 별도
+   USER_PROFILE_DEAD_LETTER_TOPIC과 쓰기 ACL, user DB 마이그레이션 및
+   USER_PROFILE_SEARCH_CURSOR_SECRET을 준비한다. user-service는 inbox 이벤트 ID와
+   사용자 ID로 중복 생성을 막는다. 합성 계정으로 중복 전달 후에도 프로필 한 건,
+   BFF GET /api/v1/me/profile 성공과 소비 지연·DLT를 확인한다. 활성화 직후에는
+   프로필이 늦게 생성될 수 있어 제한적으로 다시 조회하고 가입을 재전송하지 않는다.
+6. 장애 시 신규 가입 진입을 먼저 닫고 기존 링크 유효기간 동안 검증 경로와
+   호환되는 버전을 유지한다. outbox와 Kafka 오프셋을 초기화하지 않는다.
