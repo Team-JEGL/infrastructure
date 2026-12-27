@@ -30,7 +30,19 @@ Community 입력 토픽에도 D-V3-05의 `<topic>.<consumer-group>.dlt` 패턴�
 
 ## C2 운영 토픽 준비
 
-운영 적용은 별도 승인 대상이다. 기존 테스트 스택이 `topics`를 자동 순회하므로 C2 네 토픽은 `plannedTopics`에 유지한다. 여기에 기록한 발행자·소비자는 코드 기준이며 `config`는 운영 목표값이다. `bash scripts/kafka-acl-check.sh --contracts-only`로 브로커 없이 계약과 ACL을 검사한다.
+### 운영 적용 차단 조건
+
+**현재 운영 적용 금지.** 아래 조건을 모두 충족하고 별도 운영 승인을 받기 전까지 `user.profile.events`의 compact 신규 생성·전환과 Community 운영 소비 활성화를 금지한다. 전체 ACL 적용도 Community 읽기 권한을 포함하므로 중단한다. 현재 두 소비자는 null을 무시하며 마지막 이벤트로 활성 사용자의 존재를 복원할 수 있다는 사실만으로는 탈퇴 ID의 삭제를 보장할 수 없다.
+
+- 계정 탈퇴 전파 계약에서 삭제 신호의 출처와 키, 순서, 처리 기한을 정한다. 발행자가 삭제 신호를 신뢰성 있게 발행하고 누락을 탐지·복구하며 Community와 Social이 각각 투영을 멱등 삭제해야 한다. 아래 tombstone 방식은 제안이다.
+- 지연·중복 이벤트와 과거 기록 재생 후에도 탈퇴 ID가 다시 등록되지 않는지 검증한다. 삭제 신호가 유실되거나 장기 중단으로 tombstone 보존 기간을 넘긴 경우 기존 DB에 단순 재생하지 않는다. 빈 투영을 재구축하거나 원본과 대조해 재동기화하고 두 서비스의 존재 조회 결과를 검증한 뒤에만 재개한다.
+- 기존 토픽·양쪽 투영·outbox의 잔존 데이터를 조사하고 정리 결과를 확인한다. 백업 보존과 복원 후 재정리 절차도 검증한다.
+
+**MN56 격리 검증**은 합성 ID와 전용 임시 브로커·DB·볼륨만 사용한다. [기존 격리 절차](mn56-social-content-e2e.md)를 바탕으로 Community까지 포함해 활성 ID는 남고 탈퇴 ID는 초대·관계 대상 조회에서 사라지는지 위 장애 조건마다 확인한다. 기존 Social 중복 발행 검사나 ACL CI만으로는 이를 검증할 수 없다. 격리 검증 통과만으로 운영 적용을 승인하지 않는다.
+
+### 승인 후 생성 및 확인
+
+기존 테스트 스택이 `topics`를 자동 순회하므로 C2 네 토픽은 `plannedTopics`에 유지한다. 여기에 기록한 발행자·소비자는 코드 기준이며 `config`는 운영 목표값이다. `bash scripts/kafka-acl-check.sh --contracts-only`로 브로커 없이 계약과 ACL을 검사한다.
 
 1. 운영 Compose의 `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`와 대상 브로커의 실효 설정을 확인한다. 승인된 관리 클라이언트 설정 파일 경로와 대상 주소를 사용한다. 서비스에는 생성 권한을 주지 않는다.
 2. `user.profile.events`, `community.space.events`, `community.membership.events`, `community.policy.events` 각각에 대해 아래 조회를 먼저 수행한다. 파티션 수, 복제 계수, 보존 기간과 Community 세 토픽의 정리 정책은 미결이다. 처리량·순서 보장·복구 범위와 브로커 수를 검토해 확정하기 전에는 생성하지 않는다. 테스트 스택 수치를 운영에 그대로 쓰지 않는다.

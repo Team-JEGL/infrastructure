@@ -95,6 +95,7 @@ ACL에 넣지 않은 토픽은 다음과 같습니다.
 bash scripts/kafka-acls.sh            # 적용할 ACL을 한 줄에 하나씩 출력 (비어 있는 변수는 <VAR>로 표시)
 bash scripts/kafka-acls.sh --plan     # 이름을 풀어 쓴 ACL·소비자·재처리 목록 (TSV)
 
+# 운영 차단 중. C2 조건 충족 및 별도 승인 전에는 전체 --apply 금지.
 # 아래 셋은 관리자 클라이언트 설정으로 Kafka 컨테이너 안에서 실행합니다.
 opts=(--container <kafka 컨테이너> --bootstrap kafka:29092 --command-config /etc/kafka/secrets/<관리자 클라이언트 설정>)
 bash scripts/kafka-acls.sh --apply "${opts[@]}"    # 선언한 ACL 전부 추가 (이미 있으면 그대로)
@@ -106,7 +107,9 @@ bash scripts/kafka-acls.sh --remove "${opts[@]}"   # 선언한 ACL 전부 제거
 
 ## 인가를 켜는 순서
 
-순서는 **ACL 적용 → 검사 → 인가 켜기**입니다.
+**현재 운영 전환 금지.** [C2 운영 적용 차단 조건](topic-contracts.md#운영-적용-차단-조건)을 모두 충족하고 별도 승인을 받기 전까지 아래 절차를 시작하지 않습니다. 전체 `--apply`에는 Community의 프로필 읽기 권한도 포함됩니다. 스크립트는 승인 여부를 검사하지 않습니다. 운영 프로필 토픽의 compact 전환과 Community 운영 소비 활성화도 금지합니다.
+
+승인 후 순서는 **ACL 적용 → 검사 → 인가 켜기**입니다.
 
 KRaft 브로커는 인가기(`authorizer.class.name`)가 설정되어 있어야 ACL을 저장합니다. 그래서 "ACL 먼저"는 인가기를 열린 상태(`allow.everyone.if.no.acl.found=true`)로 둔 채 ACL을 넣는다는 뜻입니다. 열린 상태에서도 ACL이 하나라도 생긴 리소스는 바로 ACL대로 제한됩니다. 그러므로 3단계는 일부만 나눠서 넣지 않고 `--apply` 한 번으로 전체를 넣습니다.
 
