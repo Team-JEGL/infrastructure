@@ -149,6 +149,7 @@ KRaft 브로커는 인가기(`authorizer.class.name`)가 설정되어 있어야 
 
 `bash scripts/kafka-acl-check.sh`(CI의 `Infrastructure checks / kafka`가 `scripts/smoke.sh` 끝에서 실행)는 네트워크 없는 일회용 SASL 브로커를 `allow.everyone.if.no.acl.found=false`로 띄우고 비밀번호를 실행마다 무작위로 만듭니다. 환경별 이름에는 검사 전용 값(`acl-check.*`)을 씁니다.
 
+- 계약의 `productionDisabledServices`에서 Community 비활성을 확인하고 기본 프로필 권한을 User의 Write·Describe와 Social의 Read·Describe 및 그룹 Read로 한정합니다. 외부 ACL·계약 파일 경로를 초기화하고 로컬 Docker 소켓만 씁니다. 운영 Compose 선언은 오프라인으로 검사합니다. 격리 브로커에서 인가 클래스, 자동 생성 비활성, PLAIN 설정을 조회하고 ACL 적용 전 Community의 프로필 읽기 거부를 확인합니다. 운영 브로커의 실효 설정은 [승인 후 별도 확인](topic-contracts.md#승인-후-생성-및-확인)합니다.
 - 모의 Docker로 기본 적용에서 Community가 제외되고 Social 읽기가 유지되는지 확인합니다. 검사 임시 디렉터리에서만 Community 권한 9개를 합칩니다. 격리 브로커에서 합친 선언은 검증에 통과하고 기본 선언으로 검증하면 누락 없이 9개 모두 `EXTRA`로 실패해야 합니다.
 - 선언 대조: 토픽 선언의 모든 생산자·소비자·그룹·DLT에 ACL이 있고, ACL의 모든 토픽이 토픽 선언에 있으며, 재처리 DLT의 원본 토픽이 양쪽에서 같은지 확인합니다.
 - `--apply` 뒤 `--verify`가 `VERIFIED`인지 확인합니다.

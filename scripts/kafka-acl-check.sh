@@ -8,12 +8,18 @@
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
+# Ignore inherited file overrides and Compose project settings, including in replay subprocesses.
+unset KAFKA_ACLS_FILE KAFKA_TOPIC_CONTRACTS COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROFILES
+unset USER_BADGE_AWARD_CONSUMER_GROUP USER_TITLE_AWARD_CONSUMER_GROUP
+unset USER_BADGE_AWARD_DEAD_LETTER_TOPIC USER_TITLE_AWARD_DEAD_LETTER_TOPIC
+export LC_ALL=C
 # Check-only values for the names that environments configure.
 export NOTIFICATION_DELIVERY_TOPIC=acl-check.notification.delivery
 export NOTIFICATION_DLT_TOPIC=acl-check.notification.dlt
 export NOTIFICATION_CONSUMER_GROUP=acl-check-notification
 export USER_PROFILE_DEAD_LETTER_TOPIC=acl-check.user-profile.dlt
 parallel=${KAFKA_ACL_CHECK_PARALLEL:-4}
+[[ $parallel =~ ^[1-9][0-9]*$ ]] || { echo "Invalid check parallelism" >&2; exit 2; }
 topic=title.award.events
 dlt=title.award.events.user-service.dlt
 if [[ $# -gt 1 || ( $# -eq 1 && $1 != --contracts-only ) ]]; then
@@ -22,7 +28,6 @@ if [[ $# -gt 1 || ( $# -eq 1 && $1 != --contracts-only ) ]]; then
 fi
 
 # Exercise the default apply path without contacting Docker. Never inherit a custom ACL file.
-unset KAFKA_ACLS_FILE
 work=$(umask 077 && mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/mock"
@@ -31,7 +36,22 @@ cat >"$work/mock/docker" <<'SH'
 printf '%s\n' "$*" >>"$ACL_CALLS"
 SH
 chmod 700 "$work/mock/docker"
+jq -e '.productionDisabledServices == ["community-service"]' config/kafka/topic-contracts.json >/dev/null ||
+  { echo "FAIL Community production disablement missing" >&2; exit 1; }
+jq -e '(.principals | has("community-service") | not)' config/kafka/acls.json >/dev/null
 default_plan=$(bash scripts/kafka-acls.sh --plan)
+# Compare resolved identities, including grants from other topic and DLT entries.
+awk -F'\t' '$1 == "ACL" && (($3 == "--topic" && $4 == "user.profile.events") ||
+  ($3 == "--group" && $4 == "social-service-profile")) {print $2, $3, $4, $5}' \
+  <<<"$default_plan" | sort >"$work/profile"
+diff -u - "$work/profile" <<'EXPECTED'
+User:social-service --group social-service-profile Read
+User:social-service --topic user.profile.events Describe
+User:social-service --topic user.profile.events Read
+User:user-service --topic user.profile.events Describe
+User:user-service --topic user.profile.events Write
+EXPECTED
+echo "PASS production Community disabled and exact default profile grants verified"
 ACL_CALLS="$work/calls" PATH="$work/mock:$PATH" bash scripts/kafka-acls.sh --apply \
   --container none --bootstrap none:0 --command-config none >/dev/null
 if grep -q 'community' "$work/calls" || grep -q 'community' <<<"$default_plan"; then
@@ -124,7 +144,18 @@ echo "PASS isolated ACLs match config/kafka/topic-contracts.json"
 
 if [[ ${1:-} == --contracts-only ]]; then exit 0; fi
 
-image=$(docker compose --env-file .env.example -f compose.yaml config --format json | jq -er '.services.kafka.image')
+# Never target a remote daemon for the disposable broker.
+unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+export DOCKER_HOST=unix:///var/run/docker.sock
+KAFKA_CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk KAFKA_CONFIG_DIR="$work/config" KAFKA_SECRET_DIR="$work/secrets" \
+  timeout 20 docker compose --env-file .env.example -f compose.production.yaml config --format json |
+  jq -e '.services.kafka.environment |
+    .KAFKA_AUTHORIZER_CLASS_NAME == "org.apache.kafka.metadata.authorizer.StandardAuthorizer" and
+    .KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND == "false" and .KAFKA_AUTO_CREATE_TOPICS_ENABLE == "false" and
+    .KAFKA_LISTENER_SECURITY_PROTOCOL_MAP == "BROKER:SASL_SSL,CONTROLLER:SSL" and
+    ((.KAFKA_SUPER_USERS // "") | contains("community-service") | not)' >/dev/null
+echo "PASS production Compose security declaration"
+image=$(timeout 20 docker compose --env-file .env.example -f compose.yaml config --format json | jq -er '.services.kafka.image')
 name="kafka-acl-check-$(cat /proc/sys/kernel/random/uuid)"
 cleanup() {
   status=$?
@@ -215,6 +246,20 @@ for t in "${topics[@]}"; do
   kafka admin kafka-topics.sh --create --topic "$t" --partitions 3 --replication-factor 1 >/dev/null
 done
 acls() { bash scripts/kafka-acls.sh "$@" --container "$name" --bootstrap localhost:9092 --command-config /tmp/admin.properties; }
+# Query the running broker. Never print the config dump (it may include JAAS settings).
+broker_config=$(kafka admin kafka-configs.sh --describe --entity-type brokers --entity-name 1 --all)
+for setting in authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer \
+    auto.create.topics.enable=false sasl.enabled.mechanisms=PLAIN; do
+  awk -v expected="$setting" '$1 == expected {found=1} END {exit !found}' <<<"$broker_config" ||
+    { echo "FAIL effective broker setting $setting" >&2; exit 1; }
+done
+unset broker_config
+# With no ACL on this resource, a denial also checks default-deny and no superuser bypass.
+denial=$(kafka community-service kafka-console-consumer.sh --topic user.profile.events \
+  --partition 0 --offset earliest --timeout-ms 10000 --max-messages 1 2>&1 || true)
+grep -Eq 'TopicAuthorizationException|[Nn]ot authorized|[Aa]uthorization failed' <<<"$denial" ||
+  { echo "FAIL Community was not explicitly denied before ACL application" >&2; exit 1; }
+echo "PASS effective broker security and pre-grant Community denial"
 acls --apply >/dev/null
 
 failures=0

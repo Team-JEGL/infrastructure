@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "purpose": "declaration-only",
+  "productionDisabledServices": ["community-service"],
   "brokerInventory": "unverified",
   "sourceRevisions": {
     "ai-team": "0ccf8d5",

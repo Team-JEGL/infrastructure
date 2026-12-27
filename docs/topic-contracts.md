@@ -32,9 +32,10 @@ Community 입력 토픽에도 D-V3-05의 `<topic>.<consumer-group>.dlt` 패턴�
 
 ### 운영 적용 차단 조건
 
-**현재 운영 적용 금지.** 아래 조건을 모두 충족하고 별도 운영 승인을 받기 전까지 `user.profile.events`의 compact 신규 생성·전환과 Community 운영 소비 활성화를 금지한다. Community 권한은 격리 검사에만 존재하며 운영 기본 ACL에서 제외한다. 현재 두 소비자는 null을 무시하며 마지막 이벤트로 활성 사용자의 존재를 복원할 수 있다는 사실만으로는 탈퇴 ID의 삭제를 보장할 수 없다.
+**현재 운영 적용 금지.** 아래 조건을 모두 충족하고 별도 운영 승인을 받기 전까지 `user.profile.events`의 compact 신규 생성·전환과 Community 운영 소비 활성화를 금지한다. `productionDisabledServices`에 선언한 `community-service`는 운영 비활성이다. 검사에서 선언 누락과 기본 ACL 편입을 거부한다. 이 선언은 서비스 실행을 제어하지 않는다. Community 권한은 격리 검사에만 존재하며 운영 기본 ACL에서 제외한다. 현재 두 소비자는 null을 무시하며 마지막 이벤트로 활성 사용자의 존재를 복원할 수 있다는 사실만으로는 탈퇴 ID의 삭제를 보장할 수 없다.
 
 - 계정 탈퇴 전파 계약에서 삭제 신호의 출처와 키, 순서, 처리 기한을 정한다. 발행자가 삭제 신호를 신뢰성 있게 발행하고 누락을 탐지·복구하며 Community와 Social이 각각 투영을 멱등 삭제해야 한다. 아래 tombstone 방식은 제안이다.
+- **삭제 실패 처리도 운영 전제조건이다.** 두 소비자는 삭제가 영속적으로 완료되기 전까지 해당 오프셋을 커밋하지 않는다. 실패한 레코드를 건너뛰거나 같은 파티션의 후속 커밋으로 실패 지점을 넘기지 않는다. 파티션 처리를 중단하고 경보 후 멱등 재시도한다. 사용자 ID·키·원문·개인정보가 포함된 헤더나 예외를 DLT에 적재하지 않는다. 진단에는 개인정보 없는 파티션·오프셋·오류 코드만 사용한다. 격리 환경에서 삭제 실패를 주입해 커밋 위치가 진행하지 않고 DLT에 개인정보가 남지 않으며 복구 후에만 커밋되는지 확인한다.
 - 지연·중복 이벤트와 과거 기록 재생 후에도 탈퇴 ID가 다시 등록되지 않는지 검증한다. 삭제 신호가 유실되거나 장기 중단으로 tombstone 보존 기간을 넘긴 경우 기존 DB에 단순 재생하지 않는다. 빈 투영을 재구축하거나 원본과 대조해 재동기화하고 두 서비스의 존재 조회 결과를 검증한 뒤에만 재개한다.
 - 기존 토픽·양쪽 투영·outbox의 잔존 데이터를 조사하고 정리 결과를 확인한다. 백업 보존과 복원 후 재정리 절차도 검증한다.
 
@@ -51,25 +52,33 @@ Community 입력 토픽에도 D-V3-05의 `<topic>.<consumer-group>.dlt` 패턴�
 
 기존 테스트 스택이 `topics`를 자동 순회하므로 C2 네 토픽은 `plannedTopics`에 유지한다. 여기에 기록한 발행자·소비자는 코드 기준이며 `config`는 운영 목표값이다. `bash scripts/kafka-acl-check.sh --contracts-only`로 브로커 없이 계약과 ACL을 검사한다.
 
-1. 운영 Compose의 `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`와 대상 브로커의 실효 설정을 확인한다. 승인된 관리 클라이언트 설정 파일 경로와 대상 주소를 사용한다. 서비스에는 생성 권한을 주지 않는다.
+1. 운영 Compose의 `KAFKA_AUTO_CREATE_TOPICS_ENABLE=false`와 대상 브로커의 실효 설정을 확인한다. 승인된 관리 클라이언트 설정 파일 경로와 대상 주소를 사용한다. 각 브로커의 실효 `authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer`, `allow.everyone.if.no.acl.found=false`, 자동 생성 비활성, BROKER SASL_SSL과 CONTROLLER SSL, 승인된 관리자 전용 `super.users` 및 주체 매핑을 확인한다. Community의 우회 권한이나 익명 접근, 설정 미확인 시 중단한다. Compose 검사만으로 외부 마운트와 런타임 설정을 입증할 수 없다. 서비스에는 생성 권한을 주지 않는다.
 2. `user.profile.events`, `community.space.events`, `community.membership.events`, `community.policy.events` 각각에 대해 아래 조회를 먼저 수행한다. 파티션 수, 복제 계수, 보존 기간과 Community 세 토픽의 정리 정책은 미결이다. 처리량·순서 보장·복구 범위와 브로커 수를 검토해 확정하기 전에는 생성하지 않는다. 테스트 스택 수치를 운영에 그대로 쓰지 않는다.
-3. 목록 조회가 성공하고 토픽이 없을 때만 승인된 값으로 생성한다. 기존 토픽은 덮어쓰지 않는다. 아래 Bash 예시는 승인된 기본 설정이 요구 사항과 일치할 때 사용한다.
+3. 목록 조회가 성공하고 토픽이 없을 때만 승인된 값으로 생성한다. 기존 토픽은 덮어쓰지 않는다. 아래 Bash 변수에는 해당 토픽별 승인값만 사용한다. 미결 항목은 기본값으로 대체하지 않는다.
 
 ```bash
 admin=(--bootstrap-server "${BOOTSTRAP:?}" --command-config "${ADMIN_CONFIG:?}")
 kafka-topics.sh "${admin[@]}" --list
 # 아래는 누락된 토픽 한 개에 대해서만 실행
-args=()
+args=(
+  --config "retention.ms=${RETENTION_MS:?}"
+  --config "segment.ms=${SEGMENT_MS:?}"
+  --config "segment.bytes=${SEGMENT_BYTES:?}"
+  --config "min.compaction.lag.ms=${MIN_COMPACTION_LAG_MS:?}"
+  --config "max.compaction.lag.ms=${MAX_COMPACTION_LAG_MS:?}"
+  --config "min.cleanable.dirty.ratio=${MIN_CLEANABLE_DIRTY_RATIO:?}"
+  --config "delete.retention.ms=${DELETE_RETENTION_MS:?}"
+)
 case "${TOPIC:?}" in
-  user.profile.events) args=(--config cleanup.policy=compact) ;;
-  community.space.events|community.membership.events|community.policy.events) ;;
+  user.profile.events) args+=(--config cleanup.policy=compact) ;;
+  community.space.events|community.membership.events|community.policy.events) args+=(--config "cleanup.policy=${COMMUNITY_CLEANUP_POLICY:?}") ;;
   *) exit 1 ;;
 esac
 kafka-topics.sh "${admin[@]}" --create --topic "$TOPIC" \
   --partitions "${PARTITIONS:?}" --replication-factor "${REPLICATION_FACTOR:?}" "${args[@]}"
 ```
 
-4. 기존·신규 토픽 모두 다음 명령으로 파티션 수, 복제 계수, 리더와 ISR, 실효 `cleanup.policy`, `retention.ms`, `delete.retention.ms`를 대조한다. 프로필은 `compact` 단독이어야 한다. 불일치하면 중단하고 별도 변경 승인을 받는다. 기존 데이터의 키와 외부 소비자도 확인한 뒤 [ACL 검증](kafka-acls.md)을 마친다. 이 절차에는 Community 운영 활성화 단계가 없다.
+4. 기존·신규 토픽 모두 다음 명령으로 파티션 수, 복제 계수, 리더와 ISR, 실효 `cleanup.policy`, `retention.ms`, `segment.ms`, `segment.bytes`, `min.compaction.lag.ms`, `max.compaction.lag.ms`, `min.cleanable.dirty.ratio`, `delete.retention.ms`를 토픽별 승인값과 대조한다. 압축 관련 항목은 압축 정책에서만 효력이 있다. 프로필은 `compact` 단독이어야 한다. 불일치하면 중단하고 별도 변경 승인을 받는다. 기존 데이터의 키와 외부 소비자도 확인한 뒤 [ACL 검증](kafka-acls.md)을 마친다. 이 절차에는 Community 운영 활성화 단계가 없다.
 
 ```bash
 kafka-topics.sh "${admin[@]}" --describe --topic "${TOPIC:?}"
