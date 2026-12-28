@@ -1171,7 +1171,8 @@ check_auth_routes() {
 limited() { # VISITOR COUNT ACCEPTED [CURL ARGS]: prints how many of COUNT requests got 429
   local visitor=$1 count=$2 accepted=$3
   shift 3
-  edge_host=auth.ggyaal.com edge 8080 "/login?n=[1-$count]" -o /dev/null -w '%{http_code} %header{retry-after}\n' "$@" >"$work/codes"
+  # curl repeats the request for each fragment and never sends it. Auth has no page for an unknown query.
+  edge_host=auth.ggyaal.com edge 8080 "/login#[1-$count]" -o /dev/null -w '%{http_code} %header{retry-after}\n' "$@" >"$work/codes"
   # Anything else, such as a failed connection, is neither accepted nor limited.
   [[ $(grep -Ecx "$accepted |429 60" "$work/codes") == "$count" ]] || { sort "$work/codes" | uniq -c >&2; return 1; }
   grep -c '^429' "$work/codes" || true
