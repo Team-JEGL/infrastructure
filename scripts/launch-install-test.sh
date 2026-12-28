@@ -195,6 +195,23 @@ run install "$work/store" "$work/release-3"
 [[ $(grep -c 'already stored, verified' "$work/out") == 4 ]]
 diff -r "$work/release-1" "$work/release-3"
 
+# A damaged probe or an incomplete release.env would only show when the containers start.
+for file in LaunchHealth.class LaunchLag.class; do
+  cp -R "$work/release-3" "$work/damaged"
+  chmod u+w "$work/damaged/$file"
+  echo damaged >>"$work/damaged/$file"
+  refuse "$file differs from release.env" verify "$work/damaged"
+  rm -f "$work/damaged/$file"
+  refuse "Could not read $work/damaged/$file" verify "$work/damaged"
+  rm -rf "$work/damaged"
+done
+for field in LAUNCH_AUTH_REVISION LAUNCH_BFF_VERSION LAUNCH_USER_SHA256; do
+  cp -R "$work/release-3" "$work/damaged"
+  sed -i "/^$field=/d" "$work/damaged/release.env"
+  refuse 'release.env has no valid' verify "$work/damaged"
+  rm -rf "$work/damaged"
+done
+
 # Damage and changed pins are reported, never repaired silently.
 sed "s/^web-bff $commit/web-bff $other/" "$work/pins-1.0.0" >"$pins"
 refuse 'commit differs from the pin' install "$work/store" "$work/failed"

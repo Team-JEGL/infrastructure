@@ -105,15 +105,21 @@ install_release() { # STORE RELEASE
 }
 
 verify_release() { # RELEASE
-  local release service name file
+  local release service name file digest number='(0|[1-9][0-9]{0,5})'
   release=$(realpath -e -- "$1")
-  for file in release.env LaunchHealth.class LaunchLag.class; do
-    [[ -s $release/$file ]] || fail "$release/$file is missing"
-  done
+  [[ -f $release/release.env ]] || fail "$release/release.env is missing"
   grep -Fxq 'LAUNCH_RELEASE_SOURCE=github-release' "$release/release.env" || fail "$release was not installed from published releases"
   value() { sed -n "s/^LAUNCH_${name}_$1=//p" "$release/release.env"; }
+  for name in HEALTH LAG; do
+    file=LaunchHealth.class
+    [[ $name == HEALTH ]] || file=LaunchLag.class
+    digest=$(sha256sum <"$release/$file") || fail "Could not read $release/$file"
+    [[ ${digest%% *} == "$(value SHA256)" ]] || fail "$release/$file differs from release.env"
+  done
   for service in "${launch_services[@]}"; do
     name=${launch_names[$service]}
+    [[ $(value REVISION) =~ ^[0-9a-f]{40}$ && $(value VERSION) =~ ^$number\.$number\.$number$ ]] ||
+      fail "$release/release.env has no valid revision and version for $service"
     pin_sha256[$service]=$(value SHA256)
     [[ ${pin_sha256[$service]} =~ ^[0-9a-f]{64}$ ]] || fail "$release/release.env has no valid digest for $service"
     check_jar "$release" "$service"
