@@ -1,0 +1,70 @@
+services:
+  postgres:
+    image: postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres.password
+      POSTGRES_INITDB_ARGS: --auth-local=peer --auth-host=scram-sha-256
+    tmpfs: [/run/pg-tls]
+    entrypoint: [bash, -ec]
+    command:
+      - |
+        install -o postgres -m 600 /run/secrets/postgres.key /run/pg-tls/server.key
+        exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/run/secrets/postgres.crt -c ssl_key_file=/run/pg-tls/server.key -c hba_file=/etc/launch/pg_hba.conf
+    secrets: [postgres.password, auth.password, user.password, notification.password, postgres.key, postgres.crt, ca.crt]
+    volumes:
+      - launch-pg:/var/lib/postgresql
+      - ./config/launch/pg_hba.conf:/etc/launch/pg_hba.conf:ro
+      - ./config/launch/init.sh:/docker-entrypoint-initdb.d/10-launch.sh:ro
+    networks: [launch-data]
+    healthcheck:
+      test: [CMD-SHELL, 'test -f "$$PGDATA/.launch-initialized" && PGSSLMODE=verify-full PGSSLROOTCERT=/run/secrets/ca.crt pg_isready -h postgres -U auth_service -d auth_db']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:8.12.2@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
+    restart: unless-stopped
+    command: [redis-server, --appendonly, "yes", --port, "0", --tls-port, "6379",
+              --tls-cert-file, /run/secrets/redis.crt, --tls-key-file, /run/secrets/redis.key,
+              --tls-ca-cert-file, /run/secrets/ca.crt, --tls-auth-clients, "no",
+              --aclfile, /run/secrets/redis.acl]
+    secrets: [redis.acl, redis.key, redis.crt, ca.crt]
+    volumes: [launch-redis:/data]
+    networks: [launch-data]
+    healthcheck:
+      test: [CMD-SHELL, 'redis-cli -h redis --tls --cacert /run/secrets/ca.crt --raw ping | grep -Fqx "NOAUTH Authentication required."']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  launch-pg:
+  launch-redis:
+
+networks:
+  launch-data:
+    internal: true
+
+secrets:
+  postgres.password:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/postgres.password"
+  auth.password:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/auth.password"
+  user.password:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/user.password"
+  notification.password:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/notification.password"
+  postgres.key:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/postgres.key"
+  postgres.crt:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/postgres.crt"
+  ca.crt:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/ca.crt"
+  redis.key:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/redis.key"
+  redis.crt:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/redis.crt"
+  redis.acl:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/redis.acl"
