@@ -31,7 +31,7 @@ stdin=''
 if [[ $1 == -i ]]; then stdin=$(cat); shift; fi
 tool=${2##*/}
 shift 2
-partition='' group='' user='' dry_run=''
+partition='' group='' user='' dry_run='' to='' from_file=''
 while (( $# )); do
   case $1 in
     --group) group=$2 ;;
@@ -40,6 +40,7 @@ while (( $# )); do
     --partition) partition=$2 ;;
     --topic) topic=$2 ;;
     --to-offset) to=$2 ;;
+    --from-file) from_file=1 ;;
     --time) time=$2 ;;
   esac
   shift
@@ -68,8 +69,21 @@ case $tool in
     fi
     exit ;;
   kafka-consumer-groups.sh)
-    if [[ -n ${to:-} ]]; then
-      echo "$topic $to" >>"$MOCK/committed"
+    if [[ -n $to$from_file ]]; then
+      if [[ -n $to ]]; then stdin=${topic/:/,},$to; fi # one partition per call, as before --from-file
+      if [[ -e $MOCK/commit-error ]]; then printf '\nError: %s\n' "$(<"$MOCK/commit-error")"; exit; fi
+      printf '\n%-15s %-15s %-10s %s' GROUP TOPIC PARTITION NEW-OFFSET
+      while IFS=, read -r topic n offset; do
+        if [[ -e $MOCK/commit-skip && $n == "$(<"$MOCK/commit-skip")" ]]; then continue; fi
+        if [[ -e $MOCK/commit-lower ]]; then offset=0; fi
+        echo "$topic:$n $offset" >>"$MOCK/committed"
+        printf '\n%-15s %-15s %-10s %s' "$group" "$topic" "$n" "$offset"
+      done <<<"$stdin"
+      echo
+      if [[ -e $MOCK/commit-status ]]; then
+        if [[ $(<"$MOCK/commit-status") == hang ]]; then exec sleep 20; fi
+        exit "$(<"$MOCK/commit-status")"
+      fi
     elif [[ -n $dry_run ]]; then
       if [[ -e $MOCK/described ]]; then cat "$MOCK/described"; exit; fi
       printf '\n%-15s %-15s %-10s %s' GROUP TOPIC PARTITION NEW-OFFSET
@@ -231,6 +245,25 @@ check 'a group with offsets of another DLT only starts at the earliest offset' 6
 group 0 "$columns"$'\n'"ops-dlt-replay $dlt 2 3 3 0 - - -"; replay >"$work/log" 2>&1 || true
 check 'committed offsets are kept' 1 "$(grep -c ' pending=3 ' "$work/log" || true)"
 
+# Recording the offsets: the records are out, so a failure must say that they may be sent again.
+not_recorded() { # LABEL
+  local out status=0 got
+  out=$(replay --execute 2>&1) || status=$?
+  got="$(if (( status )); then echo failed; else echo succeeded; fi), sent $(sent)"
+  if grep -q '^REPLAYED' <<<"$out"; then got+=', REPLAYED'; fi
+  if grep -q '^6 records were already sent to title.award.events and may be sent again' <<<"$out"; then got+=', warned'; fi
+  check "$1" 'failed, sent 6, warned' "$got"
+}
+pending; echo 'Executing consumer group command failed due to TimeoutException' >"$MOCK/commit-error"
+not_recorded 'recording fails with client status 0'
+pending; echo 2 >"$MOCK/commit-skip"; not_recorded 'only some partitions are recorded'
+pending; : >"$MOCK/commit-lower"; not_recorded 'other offsets are recorded'
+for status in 124 137 hang; do
+  pending; echo $status >"$MOCK/commit-status"; not_recorded "every offset printed, then $status"
+done
+pending; out=$(replay --execute 2>&1) || true
+check 'recorded offsets complete the replay' 1 "$(grep -c '^REPLAYED .* records=6 ' <<<"$out" || true)"
+
 # The write and read checks of kafka-acl-check.sh itself, against a broker that enforces the declaration.
 # A check that is lost before or in a job list must fail the run, whatever the rest of it reports.
 export LC_ALL=C KAFKA_ACLS_FILE=$PWD/config/kafka/acls.json
@@ -241,6 +274,27 @@ export NOTIFICATION_CONSUMER_GROUP=mock-notification USER_PROFILE_DEAD_LETTER_TO
   sed -n '/^echo "CASE write permissions/,/^echo "CASE dry run/p' "$check_script" | sed '$d'
 } >"$work/section"
 full_plan=$(bash scripts/kafka-acls.sh --plan)
+# Several kafka-acls.sh calls at a time make the same calls as one at a time, and a failed one is noticed.
+mkdir "$work/acls-bin"
+cat >"$work/acls-bin/docker" <<'MOCKED'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$ACL_CALLS"
+sleep 0.05
+if [[ $* == *"${ACL_FAIL:-no such call}"* ]]; then exit 1; fi
+MOCKED
+chmod 700 "$work/acls-bin/docker"
+apply_acls() { # MODE PARALLEL CALLS_FILE
+  ACL_CALLS=$3 KAFKA_ACLS_PARALLEL=$2 PATH=$work/acls-bin:$PATH bash scripts/kafka-acls.sh "$1" \
+    --container none --bootstrap none:0 --command-config none
+}
+for mode in --apply --remove; do
+  judged pass "$mode one at a time" apply_acls $mode 1 "$work/calls$mode-1"
+  judged pass "$mode four at a time" apply_acls $mode 4 "$work/calls$mode-4"
+  check "$mode makes the same calls" same "$(cmp -s <(sort "$work/calls$mode-1") <(sort "$work/calls$mode-4") && echo same || echo different)"
+  export ACL_FAIL=User:content-service
+  judged fail "$mode with a failed call, four at a time" apply_acls $mode 4 "$work/calls"
+  unset ACL_FAIL
+done
 eval "original_$(declare -f run_parallel)"
 # shellcheck disable=SC2030,SC2031,SC2317,SC2329 # The subshell keeps its own work; the section calls the functions.
 acl_checks() ( # DROP: "" or acl|consumer (a row of the plan) or write|read (a denied check of the job list)

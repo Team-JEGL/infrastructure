@@ -258,7 +258,8 @@ if (( failures )) || grep -vqx 0 "$work"/done/*; then
   echo 'FAIL topics were not created' >&2
   exit 1
 fi
-acls() { bash scripts/kafka-acls.sh "$@" --container "$name" --bootstrap localhost:9092 --command-config /tmp/admin.properties; }
+# Nothing else runs while ACLs are applied or removed, so those calls may use every slot.
+acls() { KAFKA_ACLS_PARALLEL=$parallel bash scripts/kafka-acls.sh "$@" --container "$name" --bootstrap localhost:9092 --command-config /tmp/admin.properties; }
 # Query the running broker. Never print the config dump (it may include JAAS settings).
 broker_config=$(kafka admin kafka-configs.sh --describe --entity-type brokers --entity-name 1 --all)
 for setting in authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer \
@@ -433,11 +434,14 @@ all_declared_ran replay "$work/ran-replay"
 
 other="$(uuid)"$'\t''{"type":"denied"}'
 
-# The two groups of checks below run at the same time, one command each. They share no topic and no
-# consumer group, so neither can move an offset the other compares:
-#   DLT replay: title.award.events, its User DLT, group ops-dlt-replay
-#   activity:   activity.record.events, content.catalog.events, challenge.participation.events,
-#               groups activity-content-reference and social-service-profile
+# The groups of checks below run at the same time, each with one client at a time, so together they use
+# at most as many slots as there are groups. They share no topic, so none can move an offset another
+# compares. The three replay groups share the consumer group ops-dlt-replay, whose offsets are per topic.
+#   dlt_replay_checks:   title.award.events and its User DLT
+#   send_failure_checks: badge.award.events and its User DLT
+#   null_value_checks:   reward.level.events and its User DLT
+#   activity_checks:     activity.record.events, content.catalog.events, challenge.participation.events,
+#                        groups activity-content-reference and social-service-profile
 # Each runs in its own subshell with its own failure count and returns non-zero on any failure.
 dlt_replay_checks() {
   failures=0
@@ -503,8 +507,14 @@ dlt_replay_checks() {
   else
     fail 'replay by another service principal was not refused'
   fi
-
+  (( failures == 0 ))
+}
+send_failure_checks() {
+  failures=0
+  local topic=badge.award.events dlt=badge.award.events.user-service.dlt waiting
   echo 'CASE replay send failures leave the DLT offsets uncommitted'
+  # The write checks left records in this DLT; one more is written below.
+  waiting=$(($(wc -l <"$work/records/$dlt") + 1))
   pending() { # number of records the replay group still has to send
     local listed
     listed=$(replay) || return
@@ -521,8 +531,8 @@ dlt_replay_checks() {
   chmod 700 "$work/shim/docker"
   before=$(total "$topic")
   if PATH="$work/shim:$PATH" refused 'Producer exit status 1[.]' replay --execute &&
-    (( $(total "$topic") == before )) && [[ $(pending) == 1 ]]; then
-    pass 'producer exit status 1 without output fails the replay and keeps the record pending'
+    (( $(total "$topic") == before )) && [[ $(pending) == "$waiting" ]]; then
+    pass 'producer exit status 1 without output fails the replay and keeps the records pending'
   else
     fail 'producer exit status was ignored'
   fi
@@ -533,18 +543,22 @@ dlt_replay_checks() {
   done
   if refused 'TopicAuthorizationException' bash scripts/kafka-dlt-replay.sh --container "$name" \
     --bootstrap localhost:9092 --command-config /tmp/replay-no-write.properties --dlt "$dlt" --execute &&
-    (( $(total "$topic") == before )) && [[ $(pending) == 1 ]]; then
-    pass 'refused send fails the replay and keeps the record pending'
+    (( $(total "$topic") == before )) && [[ $(pending) == "$waiting" ]]; then
+    pass 'refused send fails the replay and keeps the records pending'
   else
     fail 'refused send was not reported as a failure'
   fi
-  if out=$(replay --execute) && grep -q 'records=1 ' <<<"$out" && (( $(total "$topic") == before + 1 )) &&
+  if out=$(replay --execute) && grep -q " records=$waiting " <<<"$out" && (( $(total "$topic") == before + waiting )) &&
     [[ $(pending) == 0 ]]; then
-    pass 'the pending record is sent once the cause is fixed'
+    pass 'the pending records are sent once the cause is fixed'
   else
     fail "retry after failure: ${out:-}"
   fi
-
+  (( failures == 0 ))
+}
+null_value_checks() {
+  failures=0
+  local topic=reward.level.events dlt=reward.level.events.user-service.dlt
   echo 'CASE null values are refused'
   marker="MARKER-$(uuid)"
   printf '%s\t%s\n' "$(uuid)" "$marker" |
@@ -582,13 +596,19 @@ activity_checks() {
   expect_read deny activity-service content.catalog.events social-service-profile GroupAuthorizationException
   (( failures == 0 ))
 }
+check_groups=(dlt_replay_checks send_failure_checks null_value_checks activity_checks)
 declare -A check_pids=()
-for checks in dlt_replay_checks activity_checks; do
-  "$checks" >"$work/$checks.log" 2>&1 &
+for checks in "${check_groups[@]}"; do
+  while (( $(jobs -rp | wc -l) >= parallel )); do sleep 0.2; done
+  {
+    SECONDS=0
+    trap 'echo "TIME $SECONDS s"' EXIT
+    "$checks"
+  } >"$work/$checks.log" 2>&1 &
   check_pids[$checks]=$!
 done
-# Wait for both before the ACL verification and rollback below, whatever the first one returns.
-for checks in dlt_replay_checks activity_checks; do
+# Wait for all of them before the ACL verification and rollback below, whatever the first one returns.
+for checks in "${check_groups[@]}"; do
   status=0
   wait "${check_pids[$checks]}" || status=$?
   printf 'LOG %s\n' "$checks"

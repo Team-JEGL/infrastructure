@@ -12,11 +12,14 @@
 # exists inside that container. Adding an existing ACL or removing a missing one is a no-op.
 # Names declared with {"env": VAR} are read from the environment; all of them must be set
 # for --plan, --apply, --remove and --verify, so the declaration is always handled as a whole.
+# KAFKA_ACLS_PARALLEL (default 1) is the number of kafka-acls.sh calls --apply and --remove run at a time.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 acls_file=${KAFKA_ACLS_FILE:-$root/config/kafka/acls.json}
 mode=print container='' bootstrap='' command_config=''
-usage() { sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+parallel=${KAFKA_ACLS_PARALLEL:-1}
+[[ $parallel =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid KAFKA_ACLS_PARALLEL' >&2; exit 2; }
+usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 while (( $# )); do
   case $1 in
     --plan) mode=plan; shift ;;
@@ -119,8 +122,9 @@ case $mode in
     batches=$(awk -F'\t' '$1 == "ACL" { ops[$2 "\t" $3 "\t" $4] = ops[$2 "\t" $3 "\t" $4] "," $5 }
       END { for (k in ops) { split(k, f, "\t"); b[f[1] "\t" f[2] "\t" substr(ops[k], 2)] = b[f[1] "\t" f[2] "\t" substr(ops[k], 2)] " " f[3] }
             for (k in b) print k "\t" substr(b[k], 2) }' <<<"$plan" | sort)
-    while IFS=$'\t' read -r principal flag operations names; do
-      args=()
+    run_batch() { # PRINCIPAL FLAG OPERATIONS NAMES
+      local principal=$1 flag=$2 operations=$3 names=$4 op resource
+      local -a args=() ops resources
       IFS=, read -ra ops <<<"$operations"
       for op in "${ops[@]}"; do args+=(--operation "$op"); done
       read -ra resources <<<"$names"
@@ -133,7 +137,20 @@ case $mode in
       for resource in "${resources[@]}"; do
         printf '%s %s %s %s %s\n' "${mode^^}D" "$principal" "${operations}" "${flag#--}" "$resource"
       done
+    }
+    pids=()
+    while IFS=$'\t' read -r principal flag operations names; do
+      if (( parallel == 1 )); then
+        run_batch "$principal" "$flag" "$operations" "$names"
+        continue
+      fi
+      while (( $(jobs -rp | wc -l) >= parallel )); do sleep 0.1; done
+      run_batch "$principal" "$flag" "$operations" "$names" &
+      pids+=($!)
     done <<<"$batches"
+    failed=0
+    for pid in "${pids[@]}"; do wait "$pid" || failed=$((failed + 1)); done
+    (( failed == 0 )) || { printf -- '--%s: %s kafka-acls.sh calls failed.\n' "$mode" "$failed" >&2; exit 1; }
     ;;
   verify)
     export LC_ALL=C # one collation for sort and comm

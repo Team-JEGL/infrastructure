@@ -43,17 +43,19 @@ source_topic=$(jq -er --arg dlt "$dlt" '
 ' "$contracts")
 [[ $source_topic != "$dlt" ]] || { echo 'DLT and source topic must differ.' >&2; exit 1; }
 
-kafka() { # TOOL ARGS...: run a Kafka CLI inside the container with the client configuration
+config=()
+[[ -z $command_config ]] || config=(--command-config "$command_config")
+# TOOL ARGS...: run a Kafka CLI inside the container with the client configuration. Only kafka_stdin
+# passes stdin on; any other client would take the lines of the loop that calls it.
+kafka() {
   local tool=$1
   shift
-  local -a config=()
-  [[ -z $command_config ]] || config=(--command-config "$command_config")
-  # Only the producer reads stdin. Any other client would take the lines of the loop that calls it.
-  if [[ $tool == kafka-console-producer.sh ]]; then
-    timeout 90 docker exec -i "$container" "/opt/kafka/bin/$tool" --bootstrap-server "$bootstrap" "${config[@]}" "$@"
-  else
-    timeout 90 docker exec "$container" "/opt/kafka/bin/$tool" --bootstrap-server "$bootstrap" "${config[@]}" "$@" </dev/null
-  fi
+  timeout 90 docker exec "$container" "/opt/kafka/bin/$tool" --bootstrap-server "$bootstrap" "${config[@]}" "$@" </dev/null
+}
+kafka_stdin() {
+  local tool=$1
+  shift
+  timeout 90 docker exec -i "$container" "/opt/kafka/bin/$tool" --bootstrap-server "$bootstrap" "${config[@]}" "$@"
 }
 
 work=$(umask 077 && mktemp -d)
@@ -66,6 +68,12 @@ nothing_sent() { # REASON [FILE...]: show the client output and stop
   (( $# == 0 )) || cat -- "$@" >&2
   printf '%s; nothing was sent.\n' "$reason" >&2
   exit 1
+}
+reset_offsets_of() { # FILE: topic:partition:offset lines of the table that --reset-offsets prints; any other line fails
+  awk -v g="$group" 'NF == 0 { next }
+    !header && $0 ~ /^GROUP +TOPIC +PARTITION +NEW-OFFSET *$/ { header = 1; next }
+    header && NF == 4 && $1 == g { print $2 ":" $3 ":" $4; next }
+    { exit 1 }' "$1"
 }
 partitions_of() { # LABEL FILE: sorted partitions of topic:partition:offset lines, each of $dlt and listed once
   awk -F: -v label="$1" -v t="$dlt" '
@@ -86,10 +94,7 @@ kafka kafka-get-offsets.sh --topic "$dlt" --time -1 >"$work/latest"
 kafka kafka-consumer-groups.sh --reset-offsets --group "$group" --topic "$dlt" --to-latest --dry-run \
   >"$work/described" 2>"$work/described.err" ||
   nothing_sent "Reading the partitions of $dlt: $(end_reason $?)" "$work/described" "$work/described.err"
-awk -v g="$group" 'NF == 0 { next }
-  !header && $0 ~ /^GROUP +TOPIC +PARTITION +NEW-OFFSET *$/ { header = 1; next }
-  header && NF == 4 && $1 == g { print $2 ":" $3 ":" $4; next }
-  { exit 1 }' "$work/described" >"$work/topic" ||
+reset_offsets_of "$work/described" >"$work/topic" ||
   nothing_sent "The broker did not describe $dlt" "$work/described" "$work/described.err"
 for list in earliest latest topic; do
   partitions_of "$list offsets" "$work/$list" >"$work/$list.partitions" || nothing_sent "Bad partition list for $dlt"
@@ -171,7 +176,7 @@ if [[ $execute != true ]]; then
   exit 0
 fi
 if (( total > 0 )); then
-  kafka kafka-console-producer.sh --topic "$source_topic" \
+  kafka_stdin kafka-console-producer.sh --topic "$source_topic" \
     --reader-property parse.key=true --reader-property key.separator=$'\t' \
     --producer-property acks=all --producer-property max.block.ms=15000 \
     --producer-property delivery.timeout.ms=30000 --producer-property request.timeout.ms=15000 \
@@ -184,9 +189,19 @@ if (( total > 0 )); then
     exit 1
   fi
 fi
-# Record progress only after every record was acknowledged.
-for partition in "${!end[@]}"; do
-  kafka kafka-consumer-groups.sh --reset-offsets --group "$group" --topic "$dlt:$partition" \
-    --to-offset "${end[$partition]}" --execute >/dev/null
-done
+# Record progress only after every record was acknowledged: one call for all partitions. The tool prints
+# the offsets after the broker accepted them. It also exits 0 after an error, which it prints as
+# "Error: ...", so the run counts only if the client succeeded and printed exactly the wanted offsets.
+sort "$work/latest" >"$work/wanted"
+status=0
+tr : , <"$work/wanted" | kafka_stdin kafka-consumer-groups.sh --reset-offsets --group "$group" \
+  --from-file /dev/stdin --execute >"$work/commit" 2>"$work/commit.err" || status=$?
+if (( status != 0 )) || grep -q '^Error:' "$work/commit" ||
+  ! reset_offsets_of "$work/commit" >"$work/recorded" || ! sort "$work/recorded" | cmp -s - "$work/wanted"; then
+  cat "$work/commit" "$work/commit.err" >&2
+  printf 'Recording the offsets of group %s failed: %s; wanted %s.\n' \
+    "$group" "$(end_reason "$status")" "$(paste -sd' ' "$work/wanted")" >&2
+  printf '%s records were already sent to %s and may be sent again by the next run.\n' "$total" "$source_topic" >&2
+  exit 1
+fi
 printf 'REPLAYED %s -> %s records=%s group=%s\n' "$dlt" "$source_topic" "$total" "$group"
