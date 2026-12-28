@@ -14,16 +14,26 @@ for assignment in MN56_PORT_18086=8080 MN56_PORT_18087=29081 MAILPIT_HTTP_PORT=2
   fi
 done
 umask 077
-fixtures=$(mktemp -d)
-trap 'rm -rf -- "$fixtures"' EXIT
+tmp=$(mktemp -d)
+fixtures=$tmp/.ai/worktree
+trap 'rm -rf -- "$tmp"' EXIT
 # Exercise both checks on disposable copies. No service is ever started.
-mkdir "$fixtures/scripts"
+mkdir -p "$fixtures/scripts"
 cp scripts/{resource-stack,web-port-check}.sh "$fixtures/scripts/"
 cp .env.example compose{,.local}.yaml "$fixtures/"
 printf 'services:\n  probe:\n    image: scratch\n    network_mode: host\n' >"$fixtures/compose.bad.yaml"
 if bash "$fixtures/scripts/web-port-check.sh" >"$fixtures/result" 2>&1; then exit 1; fi
 grep -q 'host or unreviewed network mode' "$fixtures/result"
+for hidden in .git .ai; do
+  mkdir -p "$fixtures/$hidden/worktrees"
+  cp "$fixtures/compose.bad.yaml" "$fixtures/$hidden/worktrees/"
+done
 rm "$fixtures/compose.bad.yaml"
+bash "$fixtures/scripts/web-port-check.sh"
+# Simulate a scan matching nothing while keeping Compose rendering intact.
+sed 's/in compose_candidates():/in ():/' "$fixtures/scripts/web-port-check.sh" >"$fixtures/scripts/empty.sh"
+if bash "$fixtures/scripts/empty.sh" >"$fixtures/result" 2>&1; then exit 1; fi
+grep -q 'no Compose files inspected' "$fixtures/result"
 mkdir "$fixtures/nested"
 deny_compose() {
   printf '%s\n' "$2" >"$fixtures/$1"
@@ -177,9 +187,14 @@ header() {
     tr -d '\r' </tmp/headers | grep -Fix "$1" >/dev/null || { echo "Missing $1"; exit 1; }
 }
 security_headers() {
+    header 'Cache-Control: no-store'
+    header "Referrer-Policy: ${1:-strict-origin}"
     header "Content-Security-Policy: frame-ancestors 'none'"
     header 'X-Content-Type-Options: nosniff'
 }
+for bad in '/a%2fb' '/a;b' '/a//b'; do
+    [ "$(probe "$bad")" = 400 ]
+done
 # URL fragments are stripped by curl unless the raw request target is supplied.
 [ "$(probe / --request-target '/api/v1/session#x')" = 400 ]
 for bad in '/api//v1/session' '/api/v1/%73ession' '/x/../api/v1/session' \
@@ -190,6 +205,10 @@ for bad in '/api//v1/session' '/api/v1/%73ession' '/x/../api/v1/session' \
     case "$(probe "$bad")" in 400|404) ;; *) echo "Unexpected route: $bad"; exit 1 ;; esac
 done
 [ ! -s /tmp/requests ]
+for method in SYNTHETIC-METHOD-MARKER "$(printf '%0512d' 0 | tr 0 Z)"; do
+    [ "$(probe /assets/app.js -X "$method")" = 405 ]
+    tail -n 1 /var/log/nginx/web-edge.log | grep -Eq '^405 - - [0-9.]+ other asset$'
+done
 # Check before mock restarts truncate the request log. The sentinel never goes to stdout.
 marker=synthetic-verification-sentinel
 verify_url="https://ggyaal.com/verify?token=$marker"
@@ -227,10 +246,9 @@ check_privacy
 for page in / /profile '/verify?token=fake' '/verify-email?token=fake'; do
     [ "$(probe "$page")" = 200 ]
     header 'Content-Type: text/html'
-    security_headers
     case "$page" in
-        /verify*) header 'Referrer-Policy: no-referrer' ;;
-        *) header 'Referrer-Policy: strict-origin' ;;
+        /verify*) security_headers no-referrer ;;
+        *) security_headers ;;
     esac
 done
 [ "$(probe /assets/app.js)" = 200 ]
@@ -269,7 +287,7 @@ blocked_bff() {
 }
 blocked_bff
 [ "$(probe /api/v1/session -H "Referer: $verify_url")" = 502 ]
-security_headers
+security_headers no-referrer
 check_privacy
 echo 'Verification link and downstream Referer/log checks OK'
 for occupant in plain other untrusted; do

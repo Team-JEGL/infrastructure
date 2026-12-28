@@ -24,9 +24,17 @@ class ComposeLoader(yaml.SafeLoader):
 ComposeLoader.add_constructor("!reset", ComposeLoader.construct_sequence)
 
 # Inspect every service, including inactive profiles and standalone overrides.
-for path in Path(".").rglob("*"):
+def compose_candidates():
+    for root, dirs, files in os.walk("."):
+        dirs[:] = [name for name in dirs if name not in (".git", ".ai")]
+        for name in files:
+            yield Path(root, name)
+
+checked = 0
+for path in compose_candidates():
     if not re.fullmatch(r"(?:docker-)?compose.*[.]ya?ml", path.name, re.I) or not path.is_file():
         continue
+    checked += 1
     config = yaml.load(path.read_text(), Loader=ComposeLoader)
     if "include" in config:
         raise SystemExit(f"{path}: include is unsupported")
@@ -43,5 +51,7 @@ for path in Path(".").rglob("*"):
             for port in ([default, os.getenv(name)] if name else [raw]):
                 if port and (not port.isdecimal() or not 1 <= int(port) <= 65535 or int(port) in (8080, 29081)):
                     raise SystemExit(f"{path}: {service}: reserved or invalid host port")
+if not checked:
+    raise SystemExit("no Compose files inspected")
 print("web port defaults OK")
 PY

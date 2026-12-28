@@ -215,7 +215,15 @@ config/kafka/topic-contracts.json 기준이다. 아래 값은 등록 계획이�
 `/var/log/nginx/web-edge.log`에 응답 상태, upstream 상태, upstream 연결 시간(초),
 전체 요청 시간(초), HTTP 메서드, 고정 분류(page, asset, api, verification)만
 순서대로 기록한다. 분류는 요청 경로 기준이며 실제 라우팅 성공을 뜻하지 않는다.
+메서드는 GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS만 그대로 남기고 나머지는
+`other`로 기록한다. 사이트 선택 전에 기본 서버가 처리하는 414와 일부 400은
+접근 로그에 남지 않는다.
 원본 URI, 쿼리, Referer, 쿠키는 기록하지 않는다. upstream 값이 없으면 `-`로 표시된다.
+
+최초 설정 검사(`nginx -t`)와 기동 전에 로그 파일이 없는지 확인하고
+`install -m 0640 -o "$LOG_OWNER" -g "$LOG_GROUP" /dev/null /var/log/nginx/web-edge.log`로
+미리 만든다. 소유자와 그룹은 호스트의 Nginx 로그 기준을 따른다. 기존 파일에는
+내용을 지우는 위 명령을 실행하지 않고 `chmod 0640`으로 권한만 조정한다.
 
 공개 전 호스트의 logrotate에 이 파일이 한 번만 포함되도록 확인한다. 매일 순환하고
 7개를 보관하며 지연 압축한다. 새 파일은 0640으로 만들고 기존 소유자와 그룹을 유지한다.
