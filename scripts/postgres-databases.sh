@@ -73,3 +73,13 @@ postgres_load_databases() {
   # shellcheck disable=SC2034
   POSTGRES_DATABASES=("${POSTGRES_LEGACY_DATABASES[@]}" "${POSTGRES_PROVISION_DATABASES[@]}")
 }
+
+# Launch backups use a closed inventory, independent of later provisioning.
+postgres_load_backup_inventory() {
+  if [[ $1 == launch ]]; then
+    # shellcheck disable=SC2034
+    POSTGRES_DATABASES=(auth_db user_db notification_db)
+  else
+    postgres_load_databases
+  fi
+}
