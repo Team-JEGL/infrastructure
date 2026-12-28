@@ -3,8 +3,8 @@
   "purpose": "Launch only. No DLT replay grants.",
   "sourceRevisions": {
     "auth-service": "056fffa",
-    "user-service": "1fa8a97",
-    "notification-service": "06be1fb",
+    "user-service": "ad302ff",
+    "notification-service": "c7a04c7",
     "web-bff": "05410a5"
   },
   "principals": {

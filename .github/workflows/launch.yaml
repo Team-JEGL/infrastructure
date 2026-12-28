@@ -1,0 +1,97 @@
+name: Launch services
+on:
+  pull_request:
+    paths: &paths
+      - '.github/workflows/launch.yaml'
+      - 'compose.launch*.yaml'
+      - 'compose.production.yaml'
+      - 'config/launch/**'
+      - 'scripts/launch-*'
+      - 'scripts/kafka-acls.sh'
+      - 'scripts/resource-build.sh'
+      - 'scripts/backend-smoke-e2e.sh'
+      - 'scripts/mn56-backchannel-e2e.sh'
+      - 'scripts/mn56-social-content-e2e.sh'
+      - 'scripts/mn56-client-assertion.java'
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: launch-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint
+        run: shellcheck -x scripts/launch-*.sh config/launch/*.sh
+      - name: Check the launch configuration
+        run: bash scripts/launch-check.sh static
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        service: [auth-service, user-service, notification-service, web-bff]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork }}
+      - name: Build the pinned revision
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          grep -P "^$SERVICE\s" scripts/launch-revisions.tsv >"$RUNNER_TEMP/revision.tsv"
+          bash scripts/resource-build.sh "$RUNNER_TEMP/jars" "$RUNNER_TEMP/revision.tsv"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: launch-jar-${{ matrix.service }}
+          path: ${{ runner.temp }}/jars/*.jar
+          if-no-files-found: error
+          retention-days: 3
+
+  check:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [flow, tls, restart]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: launch-jar-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release
+      - name: Pin the release
+        run: bash scripts/launch-release.sh "$RUNNER_TEMP/release"
+      - name: Check ${{ matrix.mode }}
+        env:
+          MODE: ${{ matrix.mode }}
+        run: bash scripts/launch-check.sh "$MODE" "$RUNNER_TEMP/release"
