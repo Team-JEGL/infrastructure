@@ -232,7 +232,9 @@ networks:
   relay-link:
     internal: true
     ipam:
-      config: [{subnet: "${LAUNCH_RELAY_PREFIX:-172.29.254}.0/29"}]
+      config:
+        - subnet: "${LAUNCH_RELAY_PREFIX:-172.29.254}.0/29"
+          ip_range: "${LAUNCH_RELAY_PREFIX:-172.29.254}.4/30"
   # Outbound HTTPS to the mail provider. Attach mail-relay only.
   launch-mail:
   launch-kafka:

@@ -7,4 +7,4 @@ networks:
 services:
   kafka:
     volumes:
-      - "${LAUNCH_RELEASE_DIR:?Set LAUNCH_RELEASE_DIR}/LaunchLag.class:/opt/launch/LaunchLag.class:ro"
+      - "${LAUNCH_MONITOR_DIR:?Set LAUNCH_MONITOR_DIR}:/opt/launch:ro"

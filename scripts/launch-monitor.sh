@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: launch-monitor.sh POSTGRES_CONTAINER KAFKA_CONTAINER ADMIN_PROPERTIES_IN_BROKER
 # 0 healthy, 1 threshold exceeded, 2 unavailable. Only aggregate metrics on stdout.
-set -euo pipefail
+set -Eeuo pipefail
 trap 'echo "Launch monitor unavailable" >&2; exit 2' ERR
 pg=${1:?postgres container} broker=${2:?kafka container} admin=${3:?admin properties}
 max_count=${MAX_PENDING:-100} max_age=${MAX_AGE_SECONDS:-120} window=${DLT_WINDOW_SECONDS:-300}
@@ -14,14 +14,29 @@ report() {
   local metric=$1 count=$2 age=$3 recent=$4
   [[ $metric =~ ^[a-z._-]+$ && $count =~ ^[0-9]+$ && $age =~ ^[0-9]+$ && $recent =~ ^[0-9]+$ ]] || exit 2
   printf '%s count=%s oldest_seconds=%s recent_dlt=%s\n' "$metric" "$count" "$age" "$recent"
-  if (( count > max_count || age > max_age || recent > 0 )); then status=1; fi
+  if [[ $metric == dlt.* ]]; then
+    if (( recent > 0 )); then status=1; fi
+  elif (( count > max_count || age > max_age )); then
+    status=1
+  fi
 }
 queue() {
-  local row count age
+  local row count age recent pending pending_age extra=''
+  if [[ $2 == delivery_inbox ]]; then
+    extra=", count(*) FILTER (WHERE state='FAILED' AND updated_at >= now()-interval '$window seconds'),
+      count(*) FILTER (WHERE state<>'FAILED'),
+      greatest(0, floor(extract(epoch from now()-(min(created_at) FILTER (WHERE state<>'FAILED')))))::bigint"
+  fi
   row=$(timeout 15 docker exec --user postgres -e PGOPTIONS=-cdefault_transaction_read_only=on "$pg" \
     psql -XqAt -v ON_ERROR_STOP=1 -d "$1" -c \
-    "SELECT count(*), greatest(0, floor(extract(epoch from now()-min($3))))::bigint FROM $2 WHERE $4" 2>/dev/null)
-  IFS='|' read -r count age <<<"$row"
+    "SELECT count(*), greatest(0, floor(extract(epoch from now()-min($3))))::bigint $extra FROM $2 WHERE $4" 2>/dev/null)
+  IFS='|' read -r count age recent pending pending_age <<<"$row"
+  if [[ $2 == delivery_inbox ]]; then
+    [[ $recent =~ ^[0-9]+$ && $pending =~ ^[0-9]+$ && $pending_age =~ ^[0-9]+$ ]] || exit 2
+    printf 'delivery_inbox count=%s oldest_seconds=%s recent_failed=%s retrying=%s\n' "$count" "$age" "$recent" "$pending"
+    if (( recent > 0 || pending > max_count || pending_age > max_age )); then status=1; fi
+    return 0
+  fi
   report "$2" "$count" "$age" 0
 }
 queue auth_db verification_email_outbox created_at true

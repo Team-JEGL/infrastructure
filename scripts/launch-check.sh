@@ -14,13 +14,19 @@ static_check() {
   python3 scripts/launch-jwks-test.py
   local config variable error
   export LAUNCH_SECRET_DIR=/nonexistent/secrets LAUNCH_RELEASE_DIR=/nonexistent/release LAUNCH_MAIL_FROM=no-reply@example.test
-  export KAFKA_CLUSTER_ID=check KAFKA_CONFIG_DIR=/nonexistent/config KAFKA_SECRET_DIR=/nonexistent/kafka
+  export LAUNCH_MONITOR_DIR=/nonexistent/monitor KAFKA_CLUSTER_ID=check KAFKA_CONFIG_DIR=/nonexistent/config KAFKA_SECRET_DIR=/nonexistent/kafka
   local -a required=(LAUNCH_SECRET_DIR LAUNCH_RELEASE_DIR LAUNCH_MAIL_FROM)
   for variable in AUTH USER NOTIFICATION BFF; do
     export "LAUNCH_${variable}_REVISION=check" "LAUNCH_${variable}_SHA256=check"
     required+=("LAUNCH_${variable}_REVISION" "LAUNCH_${variable}_SHA256")
   done
   config=$(docker compose --env-file /dev/null "${files[@]}" config --format json)
+  python3 scripts/launch-ipam-check.py <<<"$config"
+  if jq 'del(.networks["relay-link"].ipam.config[0].ip_range)' <<<"$config" |
+    python3 scripts/launch-ipam-check.py 2>/dev/null; then
+    echo 'Missing dynamic pool accepted' >&2
+    exit 1
+  fi
   for variable in "${required[@]}"; do
     if error=$(env "$variable=" docker compose --env-file /dev/null "${files[@]}" config 2>&1); then
       echo "An empty $variable was accepted" >&2
@@ -93,6 +99,8 @@ source scripts/mn56-social-content-e2e.sh
 
 work=$(mktemp -d)
 src=$work/src
+export LAUNCH_MONITOR_DIR=$work/monitor
+install -D -m 0444 "$LAUNCH_RELEASE_DIR/LaunchLag.class" "$LAUNCH_MONITOR_DIR/LaunchLag.class"
 project="launch-$(cat /proc/sys/kernel/random/uuid)"
 export LAUNCH_SECRET_DIR=$work/secrets LAUNCH_CHECK_MAIL_DIR=$work/mail LAUNCH_KAFKA_NETWORK=$project-kafka
 export LAUNCH_MAIL_FROM=no-reply@example.test
@@ -316,7 +324,15 @@ check_no_leaks() {
 
 run_flow() {
   local email=flow@example.test account session groups location service status
-  start_all
+  start_infrastructure
+  # Before Flyway creates the queues, psql must fail and produce monitor status 2.
+  status=0
+  monitor >"$work/unavailable" 2>&1 || status=$?
+  [[ $status == 2 ]]
+  grep -q 'Launch monitor unavailable' "$work/unavailable"
+  step 'PASS missing DB table returns monitor status 2'
+  prepare_kafka
+  start_apps
   step 'all containers healthy'
   check_containers
   # Positive control from the same namespace before testing blocked destinations.
@@ -389,6 +405,7 @@ run_flow() {
   step 'PASS only the four expected consumer groups exist and no Kafka access was denied'
   check_no_leaks
   step 'PASS no secret value in container metadata or logs'
+  check_recent_failures
 }
 
 probe_tls() { # NAME [HOST]: verifies the chain, and the name when HOST is given
@@ -446,6 +463,32 @@ swap() { # NAME right|wrong
 monitor() {
   MAX_PENDING=0 bash scripts/launch-monitor.sh "$(container postgres)" "$(container kafka)" /etc/kafka/secrets/admin.properties
 }
+check_recent_failures() {
+  local status=0
+  e2e_wait 'no pending work before failure fixtures' monitor
+  e2e_sql notification_db -c "INSERT INTO delivery_inbox(event_id,state,created_at)
+    VALUES (gen_random_uuid(),'FAILED',now()-interval '1 day')"
+  monitor >"$work/mail-alert" || status=$?
+  [[ $status == 1 ]]
+  grep -Eq '^delivery_inbox count=1 .*recent_failed=1 ' "$work/mail-alert"
+  e2e_sql notification_db -c "UPDATE delivery_inbox SET updated_at=created_at WHERE state='FAILED'"
+  monitor >"$work/mail-old"
+  grep -Eq '^delivery_inbox count=1 .*recent_failed=0 ' "$work/mail-old"
+  step 'PASS only recent terminal mail failures alert'
+
+  printf 'fixture\n' | timeout 60 "${kafka[@]}" exec -T kafka /opt/kafka/bin/kafka-console-producer.sh \
+    --bootstrap-server kafka:29092 --command-config /etc/kafka/secrets/admin.properties \
+    --topic auth.account.events.user-service.dlt --producer-property acks=all
+  status=0
+  monitor >"$work/dlt-alert" || status=$?
+  [[ $status == 1 ]]
+  grep -Eq '^dlt[.]auth[.]account[.]events[.]user-service[.]dlt count=1 .*recent_dlt=1$' "$work/dlt-alert"
+  sleep 2
+  DLT_WINDOW_SECONDS=1 monitor >"$work/dlt-old"
+  grep -Eq '^dlt[.]auth[.]account[.]events[.]user-service[.]dlt count=1 .*recent_dlt=0$' "$work/dlt-old"
+  step 'PASS retained DLT still counted after alert window closes'
+}
+
 mismatch() {
   e2e_wait "$1 refused $2" logged "$1" "No subject alternative DNS name matching ${2//./[.]} found"
   step "PASS $1 reports a name mismatch for $2"
@@ -490,6 +533,7 @@ run_tls() {
   status=$("${sc_bff_curl[@]}" -o /dev/null -w '%{http_code}' "$sc_bff/api/v1/session")
   expect_status 503 "$status" 'session while Redis has the wrong name'
   logged web-bff 'SESSION_STORE_FAILED failure=CONNECTION'
+  mismatch web-bff redis
   swap redis right
   mkdir "$work/none"
   : >"$work/none/bff.cookies"
@@ -513,6 +557,7 @@ run_tls() {
 
   for service in auth-service user-service notification-service; do
     e2e_wait "$service rejects Kafka" logged "$service" 'SSL handshake failed'
+    mismatch "$service" kafka
   done
   sql_is notification_db 'SELECT count(published_at) FROM email_request' 0
   sql_is auth_db 'SELECT count(published_at) FROM activation_outbox' 0
@@ -623,7 +668,16 @@ run_restart() {
   start_infrastructure
   bash scripts/launch-kafka.sh "$(container kafka)" /etc/kafka/secrets/admin.properties --verify-only
   prepare_kafka
+  # Allocate the dynamic address before the relay even exists.
+  "${compose[@]}" up -d --no-deps notification-service
+  expect_certificate notification-service right
+  [[ -z $(container mail-relay) ]]
+  docker inspect "$(container notification-service)" | jq -e '
+    .[0].NetworkSettings.Networks | to_entries | any(.[]; (.key | endswith("_relay-link")) and
+      (.value.IPAddress | split(".") | last | tonumber | . >= 4 and . <= 6))' >/dev/null
   start_apps
+  signup firstmail firstmail@example.test
+  step 'PASS notification starts before relay and mail arrives'
   bio_is before 'kept across restarts'
   step 'PASS recreated containers keep the session, profile, topics and ACLs'
 
@@ -640,6 +694,16 @@ run_restart() {
   patch_bio after 'edited after restart'
   signup second second@example.test
   step 'PASS after an unordered start: session kept, logout, login, edit and a new registration'
+
+  # Never restart a shared or self-hosted Docker daemon.
+  [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${RUNNER_OS:-} == Linux ]]
+  diff <(printf '%s\n' "${ids[@]}" | sort) <(docker ps -aq --no-trunc | sort)
+  [[ $(docker info --format '{{.LiveRestoreEnabled}}') == false ]]
+  timeout 120 sudo systemctl restart docker
+  e2e_wait_seconds=300 e2e_wait 'healthy after Docker daemon restart' all_healthy "${ids[@]}"
+  refresh_addresses
+  signup reboot reboot@example.test
+  step 'PASS Docker daemon restart and mail delivery'
 }
 
 timeout 240 "${kafka[@]}" pull --quiet

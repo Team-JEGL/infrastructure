@@ -49,11 +49,31 @@ Kafka 브로커의 비밀은 `KAFKA_SECRET_DIR`에 따로 두고 uid 1000만 읽
 권한까지 복사한 뒤 덧붙여 쓰므로, 쓰기 권한이 없으면(예: 0400) 브로커가 시작하지 않는다.
 필요한 설정 항목은 `scripts/launch-fixtures.sh`의 `server.properties` 부분을 참고한다.
 
+### 클라이언트 서명 키 교체
+
+같은 클라이언트의 이전 키와 다른 새 `kid`를 쓴다. 한 번에 공개 키 하나만 제공하므로
+교체 중 로그인이나 인증 메일 요청이 잠시 중단될 수 있다.
+
+1. 새 개인 JWK를 해당 소유자와 권한으로 설치하고 위 생성과 검사를 차례로 실행한다.
+2. 아래 기동 예시의 배열로 `"${app[@]}" up -d --no-deps --force-recreate --wait client-jwks`를 실행한다.
+3. 공개 키 서버가 정상인 것을 확인한 뒤 서명 서비스를 강제 재생성해 새 파일로 재시작한다.
+   `auth-notification.jwk`는 auth-service, `web-bff-signing.jwk`는 web-bff다.
+   둘 다 교체하면 Auth가 정상화된 뒤 BFF를 올린다. 각 서비스에 위와 같은
+   `up -d --no-deps --force-recreate --wait`를 사용한다.
+
 ## 기동 순서
 
 `OPS.env`에는 `LAUNCH_SECRET_DIR`, `LAUNCH_RELEASE_DIR`, `LAUNCH_MAIL_FROM`을 둔다.
+배포 때 반드시 `LAUNCH_MAIL_FROM=no-reply@mail.ggyaal.com`을 넣는다.
+`KAFKA.env`의 `LAUNCH_MONITOR_DIR`은 배포별 디렉터리 밖에 있는 점검 전용 고정 절대 경로다.
+같은 값을 셸에도 설정한다. 최초 기동 전과 점검 코드 변경 시에만 아래처럼 설치한다.
+브로커는 이 디렉터리를 읽기 전용으로 마운트하므로 앱 릴리스 변경만으로 재생성되지 않는다.
 
 ```sh
+install -d -m 0755 "$LAUNCH_MONITOR_DIR"
+install -m 0444 "$RELEASE/LaunchLag.class" "$LAUNCH_MONITOR_DIR/LaunchLag.class.new" &&
+  mv -fT "$LAUNCH_MONITOR_DIR/LaunchLag.class.new" "$LAUNCH_MONITOR_DIR/LaunchLag.class"
+
 app=(docker compose --env-file "$RELEASE/release.env" --env-file OPS.env -p ggyaal-launch
   -f compose.launch-data.yaml -f compose.launch.yaml)
 kafka=(docker compose --env-file OPS.env --env-file KAFKA.env -p ggyaal-launch-kafka
@@ -97,7 +117,10 @@ bash scripts/launch-kafka.sh "$("${kafka[@]}" ps -q kafka)" "$ADMIN_CONFIG"   # 
 알림의 /etc/hosts에서만 api.resend.com을 mail-relay로 지정한다. 중계기는 SNI가
 api.resend.com일 때만 직접 DNS로 조회한 api.resend.com:443으로 TCP를 전달한다.
 TLS 종료와 인증서 검증은 알림에서 수행한다. 외부망은 중계기만 사용한다.
+중계기 상태 검사는 nginx 설정 검사만 수행한다. DNS 조회나 외부 연결 장애가 있어도
+정상으로 표시될 수 있으므로 발송 실패와 적체도 함께 확인한다.
 중계기 자체의 침해에 대한 호스트 방화벽 통제는 별도다.
+중계기는 .2를 고정으로 쓰고 알림은 .4/30 범위에서 자동 할당받는다.
 기본 중계망 172.29.254.0/29가 겹치면 OPS.env의 LAUNCH_RELAY_PREFIX에 빈 대역의 앞 세 옥텟을 둔다.
 
 |내부망|구성원|
@@ -135,6 +158,8 @@ TLS 종료와 인증서 검증은 알림에서 수행한다. 외부망은 중계
 - `bff.registration-limits.trusted-proxies`가 비어 있어 가입 횟수 제한이 모든 요청을 한 출처로 센다.
   nginx를 붙이는 단계에서 설정한다.
 
+다음 nginx 단계에서는 `GET /api/v1/profiles/{userId}/image`를 반드시 차단한다.
+
 ## 시험
 
 `launch.yaml` 워크플로가 합성 비밀과 모의 메일 수신기로 운영 설정을 그대로 실행한다.
@@ -165,8 +190,9 @@ bash scripts/launch-monitor.sh "$("${app[@]}" ps -q postgres)" "$("${kafka[@]}" 
 
 종료값 0은 기준 이내, 1은 기준 초과, 2는 점검 실패다. 호출 측에서 0 이외를 경보에 연결한다.
 기본 기준은 대기 100건 초과 또는 120초 초과이며 MAX_PENDING, MAX_AGE_SECONDS로 조정한다.
-DLT는 보존 중인 전체 적체와 최근 300초(DLT_WINDOW_SECONDS) 내 타임스탬프의 증가분을
-함께 표시하고 증가분이 한 건이라도 있으면 경보한다. Kafka 건수는 오프셋 차이며
+영구 실패 메일과 DLT는 전체 수와 경과 시간을 표시하되 최근 300초(DLT_WINDOW_SECONDS)
+안에 한 건 이상 발생한 경우에만 경보한다. 영구 실패는 FAILED 행의 updated_at,
+DLT는 레코드 타임스탬프 기준이다. 재시도 중인 메일에는 대기 건수와 경과 시간 기준을 적용한다. Kafka 건수는 오프셋 차이며
 경과 시간은 각 파티션의 첫 미처리 레코드 중 가장 오래된 시각을 사용한다.
 이벤트 시각과 브로커 도착 시각이 다를 수 있다. User는 이벤트 time, Auth는 생성·발생 시각,
 알림은 생성 시각을 사용한다. 실패한 발송과 재시도 중인 발송을 포함한다.
