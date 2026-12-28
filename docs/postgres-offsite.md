@@ -35,7 +35,11 @@ pg_dumpall --roles-only --no-role-passwords로 역할과 멤버십을 저장한�
 
 [systemd 254 이상](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)과 cgroup v2를 사용한다.
 docs/systemd 예시의 경로와 Compose 프로젝트를 맞춘다. oneshot은 실패 시 5분 뒤 재시도하고
-8시간에 최초 시도 포함 3회로 제한한다. RestartMode=direct로 재시도 중에는 OnFailure를 건너뛴다.
+2시간에 최초 시도 포함 3회로 제한한다. 실행 제한 30분 × 3회 + 대기 5분 × 2회 = 100분이다.
+종료 처리 시간을 제외하면 다음 재시도가 제한되는 시점도 105분으로 120분 안에 들어온다.
+03시 직전 보충 실행은 다음 정기 실행과 겹칠 수 있다. 실제 데이터로 업로드와 재검증까지
+30분 안에 끝나는지 확인한다. 수동 실행 전 `systemctl reset-failed postgres-offsite.service`로
+시작 제한 카운터를 초기화한다. RestartMode=direct로 재시도 중에는 OnFailure를 건너뛴다.
 한도 도달 시 postgres-offsite-alert.service가 실행된다. 예시는 메시지만 출력하므로 운영 전
 ExecStart를 팀 알림에 연결해 실패 수신까지 시험한다. 타이머 활성화는 별도 승인 대상이다.
 
@@ -47,20 +51,21 @@ ExecStart를 팀 알림에 연결해 실패 수신까지 시험한다. 타이머
 ## PC 유실과 분기별 복구 훈련
 
 1. 시간을 재기 시작한다. 격리 기기에 읽기 설정과 개인키(각 0600)를 준비한다.
-   다음 명령은 버킷 목록을 페이지별로 읽고 서버 수정 시각 기준 최신 기록을 새 파일로 받는다.
+   **PC 도난·분실 또는 침해 의심 시 먼저 해당 PC의 쓰기 키를 폐기하고 `latest`를 사용하지 않는다.**
+   공격자는 공개키로 가짜 백업을 만들어 잠긴 버킷에도 새 기록을 추가할 수 있다.
+   아래 명령의 `latest`를 사고 전 UTC 날짜(YYYYMMDD)로 바꾼다. 파일명은 조작 가능하므로
+   기록과 암호문의 서버 생성 시각이 모두 사고 전이고 계속 잠겨 있었는지 확인한다.
+   과거 날짜에 새 기록이 섞였다면 목록에서 검증한 원래 JSON만 직접 내려받는다.
+   신뢰를 확인할 수 없으면 SQL을 실행하지 않는다.
+
+   사고가 없는 정기 훈련에서만 다음 명령으로 서버 수정 시각 기준 최신 기록을 받는다.
 
    ```sh
    /opt/offsite/bin/python scripts/postgres-offsite.py receipt /secure/read.json latest /secure/last.json
    ```
 
-   **쓰기 키가 탈취되면 공격자가 공개키로 가짜 백업과 기록을 추가할 수 있다.**
-   잠금은 새 객체 생성을 막지 않는다. 침해 의심 시 키를 폐기하고 latest 대신 침해 전 UTC 날짜
-   (YYYYMMDD)를 지정한다. 파일명은 조작 가능하므로 버킷에서 기록과 암호문의 서버 생성 시각이
-   모두 침해 전이고 계속 잠겨 있었는지 확인한다. 과거 날짜에 새 기록이 섞였다면 목록에서
-   검증한 원래 JSON만 직접 내려받는다. 신뢰를 확인할 수 없으면 SQL을 실행하지 않는다.
-
 2. #93의 비밀 디렉터리에 새 postgres.password와 서비스별 한 줄 암호 파일을 준비한다.
-   LAUNCH_SECRET_DIR에는 디렉터리 경로만 지정한다. 아래 drill은 사용 이력이 없는 프로젝트명으로 바꾼다.
+   `LAUNCH_SECRET_DIR`에는 비밀 디렉터리의 절대 경로를 지정한다. 아래 drill은 사용 이력이 없는 프로젝트명으로 바꾼다.
    앱 초기화 없이 새 볼륨에 peer 인증으로 시작한다. 기존 앱 DB는 비어 있어도 거부한다.
 
    ```sh
@@ -74,6 +79,8 @@ ExecStart를 팀 알림에 연결해 실패 수신까지 시험한다. 타이머
    각각 auth.password, user.password, notification.password와 동일한 새 값을 숨김 입력한다.
    앱에도 같은 파일을 연결한다. postgres는 초기화 때 postgres.password를 사용한다.
    권한과 데이터 검증을 마치고 psql을 종료한 뒤에만 표식을 만든다.
+   전환 명령을 실행하기 전에 [첫 공개 데이터 구성](launch-data.md)에 따라 TLS 인증서와 개인키,
+   CA 인증서 등 비밀 파일을 준비하고 권한을 확인한다. 볼륨을 보존하려면 down에 -v를 붙이지 않는다.
 
    ```sh
    docker compose -p drill -f docs/recovery.yaml exec -T --user postgres postgres sh -ec 'touch "$PGDATA/.launch-initialized"'
@@ -81,7 +88,7 @@ ExecStart를 팀 알림에 연결해 실패 수신까지 시험한다. 타이머
    docker compose -p drill -f compose.launch-data.yaml up -d --wait postgres
    ```
 
-4. down에 -v를 붙이지 않는다. #93 구성과 TLS 비밀 파일을 준비하고 같은 프로젝트의 launch-pg 볼륨이
+4. 같은 프로젝트의 launch-pg 볼륨이
    다시 연결되는지 확인한다. 새 볼륨이면 중단한다. healthy 확인 뒤 각 앱의 실제 TLS 로그인과
    DB 격리, 알림을 점검한다. 전체 소요 시간과 복구 지점, 4시간 초과 원인을 기록한다. 실제 전환은 별도 승인 대상이다.
 

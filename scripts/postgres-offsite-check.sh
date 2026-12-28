@@ -86,6 +86,10 @@ reject() {
     [[ $rc == 1 ]]
     grep -Fx "PostgreSQL offsite failed at $expected" "$log"
   fi
+  case $name in
+    empty-recipient|invalid-recipient|wrong-key) grep -Fx 'age exit=1' "$log" ;;
+    missing-db) grep -Ex 'psql exit=[1-9][0-9]*' "$log" ;;
+  esac
   cmp "$work/original" "$receipt"
   echo "PASS $name"
 }
