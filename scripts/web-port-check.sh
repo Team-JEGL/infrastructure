@@ -18,9 +18,21 @@ import os
 import re
 import yaml
 
-for path in Path(".").glob("compose*.yaml"):
-    config = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+class ComposeLoader(yaml.SafeLoader):
+    pass
+
+ComposeLoader.add_constructor("!reset", ComposeLoader.construct_sequence)
+
+# Inspect every service, including inactive profiles and standalone overrides.
+for path in Path(".").rglob("*"):
+    if not re.fullmatch(r"(?:docker-)?compose.*[.]ya?ml", path.name, re.I) or not path.is_file():
+        continue
+    config = yaml.load(path.read_text(), Loader=ComposeLoader)
+    if "include" in config:
+        raise SystemExit(f"{path}: include is unsupported")
     for service, spec in config.get("services", {}).items():
+        if "extends" in spec:
+            raise SystemExit(f"{path}: {service}: extends is unsupported")
         if "network_mode" in spec and spec["network_mode"] not in ("none", "bridge"):
             raise SystemExit(f"{path}: {service}: host or unreviewed network mode")
         for mapping in spec.get("ports", []):
