@@ -48,6 +48,8 @@ Social 관계 이벤트는 Social #3부터 v2로 발행됩니다(ai-team `contra
 
 테스트 전용 `svc-content`는 별도 RSA 키로 Auth에 인증합니다. ai-team의 `INTERNAL_RELATIONSHIP_LOOKUP.md`와 Social #5에 따라 서비스 scope는 `social.relationship.internal:read`, audience는 `social-service`입니다. Content는 내부 Social 주소와 Auth 토큰 URL, 조회 예산 500 ms, 동시성 32, 상세 응답 패딩 750 ms를 사용합니다.
 
+`svc-activity`는 `social.relationship.internal:read`(audience `social-service`)만 받도록 Auth에 등록합니다. 이 스택은 activity-service를 띄우지 않으므로 키를 만들거나 공개하지 않으며, 그 상태에서는 토큰이 발급되지 않습니다. `activity.record:read`와 `activity.record:write`는 Auth의 `web-bff` `user-scopes`와 BFF의 `bff.scopes`에만 넣습니다. 기본 `mn56` 구성과 첫 공개 구성에는 넣지 않습니다. BFF에는 아직 감상 기록 경로가 없어 이 권한을 쓰는 요청은 시험하지 않습니다. 이 변경 전에 만든 state에는 반영되지 않으므로 새 state를 `init`합니다.
+
 Reward #10의 relay는 기본 스택이 생성하는 `title.award.events`를 사용합니다. 공개 칭호 API는 목록·내 칭호 조회만 제공합니다. 정의 생성·지급 경로가 없어 `title.award.granted.v1` 발행·봉투·버전·중복 여부는 **미검증**입니다. User의 칭호 이벤트 소비자는 **미구현**입니다.
 
-Social의 실제 입력 소비 그룹은 `social-service-profile`입니다. `social.relationship.events`와 `content.catalog.events`에는 확인된 제품 소비자가 없어 별도 Kafka 콘솔 소비자로 키·이벤트 ID·본문을 검증합니다. Content의 승인과 검색은 BFF #7의 릴레이 범위 밖이므로 Auth가 위임한 토큰으로 Content에 직접 요청합니다.
+Social의 실제 입력 소비 그룹은 `social-service-profile`입니다. `social.relationship.events`에는 확인된 제품 소비자가 없고 `content.catalog.events`의 소비자인 activity-service는 이 스택에 없어 별도 Kafka 콘솔 소비자로 키·이벤트 ID·본문을 검증합니다. Content의 승인과 검색은 BFF #7의 릴레이 범위 밖이므로 Auth가 위임한 토큰으로 Content에 직접 요청합니다.

@@ -52,6 +52,17 @@ User:user-service --topic user.profile.events Describe
 User:user-service --topic user.profile.events Write
 EXPECTED
 echo "PASS production Community disabled and exact default profile grants verified"
+# Everything activity-service holds, and everyone who may touch its topic or group. No DLT, no Create.
+awk -F'\t' '$1 == "ACL" && ($2 == "User:activity-service" || $4 == "activity.record.events" ||
+  $4 == "activity-content-reference") {print $2, $3, $4, $5}' <<<"$default_plan" | sort >"$work/activity"
+diff -u - "$work/activity" <<'EXPECTED'
+User:activity-service --group activity-content-reference Read
+User:activity-service --topic activity.record.events Describe
+User:activity-service --topic activity.record.events Write
+User:activity-service --topic content.catalog.events Describe
+User:activity-service --topic content.catalog.events Read
+EXPECTED
+echo "PASS exact activity-service grants verified"
 ACL_CALLS="$work/calls" PATH="$work/mock:$PATH" bash scripts/kafka-acls.sh --apply \
   --container none --bootstrap none:0 --command-config none >/dev/null
 if grep -q 'community' "$work/calls" || grep -q 'community' <<<"$default_plan"; then
@@ -533,6 +544,31 @@ if grep -qx 'IS-NULL' <<<"$null_check" &&
   pass 'a DLT record with a null value stops the replay before anything is sent'
 else
   fail 'null value was not refused'
+fi
+
+echo 'CASE activity-service holds only its three grants'
+activity_record="$(uuid)"$'\t''{"type":"activity.record.created.v1"}'
+catalog_record="$(uuid)"$'\t''{"type":"content.catalog.item-registered.v2"}'
+expect_write allow activity-service activity.record.events "$activity_record"
+expect_write deny activity-service content.catalog.events "$other"
+expect_write deny activity-service challenge.participation.events "$other"
+expect_write deny challenge-service activity.record.events "$other"
+# A fresh record, so the group has one to read whatever offset the earlier read committed.
+expect_write allow content-service content.catalog.events "$catalog_record"
+printf '%s\n' "$catalog_record" >>"$work/records/content.catalog.events"
+read_out=$(consume activity-service content.catalog.events activity-content-reference)
+if grep -Fxq -f "$work/records/content.catalog.events" <<<"$read_out"; then
+  pass 'activity-service may read content.catalog.events as activity-content-reference'
+else
+  fail "activity-service read: $(grep -m1 -o '[A-Za-z]*Exception[^ ]*' <<<"$read_out" || echo 'no record')"
+fi
+# The topic is readable, so the refusal comes from the group of another service.
+read_out=$(consume activity-service content.catalog.events social-service-profile)
+if grep -q 'GroupAuthorizationException' <<<"$read_out" &&
+  ! grep -Fxq -f "$work/records/content.catalog.events" <<<"$read_out"; then
+  pass 'activity-service is denied the group social-service-profile'
+else
+  fail 'activity-service was not refused the group social-service-profile'
 fi
 
 echo 'CASE verify reports undeclared ACLs; remove (rollback) takes every declared ACL away'

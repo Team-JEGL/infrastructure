@@ -139,6 +139,18 @@ scopes() { # NAME SERVICE KEY
   line=$(grep -F -- "$3=" "$work/fixtures-$1/$2/application.properties") || return
   tr ',' '\n' <<<"${line#*=}" | sort
 }
+# Viewing records exist only in the Social/Content overlay.
+activity_scopes() { [[ $(grep '^activity\.' <<<"$1") == $'activity.record:read\nactivity.record:write' ]]; }
+activity_lines() { # NAME: every setting that mentions activity, without the file name
+  grep -rhE '(^|[^a-z])activity|svc-activity' "$work/fixtures-$1" --include=application.properties
+}
+service_client() { # NAME: the svc-activity client holds one service scope, no user scope and no redirect
+  local client
+  client=$(grep -F 'auth.oauth.clients[3].' "$work/fixtures-$1/auth-service/application.properties" | sort)
+  [[ $client == 'auth.oauth.clients[3].id=svc-activity
+auth.oauth.clients[3].jwks-uri=http://oauth-client-jwks/activity.json
+auth.oauth.clients[3].service-scopes=social.relationship.internal:read' ]]
+}
 profile_scopes() { [[ $(grep '^user\.' <<<"$1") == $'user.profile:read\nuser.profile:write' ]]; }
 declare -A fixture_pids=()
 for name in core user admin; do
@@ -163,6 +175,17 @@ for name in smoke measurement; do
   check "[$name] fixtures generated" wait "${fixture_pids[$name]}"
   check "[$name] fixtures carry no profile scope" bash -c \
     '! grep -rqF user.profile: "$1" --include=application.properties' _ "$work/fixtures-$name"
+done
+for name in user admin; do
+  check "[$name] Auth grants web-bff viewing record read and write only" activity_scopes \
+    "$(scopes "$name" auth-service 'auth.oauth.clients[0].user-scopes')"
+  check "[$name] BFF requests viewing record read and write only" activity_scopes "$(scopes "$name" web-bff bff.scopes)"
+  check "[$name] svc-activity has only the internal relationship scope" service_client "$name"
+  # Auth user scopes, BFF scopes, and the id and JWKS lines of svc-activity.
+  check "[$name] no other setting mentions activity" test "$(activity_lines "$name" | grep -cv '^#')" == 4
+done
+for name in core smoke measurement; do
+  check "[$name] fixtures carry no activity permission" test -z "$(activity_lines "$name")"
 done
 
 if (( failures > 0 )); then printf '%s check(s) failed.\n' "$failures"; exit 1; fi

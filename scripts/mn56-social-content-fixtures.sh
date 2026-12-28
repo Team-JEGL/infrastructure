@@ -8,6 +8,9 @@ mode=${3:?Supply the user or admin fixture mode}
 cd "$state"
 
 user_scopes=social.relationship:read,social.relationship:write,content.catalog:read,content.catalog:write
+# Viewing records (aud activity-service) are user-delegated. Only this overlay grants them: they are
+# not part of the first public release, and the base stack's pinned Auth does not define them.
+user_scopes+=,activity.record:read,activity.record:write
 auth_scopes=$user_scopes
 case $mode in
   user) ;;
@@ -65,6 +68,11 @@ cat >>auth-service/application.properties <<'PROPERTIES'
 auth.oauth.clients[2].id=svc-content
 auth.oauth.clients[2].jwks-uri=http://oauth-client-jwks/content.json
 auth.oauth.clients[2].service-scopes=social.relationship.internal:read
+# Declaration only: this stack does not run activity-service, so no svc-activity key is generated or
+# published and Auth rejects every client assertion. Auth fixes the audience to social-service.
+auth.oauth.clients[3].id=svc-activity
+auth.oauth.clients[3].jwks-uri=http://oauth-client-jwks/activity.json
+auth.oauth.clients[3].service-scopes=social.relationship.internal:read
 PROPERTIES
 cat >>content-service/application.properties <<'PROPERTIES'
 content.social.base-url=http://social-service:8080

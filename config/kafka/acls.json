@@ -10,7 +10,8 @@
     "notification-service": "06be1fb",
     "social-service": "2fc0ca4",
     "content-service": "0b0a344",
-    "ai-agent-service": "f4c8b81"
+    "ai-agent-service": "f4c8b81",
+    "activity-service": "3ba0c6c"
   },
   "principals": {
     "auth-service": "User:auth-service",
@@ -21,6 +22,7 @@
     "social-service": "User:social-service",
     "content-service": "User:content-service",
     "ai-agent-service": "User:ai-agent-service",
+    "activity-service": "User:activity-service",
     "ops-dlt-replay": "User:ops-dlt-replay"
   },
   "topics": [
@@ -134,7 +136,12 @@
     {
       "name": "content.catalog.events",
       "producers": ["content-service"],
-      "consumers": []
+      "consumers": [
+        {
+          "principal": "activity-service",
+          "group": "activity-content-reference"
+        }
+      ]
     },
     {
       "name": "content.preference.events",
@@ -144,6 +151,11 @@
     {
       "name": "ai.agent.events",
       "producers": ["ai-agent-service"],
+      "consumers": []
+    },
+    {
+      "name": "activity.record.events",
+      "producers": ["activity-service"],
       "consumers": []
     }
   ],
