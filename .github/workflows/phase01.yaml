@@ -39,7 +39,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint smoke test
-        run: shellcheck scripts/smoke.sh
+        run: shellcheck -x scripts/smoke.sh scripts/kafka-acl-check{,-lib,-test}.sh scripts/kafka-dlt-replay.sh
+      - name: Check how the Kafka checks judge killed clients and lost jobs (no broker)
+        run: timeout 60 bash scripts/kafka-acl-check-test.sh
       - name: Validate Compose configurations
         run: |
           compose=(docker compose --env-file .env.example)

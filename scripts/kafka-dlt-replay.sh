@@ -44,7 +44,12 @@ kafka() { # TOOL ARGS...: run a Kafka CLI inside the container with the client c
   shift
   local -a config=()
   [[ -z $command_config ]] || config=(--command-config "$command_config")
-  timeout 90 docker exec -i "$container" "/opt/kafka/bin/$tool" --bootstrap-server "$bootstrap" "${config[@]}" "$@"
+  # Only the producer reads stdin. Any other client would take the lines of the loop that calls it.
+  if [[ $tool == kafka-console-producer.sh ]]; then
+    timeout 90 docker exec -i "$container" "/opt/kafka/bin/$tool" --bootstrap-server "$bootstrap" "${config[@]}" "$@"
+  else
+    timeout 90 docker exec "$container" "/opt/kafka/bin/$tool" --bootstrap-server "$bootstrap" "${config[@]}" "$@" </dev/null
+  fi
 }
 
 work=$(umask 077 && mktemp -d)
@@ -68,7 +73,7 @@ done <"$work/committed"
 total=0
 : >"$work/records"
 declare -A end
-while IFS=: read -r _ partition last; do
+while IFS=: read -r _ partition last <&3; do
   [[ $partition =~ ^[0-9]+$ && $last =~ ^[0-9]+$ ]] || { echo "Unexpected offset line for $dlt" >&2; exit 1; }
   end[$partition]=$last
   start=${committed[$partition]:-${earliest[$partition]:-0}}
@@ -98,7 +103,11 @@ while IFS=: read -r _ partition last; do
     "$(cut -f1 "$work/part" | paste -sd, -)"
   cat "$work/part" >>"$work/records"
   total=$((total + count))
-done <"$work/latest"
+done 3<"$work/latest"
+if (( ${#end[@]} == 0 || ${#end[@]} != $(wc -l <"$work/latest") )); then
+  printf 'Read %s of %s partitions of %s; nothing was sent.\n' "${#end[@]}" "$(wc -l <"$work/latest")" "$dlt" >&2
+  exit 1
+fi
 
 if [[ $execute != true ]]; then
   printf 'DRY-RUN %s -> %s pending=%s (add --execute to send)\n' "$dlt" "$source_topic" "$total"
