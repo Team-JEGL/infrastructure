@@ -11,7 +11,7 @@
     "social-service": "2fc0ca4",
     "content-service": "0b0a344",
     "ai-agent-service": "f4c8b81",
-    "activity-service": "3ba0c6c"
+    "activity-service": "a93e5b8"
   },
   "principals": {
     "auth-service": "User:auth-service",
