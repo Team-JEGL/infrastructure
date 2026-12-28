@@ -219,7 +219,6 @@ damaged() { # MESSAGE COMMAND...: changes a copy of release-1, whose path is $co
   chmod -R u+w "$copy"
   "$@"
   refuse "$message" verify "$copy" "$old"
-  chmod -R u+w "$copy"
   rm -rf -- "$copy"
 }
 copy=$work/damaged
