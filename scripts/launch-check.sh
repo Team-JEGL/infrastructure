@@ -1049,7 +1049,7 @@ run_edge() {
   edge 8080 / -o /dev/null || code=$?
   [[ $code == 7 ]] || { echo "Tunnel after a restart of nginx alone: curl exit $code, expected 7" >&2; return 1; }
   id=$(container nginx)
-  up_edge
+  bash scripts/launch-edge-ci.sh "${compose[@]}"
   [[ $(container nginx) != "$id" ]]
   [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$(container cloudflared)") == "container:$(container nginx)" ]]
   site_is one
