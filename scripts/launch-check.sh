@@ -930,6 +930,8 @@ run_edge() {
   local one id
   local -a ids
   one=$(printf '1%.0s' {1..40})
+  check_cloudflared
+  step 'PASS the pinned cloudflared reads its token file and refuses the synthetic value'
   start_all
   [[ -z $(container cloudflared) ]]
   export COMPOSE_PROFILES=tunnel
@@ -989,13 +991,10 @@ run_edge() {
   edge_status 200 /api/v1/session
   step 'PASS nginx with a foreign certificate gets 502 and recovers with the right one'
 
-  : >"$work/token"
-  openssl rand -hex 24 >"$work/password"
+  : >"$work/token" # This mode sends no mail and creates no account.
+  openssl rand -hex 24 | tr -d '\n' >"$work/password"
   check_no_leaks
   step 'PASS no secret value in container metadata or logs'
-
-  check_cloudflared
-  step 'PASS the pinned cloudflared reads its token file and refuses the synthetic value'
 
   # Like a host reboot. Docker may leave the tunnel stopped or in a dead namespace, so the
   # documented command follows.
