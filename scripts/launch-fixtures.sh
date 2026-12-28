@@ -102,4 +102,6 @@ cp resend.secret "$work/mail/api-key"
 javac --release 21 -d "$work/mail" "$root/scripts/launch-mail-receiver.java"
 # The parent directory stays private to this user. Containers read these mounts under other IDs.
 chmod 0755 "$work"/{mail,kafka-config,kafka-secrets}
-chmod 0444 "$work"/{mail,kafka-config,kafka-secrets}/*
+chmod 0444 "$work"/{mail,kafka-secrets}/*
+# The image copies this file with its mode and then appends to the copy, so the owner needs write.
+chmod 0644 "$work/kafka-config/server.properties"

@@ -38,7 +38,12 @@ sudo bash scripts/launch-secrets-check.sh "$LAUNCH_SECRET_DIR"
 ```
 
 이 검사는 소유자, 권한, 인증서 이름, 키 쌍을 보고 내용은 출력하지 않는다. DB 암호 파일은
-PostgreSQL 초기화도 읽으므로 그룹이 999다. Kafka 브로커의 비밀은 `KAFKA_SECRET_DIR`에 따로 둔다.
+PostgreSQL 초기화도 읽으므로 그룹이 999다.
+
+Kafka 브로커의 비밀은 `KAFKA_SECRET_DIR`에 따로 두고 uid 1000만 읽게 한다.
+`KAFKA_CONFIG_DIR/server.properties`는 uid 1000 소유에 0600으로 둔다. Kafka 이미지가 이 파일을
+권한까지 복사한 뒤 덧붙여 쓰므로, 쓰기 권한이 없으면(예: 0400) 브로커가 시작하지 않는다.
+필요한 설정 항목은 `scripts/launch-fixtures.sh`의 `server.properties` 부분을 참고한다.
 
 ## 기동 순서
 
