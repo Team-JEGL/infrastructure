@@ -38,7 +38,13 @@ def require(ok):
 
 def run(cmd, **kwargs):
     kwargs.setdefault("stdout", sp.PIPE)
-    return sp.run(cmd, check=True, stderr=sp.DEVNULL, **kwargs).stdout
+    tool = cmd[len(pg)] if cmd[:len(pg)] == pg else cmd[0]
+    try:
+        return sp.run(cmd, check=True, stderr=sp.DEVNULL, **kwargs).stdout
+    except sp.CalledProcessError as error:
+        raise sp.CalledProcessError(error.returncode, tool) from None
+    except OSError:
+        raise sp.CalledProcessError(127, tool) from None
 
 
 def sql(db, query):
@@ -54,15 +60,21 @@ def dump(db, package):
                                 "SELECT pg_export_snapshot();\n")
             session.stdin.flush()
             snapshot = session.stdout.readline().strip()
+            if not snapshot:
+                raise sp.CalledProcessError(session.wait() or 1, "psql")
             require(re.fullmatch("[0-9A-Fa-f-]+", snapshot))
             with tempfile.TemporaryFile(dir="/dev/shm") as output:
                 run(pg + ["pg_dump", "-U", "postgres", "-Fc", "--snapshot", snapshot,
                           "-d", db], stdout=output, stdin=sp.DEVNULL)
                 output.seek(0)
+                run(pg + ["pg_restore", "--exit-on-error", "--file=/dev/null"],
+                    stdin=output, stdout=sp.DEVNULL)
+                output.seek(0)
                 with package.open(db, "w", force_zip64=True) as entry:
                     shutil.copyfileobj(output, entry)
             rows, _ = session.communicate(COUNTS + "COMMIT;\n")
-            require(session.returncode == 0)
+            if session.returncode:
+                raise sp.CalledProcessError(session.returncode, "psql")
             return rows.strip()
         finally:
             if session.poll() is None:
@@ -109,22 +121,65 @@ def backup(folder):
     download(cipher, key, size, checksum)
     receipt = dict(key=key, size=size, sha256=checksum,
                    verified=datetime.now(timezone.utc).isoformat())
-    pending = args.receipt.with_name(uuid.uuid4().hex + ".pending")
-    with pending.open("x") as output:
-        json.dump(receipt, output)
-        output.flush()
-        os.fsync(output.fileno())
-    pending.replace(args.receipt)
+    payload = json.dumps(receipt).encode()
+    remote = receipt_name(key)
+    stage = "receipt upload"
+    client.put_object(Bucket=bucket, Key=remote, Body=payload, IfNoneMatch="*")
+    stage = "receipt readback"
+    require(read_receipt(remote) == payload)
+    stage = "local receipt"
+    with tempfile.NamedTemporaryFile(dir=args.receipt.parent, delete=False) as output:
+        pending = Path(output.name)
+        try:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+            pending.replace(args.receipt)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def receipt_name(key):
+    return f"receipts/{key[:8]}/{key}.json"
+
+
+def read_receipt(name):
+    with client.get_object(Bucket=bucket, Key=name)["Body"] as stream:
+        payload = stream.read(4097)
+    require(len(payload) <= 4096)
+    return payload
+
+
+def recover_receipt():
+    # Prefer server timestamps. A writer can choose an arbitrary filename.
+    selector = str(args.key)
+    require(selector == "latest" or re.fullmatch(r"\d{8}", selector))
+    prefix = "receipts/" if selector == "latest" else f"receipts/{selector}/"
+    pages = client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+    candidates = (item for page in pages for item in page.get("Contents", [])
+                  if item["Key"].endswith(".age.json"))
+    newest = max(candidates, key=lambda item: (item["LastModified"], item["Key"]))
+    payload = read_receipt(newest["Key"])
+    receipt = json.loads(payload)
+    validate_receipt(receipt)
+    require(receipt_name(receipt["key"]) == newest["Key"])
+    with args.receipt.open("xb") as output:
+        output.write(payload)
+    print("Receipt uploaded UTC", newest["LastModified"].isoformat())
+
+
+def validate_receipt(receipt):
+    key, checksum = receipt["key"], receipt["sha256"]
+    require(re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{32}-[0-9a-f]{64}\.age", key))
+    require(key.endswith("-" + checksum + ".age") and receipt["size"] > 0)
 
 
 def restore(folder):
     global stage
     receipt = json.loads(args.receipt.read_text())
-    key, checksum = receipt["key"], receipt["sha256"]
-    require(re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{32}-[0-9a-f]{64}\.age", key))
-    require(key.endswith("-" + checksum + ".age"))
+    validate_receipt(receipt)
     cipher = folder / "cipher"
-    download(cipher, key, receipt["size"], checksum)
+    download(cipher, receipt["key"], receipt["size"], receipt["sha256"])
     stage = "decrypt"
     with tempfile.TemporaryFile(dir="/dev/shm") as archive:
         run(["age", "-d", "-i", args.key, cipher], stdout=archive, stdin=sp.DEVNULL)
@@ -156,13 +211,14 @@ def restore_package(package):
             data.seek(0)
             run(pg + ["pg_restore", "--exit-on-error", "--create", "-U", "postgres",
                       "-d", "postgres"], stdin=data)
+        stage = "row counts " + db
         require(sql(db, COUNTS) == rows[db])
 
 
 def main():
     global pg, client, bucket, args, stage
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["backup", "restore"])
+    parser.add_argument("action", choices=["backup", "restore", "receipt"])
     for name in ("config", "key", "receipt"):
         parser.add_argument(name, type=Path)
     parser.add_argument("compose", nargs=argparse.REMAINDER)
@@ -170,6 +226,9 @@ def main():
     pg = ["docker", "compose", *args.compose, "exec", "-T", "--user", "postgres", "postgres"]
     require(not args.config.stat().st_mode & 0o077)
     if args.action == "restore":
+        stage = "swap check"
+        require(len(Path("/proc/swaps").read_text().splitlines()) == 1)
+        stage = "identity permissions"
         require(not args.key.stat().st_mode & 0o077)
     cfg = json.loads(args.config.read_text())
     url = urlsplit(cfg["endpoint"])
@@ -179,6 +238,9 @@ def main():
                           aws_access_key_id=cfg["access"], aws_secret_access_key=cfg["secret"],
                           config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
                                         request_checksum_calculation="when_required"))
+    if args.action == "receipt":
+        stage = "receipt lookup"
+        return recover_receipt()
     require(run(["stat", "-f", "-c", "%T", "/dev/shm"]).strip() == b"tmpfs")
     stage = "dump" if args.action == "backup" else "download"
     with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="pg-offsite-") as work:
@@ -191,6 +253,9 @@ if __name__ == "__main__":
     stage = "setup"
     try:
         main()
+    except sp.CalledProcessError as error:
+        print(f"{error.cmd} exit={error.returncode}", file=sys.stderr)
+        sys.exit("PostgreSQL offsite failed at " + stage)
     except Exception:
         sys.exit("PostgreSQL offsite failed at " + stage)
     print("PostgreSQL offsite verified")
