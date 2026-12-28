@@ -11,7 +11,7 @@ cat >"$work/docker" <<'MOCK'
       if [[ -n ${query_file:-} ]]; then printf '%s' "${!#}" >"$query_file"; fi
       echo "$inbox" ;;
     SELECT*) echo '0|0' ;;
-    120) printf 'dlt.test 1 500 %s\n' "$recent"; printf 'user-service-test 0 0 0\n%.0s' {1..10} ;;
+    [0-9]*) printf 'dlt.test 1 500 %s\n' "$recent"; printf 'user-service-test 0 0 0\n%.0s' {1..10} ;;
     *) exit 1 ;;
   esac
 MOCK

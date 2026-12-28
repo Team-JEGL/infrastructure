@@ -200,7 +200,9 @@ DLT는 레코드 타임스탬프 기준이다. 실패 사유가 있는 READY만 
 SENDING은 마지막 updated_at 이후 MAX_AGE_SECONDS를 초과한 순간부터
 DLT_WINDOW_SECONDS 동안만 경보한다(기본 120초 초과, 420초 이하).
 정상 발송 중에는 기다리고, 수락 여부가 불명확해 SENDING에 남는 ACCEPTANCE_UNKNOWN도
-같은 창에서 감지한다. 이후에도 sending_unknown에 건수를 남겨 중복 발송 위험을
+같은 창에서 감지한다. sending_unknown은 SENDING 중 ACCEPTANCE_UNKNOWN이거나
+마지막 갱신 후 MAX_AGE_SECONDS를 초과한 건을 센다. 실패 사유가 없는 정체 건도
+포함한다. 이 집계는 경보 창이 끝난 뒤에도 중복 발송 위험을
 조사할 수 있게 하되 같은 갱신에 대해 무기한 경보하지 않는다. 점검 중단이 창보다 길면
 복구 시 누적 건수도 확인한다. delivery_inbox 조회에는 state, failure_reason,
 created_at, updated_at만 사용한다.

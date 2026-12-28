@@ -36,7 +36,8 @@ queue() {
       count(*) FILTER (WHERE state='SENDING'
         AND updated_at < now()-interval '$max_age seconds'
         AND updated_at >= now()-interval '$max_age seconds'-interval '$window seconds'),
-      count(*) FILTER (WHERE state='SENDING' AND failure_reason='ACCEPTANCE_UNKNOWN')"
+      count(*) FILTER (WHERE state='SENDING'
+        AND (failure_reason='ACCEPTANCE_UNKNOWN' OR updated_at < now()-interval '$max_age seconds'))"
   fi
   row=$(timeout 15 docker exec --user postgres -e PGOPTIONS=-cdefault_transaction_read_only=on "$pg" \
     psql -XqAt -v ON_ERROR_STOP=1 -d "$1" -c \

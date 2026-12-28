@@ -502,7 +502,7 @@ check_recent_failures() {
                  ('READY',NULL,10),
                  ('SENT','ACCEPTANCE_UNKNOWN',150)) AS cases(state,reason,age))
     $(cat "$work/inbox.sql")")
-  [[ $result == '6|86400|0|1|86400|3|4' ]]
+  [[ $result == '6|86400|0|1|86400|3|5' ]]
   step 'PASS retry and stalled mail window boundaries'
   e2e_wait 'no pending work before failure fixtures' monitor
   e2e_sql notification_db -c "INSERT INTO delivery_inbox(event_id,state,created_at)
