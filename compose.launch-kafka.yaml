@@ -4,3 +4,7 @@ networks:
   default:
     name: "${LAUNCH_KAFKA_NETWORK:-ggyaal-launch-kafka}"
     internal: true
+services:
+  kafka:
+    volumes:
+      - "${LAUNCH_RELEASE_DIR:?Set LAUNCH_RELEASE_DIR}/LaunchLag.class:/opt/launch/LaunchLag.class:ro"

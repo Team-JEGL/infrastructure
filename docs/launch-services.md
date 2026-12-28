@@ -31,9 +31,13 @@ Flyway는 되돌리는 마이그레이션을 실행하지 않으므로, 스키�
 ## 비밀 파일
 
 파일별 소유자, 권한, 읽는 서비스, 내용은 [`secrets.tsv`](../config/launch/secrets.tsv)에 있다.
-`LAUNCH_SECRET_DIR`은 저장소 밖에 두고 root만 접근하게 한다. 준비한 뒤 확인한다.
+`LAUNCH_SECRET_DIR`은 저장소 밖에 두고 root만 접근하게 한다. 개인 JWK는 RSA 비공개 필드와 kid, alg=RS256, use=sig를 포함한다.
+배포 직전에 아래 명령을 순서대로 실행한다. 하나라도 실패하면 기동하지 않는다.
+생성기는 중복 필드를 거부하며 두 공개 파일을 원자적으로 각각 교체한다. 교체 후 기존
+client-jwks 컨테이너는 파일 마운트를 갱신하도록 재생성한다.
 
 ```sh
+sudo python3 scripts/launch-jwks.py generate "$LAUNCH_SECRET_DIR" &&
 sudo bash scripts/launch-secrets-check.sh "$LAUNCH_SECRET_DIR"
 ```
 
@@ -52,7 +56,7 @@ Kafka 브로커의 비밀은 `KAFKA_SECRET_DIR`에 따로 두고 uid 1000만 읽
 ```sh
 app=(docker compose --env-file "$RELEASE/release.env" --env-file OPS.env -p ggyaal-launch
   -f compose.launch-data.yaml -f compose.launch.yaml)
-kafka=(docker compose --env-file KAFKA.env -p ggyaal-launch-kafka
+kafka=(docker compose --env-file OPS.env --env-file KAFKA.env -p ggyaal-launch-kafka
   -f compose.production.yaml -f compose.launch-kafka.yaml)
 
 "${kafka[@]}" up -d --wait                                                    # 1. 브로커
@@ -89,8 +93,23 @@ bash scripts/launch-kafka.sh "$("${kafka[@]}" ps -q kafka)" "$ADMIN_CONFIG"   # 
 이벤트를 보내지 못한다(kafka-clients 4.4.0). 상태 검사는 이 상태를 알아채지 못한다.
 보내지 못한 이벤트는 outbox에 남아 있다가 재시작 뒤 전송된다.
 
-메일 제공자는 공인 인증서를 쓰므로 알림 서비스만 공인 CA도 신뢰한다. 외부로 나가는
-네트워크도 알림 서비스에만 있다.
+메일 제공자는 공인 인증서를 쓰므로 알림 서비스만 공인 CA도 신뢰한다. 알림은 내부망만 사용한다.
+알림의 /etc/hosts에서만 api.resend.com을 mail-relay로 지정한다. 중계기는 SNI가
+api.resend.com일 때만 직접 DNS로 조회한 api.resend.com:443으로 TCP를 전달한다.
+TLS 종료와 인증서 검증은 알림에서 수행한다. 외부망은 중계기만 사용한다.
+중계기 자체의 침해에 대한 호스트 방화벽 통제는 별도다.
+기본 중계망 172.29.254.0/29가 겹치면 OPS.env의 LAUNCH_RELAY_PREFIX에 빈 대역의 앞 세 옥텟을 둔다.
+
+|내부망|구성원|
+|---|---|
+|launch-data, launch-kafka|각각 PostgreSQL 또는 Kafka와 Auth, User, 알림|
+|launch-redis|Redis, BFF|
+|launch-keys|client-jwks, Auth|
+|auth-bff, auth-user, auth-mail|Auth와 각각 BFF, User, 알림|
+|user-bff|User, BFF|
+|relay-link|알림, mail-relay|
+
+공유 데이터망의 앱끼리도 TCP 접근이 가능하다. DB 계정과 Kafka ACL로 권한을 구분한다.
 
 ## Auth 클라이언트와 권한
 
@@ -113,7 +132,7 @@ bash scripts/launch-kafka.sh "$("${kafka[@]}" ps -q kafka)" "$ADMIN_CONFIG"   # 
   끄는 설정이 없어 빈 토픽을 구독한다. 토픽과 ACL은 준비되어 있다.
 - User는 이미지 저장소 설정이 없으면 시작하지 않는다. 업로드를 제공하지 않으므로 연결할 수
   없는 자리표시 값을 넣었다.
-- `bff.trusted-proxies`가 비어 있어 가입 횟수 제한이 모든 요청을 한 출처로 센다.
+- `bff.registration-limits.trusted-proxies`가 비어 있어 가입 횟수 제한이 모든 요청을 한 출처로 센다.
   nginx를 붙이는 단계에서 설정한다.
 
 ## 시험
@@ -126,6 +145,33 @@ bash scripts/launch-kafka.sh "$("${kafka[@]}" ps -q kafka)" "$ADMIN_CONFIG"   # 
 |static|포트, 고정, 권한, 제한, 네트워크, 비밀 파일 배정, 권한 선언|
 |flow|가입부터 로그아웃까지, Redis ACL, 권한 부족 403, 소비자 그룹, 비밀 노출|
 |tls|서버마다 이름이 틀린 인증서를 거부하고 인증서만 바꾸면 동작|
+|jwks|User와 알림의 공개 키 캐시를 비우고 같은 토큰으로 정상·이름 오류·복구 확인|
 |restart|컨테이너 재생성과 순서 없는 동시 시작 뒤의 동작|
 
 실제 메일 발송, DNS, 운영 PC의 성능, 백업은 이 시험의 범위가 아니다.
+
+## 확정 사항과 운영 점검
+
+초기 정책값은 이 PR의 설정대로 확정했다. 발신 주소는 `LAUNCH_MAIL_FROM=no-reply@mail.ggyaal.com`이다.
+Kafka 토픽과 그룹은 현재 kafka.env와 kafka-acls.json 기준이며 인증은 TLS 위의 PLAIN이다.
+실행 파일은 별도 PR에서 GitHub Release에 보관한다. 지금 생성한 SHA-256은 해당 빌드의
+기동 무결성을 확인한다. 독립 재빌드의 동일성이나 출처까지 증명하지 않는다.
+
+위 기동 예시의 배열과 브로커 내부 관리자 설정 경로를 사용한다.
+
+```bash
+bash scripts/launch-monitor.sh "$("${app[@]}" ps -q postgres)" "$("${kafka[@]}" ps -q kafka)" "$ADMIN_CONFIG"
+```
+
+종료값 0은 기준 이내, 1은 기준 초과, 2는 점검 실패다. 호출 측에서 0 이외를 경보에 연결한다.
+기본 기준은 대기 100건 초과 또는 120초 초과이며 MAX_PENDING, MAX_AGE_SECONDS로 조정한다.
+DLT는 보존 중인 전체 적체와 최근 300초(DLT_WINDOW_SECONDS) 내 타임스탬프의 증가분을
+함께 표시하고 증가분이 한 건이라도 있으면 경보한다. Kafka 건수는 오프셋 차이며
+경과 시간은 각 파티션의 첫 미처리 레코드 중 가장 오래된 시각을 사용한다.
+이벤트 시각과 브로커 도착 시각이 다를 수 있다. User는 이벤트 time, Auth는 생성·발생 시각,
+알림은 생성 시각을 사용한다. 실패한 발송과 재시도 중인 발송을 포함한다.
+DB는 읽기 전용 트랜잭션이며 Kafka는 파티션 직접 할당으로 오프셋을 커밋하지 않는다.
+
+인증 복구 후 소비자가 재할당돼도 미발행 건이 줄지 않으면 위 세 생산자를 재시작한다.
+`MAX_PENDING=0`으로 재점검하고 activation_outbox, verification_email_outbox, email_request,
+profile_outbox와 소비 지연이 해소되는지 확인한다. 발송 실패와 DLT는 별도로 조사한다.

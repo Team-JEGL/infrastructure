@@ -24,12 +24,6 @@ while IFS=$'\t' read -r file owner group mode _ content; do
   fi
 done <"$root/config/launch/secrets.tsv"
 
-public='{keys: [{kty, kid, alg, use, n, e}]}'
-for pair in web-bff-signing.jwk:web-bff.jwks.json auth-notification.jwk:svc-auth-service.jwks.json; do
-  # The published file must hold exactly the public members, so a private key can never be served.
-  if ! cmp -s <(jq -S "$public" "$dir/${pair%%:*}") <(jq -S . "$dir/${pair#*:}"); then
-    problem "${pair#*:}" "is not the public half of ${pair%%:*}"
-  fi
-done
+python3 "$root/scripts/launch-jwks.py" check "$dir"
 (( failures == 0 )) || exit 1
 echo 'Secret files match config/launch/secrets.tsv'

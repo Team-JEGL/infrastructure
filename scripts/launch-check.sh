@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Checks the first-release definition in compose.launch.yaml.
 #   launch-check.sh static                        configuration only, no containers
-#   launch-check.sh flow|tls|restart RELEASE_DIR  disposable stack, GitHub Actions only
+#   launch-check.sh flow|tls|jwks|restart RELEASE_DIR  disposable stack, GitHub Actions only
 # The stack uses the production files unchanged. Only secrets, the mail provider (a local receiver
 # under the name api.resend.com) and the project and network names differ.
 set -Eeuo pipefail
 umask 077
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-mode=${1:?Supply static, flow, tls or restart}
+mode=${1:?Supply static, flow, tls, jwks or restart}
 files=(-f compose.launch-data.yaml -f compose.launch.yaml)
 
 static_check() {
+  python3 scripts/launch-jwks-test.py
   local config variable error
   export LAUNCH_SECRET_DIR=/nonexistent/secrets LAUNCH_RELEASE_DIR=/nonexistent/release LAUNCH_MAIL_FROM=no-reply@example.test
   export KAFKA_CLUSTER_ID=check KAFKA_CONFIG_DIR=/nonexistent/config KAFKA_SECRET_DIR=/nonexistent/kafka
@@ -29,18 +30,23 @@ static_check() {
   done
   jq -e '
     def need($ok; $message): if $ok then . else error($message) end;
-    ["auth-service", "client-jwks", "notification-service", "user-service", "web-bff"] as $new |
+    ["auth-service", "client-jwks", "mail-relay", "notification-service", "user-service", "web-bff"] as $new |
     need((.services | keys) == ($new + ["postgres", "redis"] | sort); "unexpected services") |
     need(all(.services[]; (.ports // []) == [] and .restart == "unless-stopped" and .healthcheck != null and
       (.image | test("@sha256:[0-9a-f]{64}$"))); "ports, restart, healthcheck or image pin") |
     need(all(.services[$new[]]; .read_only and .cap_drop == ["ALL"] and .privileged != true and
-      .security_opt == ["no-new-privileges:true"] and (.user | test("^1000[1-5]:")) and .cpus > 0 and .pids_limit > 0 and
+      .security_opt == ["no-new-privileges:true"] and (.user | test("^1000[1-57]:")) and .cpus > 0 and .pids_limit > 0 and
       (.mem_limit | tonumber) > 0 and .mem_limit == .memswap_limit); "hardening or limits") |
     need(([.services[$new[]].user] | unique | length) == ($new | length); "services must not share a user") |
-    need(.networks["launch-app"].internal and .networks["launch-data"].internal; "internal networks") |
-    need([.services | to_entries[] | select(.value.networks | has("launch-mail")) | .key] == ["notification-service"];
-      "only notification-service may reach the internet") |
-    need((.services["web-bff"].networks | keys) == ["launch-app", "launch-data"]; "web-bff networks")
+    need((.networks | with_entries(select(.key != "launch-mail" and .key != "launch-kafka")) | all(.[]; .internal)); "internal networks") |
+    need((.services | map_values(.networks | keys)) == {
+      "postgres":["launch-data"], "redis":["launch-redis"], "client-jwks":["launch-keys"],
+      "mail-relay":["launch-mail","relay-link"],
+      "auth-service":["auth-bff","auth-mail","auth-user","launch-data","launch-kafka","launch-keys"],
+      "notification-service":["auth-mail","launch-data","launch-kafka","relay-link"],
+      "user-service":["auth-user","launch-data","launch-kafka","user-bff"],
+      "web-bff":["auth-bff","launch-redis","user-bff"]
+    }; "unexpected service network membership")
   ' <<<"$config" >/dev/null
   # Every service reads exactly the files that the manifest assigns to it.
   diff <(jq -r '.services | to_entries[] | .key as $s | .value.secrets[]?.source | "\(.) \($s)"' <<<"$config" | sort) \
@@ -71,7 +77,7 @@ CLIENTS
 }
 if [[ $mode == static ]]; then static_check; exit; fi
 
-[[ $mode =~ ^(flow|tls|restart)$ ]] || { echo "Unknown mode: $mode" >&2; exit 2; }
+[[ $mode =~ ^(flow|tls|jwks|restart)$ ]] || { echo "Unknown mode: $mode" >&2; exit 2; }
 [[ ${GITHUB_ACTIONS:-} == true ]] || { echo 'Container checks run in GitHub Actions only.' >&2; exit 2; }
 LAUNCH_RELEASE_DIR=$(realpath -- "${2:?Supply the release directory}")
 export LAUNCH_RELEASE_DIR
@@ -280,7 +286,7 @@ start_all() { start_infrastructure; prepare_kafka; start_apps; }
 
 check_containers() {
   local service error
-  for service in "${apps[@]}" client-jwks; do
+  for service in "${apps[@]}" client-jwks mail-relay; do
     docker inspect "$(container "$service")" | jq -e '.[0] | .HostConfig.ReadonlyRootfs and
       .HostConfig.CapDrop == ["ALL"] and .HostConfig.SecurityOpt == ["no-new-privileges:true"] and
       (.HostConfig.PortBindings // {}) == {} and .HostConfig.Memory > 0 and .HostConfig.MemorySwap == .HostConfig.Memory and
@@ -313,6 +319,14 @@ run_flow() {
   start_all
   step 'all containers healthy'
   check_containers
+  # Positive control from the same namespace before testing blocked destinations.
+  local pid
+  pid=$(docker inspect -f '{{.State.Pid}}' "$(container notification-service)")
+  sudo nsenter -t "$pid" -n curl "${curl_args[@]}" --resolve "api.resend.com:443:${LAUNCH_RELAY_PREFIX:-172.29.254}.2" https://api.resend.com/emails --fail >/dev/null
+  for host in "$(address mail-receiver)" 192.0.2.1; do
+    if sudo nsenter -t "$pid" -n ip route get "$host"; then return 1; fi
+  done
+  step 'PASS notification cannot route directly to provider or another external address'
   step 'PASS container hardening and artifact digest'
 
   anonymous_session probe
@@ -429,15 +443,32 @@ swap() { # NAME right|wrong
 
 # Every server starts with a certificate from the trusted CA for another name. Each rung shows the
 # client refusing it, replaces only that certificate, and continues with what then works.
+monitor() {
+  MAX_PENDING=0 bash scripts/launch-monitor.sh "$(container postgres)" "$(container kafka)" /etc/kafka/secrets/admin.properties
+}
+mismatch() {
+  e2e_wait "$1 refused $2" logged "$1" "No subject alternative DNS name matching ${2//./[.]} found"
+  step "PASS $1 reports a name mismatch for $2"
+}
+
 run_tls() {
+  export LAUNCH_TEST_DEBUG=-Djavax.net.debug=ssl
   local email=tls@example.test name service status
+  # Establish the same successful requests with fresh caches before injecting faults.
+  start_all
+  signup control "$email"
+  revoke_all_sessions "$email"
+  e2e_wait 'control logout' bff_status control me/profile 401
+  step 'PASS valid-name baseline for registration, mail, login, profile and back channel'
+  timeout 120 "${compose[@]}" down -v
+  timeout 90 "${kafka[@]}" down -v
   timeout 180 "${kafka[@]}" up -d --wait --wait-timeout 170
   prepare_kafka
   swap kafka wrong
   for name in postgres redis client-jwks auth-service user-service notification-service mail-receiver; do
     install_certificate "$name" wrong
   done
-  "${compose[@]}" up -d --no-deps postgres redis client-jwks mail-receiver
+  "${compose[@]}" up -d --no-deps postgres redis client-jwks mail-receiver mail-relay
   for name in postgres redis client-jwks mail-receiver; do expect_certificate "$name" wrong; done
   step 'servers run with a trusted chain and the wrong name'
 
@@ -467,6 +498,7 @@ run_tls() {
 
   anonymous_session tls-anonymous
   register tls-anonymous "$email" 503 >/dev/null
+  mismatch auth-service client-jwks.internal
   swap client-jwks right
   register tls-anonymous "$email" 202 >/dev/null
   step 'PASS client keys: Auth refuses the wrong name'
@@ -474,6 +506,7 @@ run_tls() {
   e2e_wait 'Auth cannot hand over the mail' logged auth-service 'Verification email delivery failed'
   sql_is auth_db 'SELECT count(*) FROM verification_email_outbox' 1
   sql_is notification_db 'SELECT count(*) FROM email_request' 0
+  mismatch auth-service notification-service.internal
   swap notification-service right
   e2e_wait 'Notification accepts the mail' sql_is notification_db 'SELECT count(*) FROM email_request' 1
   step 'PASS Notification: Auth refuses the wrong name and delivers later'
@@ -493,6 +526,12 @@ run_tls() {
   for service in user-service notification-service; do
     e2e_wait "$service consumers recover without a restart" logged "$service" 'partitions assigned'
   done
+  status=0
+  monitor >"$work/stalled" || status=$?
+  cat "$work/stalled"
+  [[ $status == 1 ]]
+  grep -Eq '^(email_request|activation_outbox) count=[1-9]' "$work/stalled"
+  step 'PASS producers still stalled after broker repair and consumer reassignment'
   # The Kafka producer loses its first producer ID request when that meets a TLS error, and never
   # sends again. docs/launch-services.md tells operators to restart the producers.
   timeout 120 "${compose[@]}" restart --no-deps auth-service user-service notification-service
@@ -501,10 +540,16 @@ run_tls() {
   refresh_addresses
   e2e_wait 'mail job published' sql_is notification_db 'SELECT count(published_at) FROM email_request' 1
   e2e_wait 'account event published' sql_is auth_db 'SELECT count(published_at) FROM activation_outbox' 1
+  monitor >"$work/recovered" || [[ $? == 1 ]]
+  for name in activation_outbox email_request; do
+    grep -q "^$name count=0 " "$work/recovered"
+  done
+  step 'PASS monitor sees both producers drain after application restart'
   step 'PASS Kafka: three services refuse the wrong name and publish later'
 
   e2e_wait 'provider connection refused' sql_is notification_db \
     "SELECT state || ':' || failure_reason FROM delivery_inbox" READY:ACCEPTANCE_UNKNOWN
+  mismatch notification-service api.resend.com
   swap mail-receiver right
   e2e_wait_seconds=150 verify tls-anonymous "$email"
   step 'PASS mail provider: Notification refuses the wrong name and sends later'
@@ -513,6 +558,7 @@ run_tls() {
   # The profile arrives through Kafka. Reading it still needs the right user-service name.
   e2e_wait 'profile created' sql_is user_db 'SELECT count(*) FROM profile' 1
   bff_api tls GET me/profile 503 >/dev/null
+  mismatch web-bff user-service.internal
   swap user-service right
   e2e_wait 'web-bff reads the profile' bff_status tls me/profile 200
   step 'PASS user-service: web-bff refuses the wrong name'
@@ -521,10 +567,47 @@ run_tls() {
   revoke_all_sessions "$email"
   e2e_wait 'Auth cannot deliver the logout' sql_is auth_db \
     "SELECT count(*) > 0 FROM backchannel_logout_outbox WHERE last_error = 'relying party could not be reached'" t
+  mismatch auth-service web-bff.internal
   swap web-bff right
   e2e_wait 'back-channel outbox drained' sql_is auth_db 'SELECT count(*) FROM backchannel_logout_outbox' 0
   bff_api tls GET me/profile 401 >/dev/null
+  e2e_wait 'all queues drained' monitor
   step 'PASS back channel: Auth refuses the wrong web-bff name and delivers later'
+}
+
+# Force fresh decoders so a cached signing key cannot mask a failed JWKS fetch.
+run_jwks() {
+  export LAUNCH_TEST_DEBUG=-Djavax.net.debug=ssl
+  local email=jwks@example.test phase user_status mail_status service
+  start_all
+  signup keys "$email"
+  user_token 'openid user.profile:read' "$email" "$work/user.header"
+  sed 's/web-bff/svc-auth-service/g' scripts/mn56-client-assertion.java >"$work/Assertion.java"
+  timeout 20 java "$work/Assertion.java" "$src/auth-notification.jwk" "$issuer" >"$work/assertion"
+  auth_call --fail "$issuer/oauth2/token" --data client_id=svc-auth-service --data grant_type=client_credentials \
+    --data scope=notification.email:send --data-urlencode "client_assertion@$work/assertion" \
+    --data-urlencode client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer |
+    jq -er '"Authorization: Bearer " + .access_token' >"$work/mail.header"
+  for phase in baseline wrong right; do
+    if [[ $phase != baseline ]]; then swap auth-service "$phase"; fi
+    timeout 120 "${compose[@]}" restart --no-deps user-service notification-service
+    for service in user-service notification-service; do expect_certificate "$service" right; done
+    user_status=$(curl "${curl_args[@]}" --resolve "user-service.internal:8443:$(address user-service)" \
+      -H "@$work/user.header" -o /dev/null -w '%{http_code}' https://user-service.internal:8443/api/v1/profiles/me)
+    # Invalid body reaches validation only after successful JWT authentication.
+    mail_status=$(curl "${curl_args[@]}" --resolve "notification-service.internal:8443:$(address notification-service)" \
+      -H "@$work/mail.header" --json '{}' -o "$work/mail-response" -w '%{http_code}' https://notification-service.internal:8443/api/v1/emails)
+    if [[ $phase == wrong ]]; then
+      [[ $user_status =~ ^(401|500|503)$ && $mail_status =~ ^(401|500|503)$ ]]
+      mismatch user-service auth.ggyaal.com
+      mismatch notification-service auth.ggyaal.com
+    else
+      expect_status 200 "$user_status" profile
+      expect_status 400 "$mail_status" mail
+      jq -e '.code == "VALIDATION_FAILED"' "$work/mail-response" >/dev/null
+    fi
+    step "PASS cold Auth JWKS $phase: User $user_status Notification $mail_status"
+  done
 }
 
 run_restart() {
@@ -537,7 +620,10 @@ run_restart() {
 
   timeout 120 "${compose[@]}" down
   timeout 60 "${kafka[@]}" down
-  start_all
+  start_infrastructure
+  bash scripts/launch-kafka.sh "$(container kafka)" /etc/kafka/secrets/admin.properties --verify-only
+  prepare_kafka
+  start_apps
   bio_is before 'kept across restarts'
   step 'PASS recreated containers keep the session, profile, topics and ACLs'
 

@@ -52,10 +52,32 @@ services:
       - web-bff.jwks.json
       - svc-auth-service.jwks.json
     networks:
-      launch-app: {aliases: [client-jwks.internal]}
+      launch-keys: {aliases: [client-jwks.internal]}
     healthcheck:
       <<: *healthcheck
       test: [CMD, curl, --fail, --silent, --max-time, "5", --output, /dev/null, --cacert, /run/secrets/ca.crt, "https://client-jwks.internal:8443/web-bff.json"]
+
+  mail-relay:
+    image: nginx:alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
+    entrypoint: [sh, /launch/mail-relay.sh]
+    restart: unless-stopped
+    user: "10007:10007"
+    read_only: true
+    tmpfs: ["/tmp:size=8m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    cpus: 0.5
+    mem_limit: 32m
+    memswap_limit: 32m
+    logging: *logging
+    volumes: ["./config/launch/mail-relay.sh:/launch/mail-relay.sh:ro", "./config/launch/mail-relay.conf:/launch/mail-relay.conf:ro"]
+    networks:
+      relay-link: {ipv4_address: "${LAUNCH_RELAY_PREFIX:-172.29.254}.2"}
+      launch-mail:
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, nginx, -t, -c, /tmp/nginx.conf]
 
   auth-service:
     <<: *app
@@ -84,7 +106,10 @@ services:
       launch-data:
       launch-kafka:
       # The issuer resolves here inside the stack, never through the public proxy.
-      launch-app: {aliases: [auth.ggyaal.com]}
+      launch-keys:
+      auth-bff: {aliases: [auth.ggyaal.com]}
+      auth-user: {aliases: [auth.ggyaal.com]}
+      auth-mail: {aliases: [auth.ggyaal.com]}
     depends_on:
       postgres: {condition: service_healthy}
       client-jwks: {condition: service_healthy}
@@ -95,6 +120,7 @@ services:
   notification-service:
     <<: *app
     user: "10003:10003"
+    extra_hosts: ["api.resend.com=${LAUNCH_RELAY_PREFIX:-172.29.254}.2"]
     mem_limit: 640m
     memswap_limit: 640m
     labels: {org.opencontainers.image.revision: "${LAUNCH_NOTIFICATION_REVISION:?Load the release env file}"}
@@ -121,10 +147,11 @@ services:
     networks:
       launch-data:
       launch-kafka:
-      launch-mail:
-      launch-app: {aliases: [notification-service.internal]}
+      relay-link:
+      auth-mail: {aliases: [notification-service.internal]}
     depends_on:
       postgres: {condition: service_healthy}
+      mail-relay: {condition: service_healthy}
     healthcheck:
       <<: *healthcheck
       test: [CMD, sh, /launch/app.sh, health, "https://notification-service.internal:8443/api/v1/notifications", "401"]
@@ -154,7 +181,8 @@ services:
     networks:
       launch-data:
       launch-kafka:
-      launch-app: {aliases: [user-service.internal]}
+      auth-user:
+      user-bff: {aliases: [user-service.internal]}
     depends_on:
       postgres: {condition: service_healthy}
     healthcheck:
@@ -182,8 +210,9 @@ services:
       - web-bff-signing.jwk
       - {source: web-bff.password, target: config/spring.data.redis.password}
     networks:
-      launch-data:
-      launch-app: {aliases: [web-bff.internal]}
+      launch-redis:
+      user-bff:
+      auth-bff: {aliases: [web-bff.internal]}
     depends_on:
       redis: {condition: service_healthy}
       auth-service: {condition: service_healthy}
@@ -195,9 +224,16 @@ services:
       test: [CMD, sh, /launch/app.sh, health, "https://web-bff.internal:29081/api/v1/session", "200"]
 
 networks:
-  launch-app:
+  launch-keys: {internal: true}
+  auth-bff: {internal: true}
+  auth-user: {internal: true}
+  auth-mail: {internal: true}
+  user-bff: {internal: true}
+  relay-link:
     internal: true
-  # Outbound HTTPS to the mail provider. Attach notification-service only.
+    ipam:
+      config: [{subnet: "${LAUNCH_RELAY_PREFIX:-172.29.254}.0/29"}]
+  # Outbound HTTPS to the mail provider. Attach mail-relay only.
   launch-mail:
   launch-kafka:
     external: true

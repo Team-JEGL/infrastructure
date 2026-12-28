@@ -8,6 +8,12 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 declare -A names=([auth-service]=AUTH [user-service]=USER [notification-service]=NOTIFICATION [web-bff]=BFF)
 
 javac --release 21 -d "$dir" "$root/config/launch/LaunchHealth.java"
+clients=$(mktemp --suffix=.jar)
+trap 'rm -f -- "$clients"' EXIT
+unzip -p "$dir/auth-service.jar" "BOOT-INF/lib/kafka-clients-*.jar" >"$clients"
+javac --release 17 -cp "$clients" -d "$dir" "$root/config/launch/LaunchLag.java"
+chmod 0444 "$dir/LaunchLag.class"
+rm -f -- "$clients"
 tmp=$(mktemp -- "$dir/release.env.XXXXXXXX")
 trap 'rm -f -- "$tmp"' EXIT
 while read -r service revision; do

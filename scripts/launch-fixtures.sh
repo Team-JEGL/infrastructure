@@ -51,9 +51,7 @@ for (const [file, kid] of [["auth-signing", "auth-service"], ["auth-notification
   writeFileSync(`${file}.jwk`, JSON.stringify({ ...jwk, kid, alg: "RS256", use: "sig" }), { mode: 0o600 });
 }
 JS
-public='{keys: [{kty, kid, alg, use, n, e}]}'
-jq "$public" web-bff-signing.jwk >web-bff.jwks.json
-jq "$public" auth-notification.jwk >svc-auth-service.jwks.json
+python3 "$root/scripts/launch-jwks.py" generate "$work/src"
 
 while IFS=$'\t' read -r file owner group mode _; do
   [[ $file == '#'* ]] || sudo install -o "$owner" -g "$group" -m "$mode" "$file" "$work/secrets/$file" </dev/null
