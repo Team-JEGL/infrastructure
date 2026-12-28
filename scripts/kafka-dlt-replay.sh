@@ -192,10 +192,14 @@ fi
 # Record progress only after every record was acknowledged: one call for all partitions. The tool prints
 # the offsets after the broker accepted them. It also exits 0 after an error, which it prints as
 # "Error: ...", so the run counts only if the client succeeded and printed exactly the wanted offsets.
+# The tool reads --from-file twice, so stdin goes through a temporary file inside the container.
 sort "$work/latest" >"$work/wanted"
 status=0
-tr : , <"$work/wanted" | kafka_stdin kafka-consumer-groups.sh --reset-offsets --group "$group" \
-  --from-file /dev/stdin --execute >"$work/commit" 2>"$work/commit.err" || status=$?
+# shellcheck disable=SC2016 # Expanded by the shell in the container.
+tr : , <"$work/wanted" | timeout 90 docker exec -i "$container" sh -c \
+  'file=$(mktemp) && trap "rm -f \"$file\"" EXIT && cat >"$file" && "$@" --from-file "$file"' sh \
+  /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server "$bootstrap" "${config[@]}" \
+  --reset-offsets --group "$group" --execute >"$work/commit" 2>"$work/commit.err" || status=$?
 if (( status != 0 )) || grep -q '^Error:' "$work/commit" ||
   ! reset_offsets_of "$work/commit" >"$work/recorded" || ! sort "$work/recorded" | cmp -s - "$work/wanted"; then
   cat "$work/commit" "$work/commit.err" >&2

@@ -210,6 +210,7 @@ for user in "${users[@]}"; do
   jaas+=" user_$user=\"${password[$user]}\""
 done
 jaas_server="$jaas username=\"admin\" password=\"${password[admin]}\";"
+# The JVM options shorten the start of the many short-lived clients, which is most of this check's time.
 cat >"$work/env" <<EOF
 CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk
 KAFKA_NODE_ID=1
@@ -235,6 +236,7 @@ KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR=1
 KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR=1
 KAFKA_NUM_PARTITIONS=3
 KAFKA_AUTO_CREATE_TOPICS_ENABLE=false
+KAFKA_JVM_PERFORMANCE_OPTS=-XX:TieredStopAtLevel=1 -XX:+UseSerialGC
 EOF
 timeout 120 docker run -d --name "$name" --network none --hostname localhost --env-file "$work/env" "$image" >/dev/null
 

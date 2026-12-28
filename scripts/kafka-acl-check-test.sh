@@ -27,6 +27,11 @@ cat >"$work/bin/docker" <<'MOCKED'
 #!/usr/bin/env bash
 # docker exec [-i] CONTAINER /opt/kafka/bin/TOOL ARGS...
 shift
+if [[ ${3:-} == sh ]]; then # exec -i CONTAINER sh -c SCRIPT sh TOOL ARGS...: the tool is this shim again
+  container=$2 script=$5
+  shift 6
+  exec sh -c "$script" sh "$0" exec "$container" "$@"
+fi
 stdin=''
 if [[ $1 == -i ]]; then stdin=$(cat); shift; fi
 tool=${2##*/}
@@ -40,7 +45,7 @@ while (( $# )); do
     --partition) partition=$2 ;;
     --topic) topic=$2 ;;
     --to-offset) to=$2 ;;
-    --from-file) from_file=1 ;;
+    --from-file) cat "$2" >/dev/null; stdin=$(cat "$2") from_file=1 ;; # like the tool, reads it twice
     --time) time=$2 ;;
   esac
   shift
