@@ -129,8 +129,12 @@ profile_row() {
 # answers lock contention and dependency failures with the same 503, so the
 # caller waits here before its next request instead of retrying a 503.
 profile_bff_unlocked() {
-  local session keys remaining deadline=$((SECONDS + 10))
+  local keys remaining deadline=$((SECONDS + 10))
+  # Keep the session ID out of child environments: a local inherits the caller's
+  # export attribute, and an inherited allexport would set it again on assignment.
+  local +x session
   session=$(awk '$6 == "__Host-session" { print $7 }' "$sc_work/bff.cookies" | base64 -d) || return
+  export -n session
   [[ $session =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 1
   while remaining=$((deadline - SECONDS)); (( remaining > 0 )); do
     # An existing session key shows only that the cookie names a live session. The
@@ -138,8 +142,8 @@ profile_bff_unlocked() {
     # Commands go through stdin to keep the session ID out of process arguments.
     # redis-cli can then exit 0 after an error, so only exact replies are accepted.
     keys=$({
-      cat "$state/data/redis.password"
-      printf 'EXISTS %s\n' "spring:session:sessions:$session" "web-bff:profile-lock:$session"
+      cat "$state/data/redis.password" &&
+        printf 'EXISTS %s\n' "spring:session:sessions:$session" "web-bff:profile-lock:$session"
     } | timeout -k 1 "$remaining" "${compose[@]}" exec -T redis sh -ec '
       IFS= read -r REDISCLI_AUTH
       export REDISCLI_AUTH
