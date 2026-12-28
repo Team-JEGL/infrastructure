@@ -125,14 +125,34 @@ profile_row() {
   e2e_sql user_db -c "SELECT revision, coalesce(bio, '') FROM profile WHERE user_id='$1'"
 }
 
-profile_bff_retry() {
-  local _
-  for _ in 1 2 3 4; do
-    if mn56_sc_bff_api "$@"; then return; fi
-    jq -e '.status == 503 and .code == "DEPENDENCY_UNAVAILABLE"' "$sc_work/bff-body.json" >/dev/null || return 1
-    sleep 1
+# Return once the BFF has released the lock of the sc_work session. The BFF
+# answers lock contention and dependency failures with the same 503, so the
+# caller waits here before its next request instead of retrying a 503.
+profile_bff_unlocked() {
+  local session keys deadline=$((SECONDS + 10))
+  session=$(awk '$6 == "__Host-session" { print $7 }' "$sc_work/bff.cookies" | base64 -d) || return
+  [[ $session =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 1
+  while true; do
+    # The session key must exist: it proves that the lock key names the right session.
+    # shellcheck disable=SC2016 # Expanded by the container's shell.
+    keys=$({ cat "$state/data/redis.password"; printf '%s\n' "$session"; } |
+      timeout 10 "${compose[@]}" exec -T redis sh -ec '
+        IFS= read -r REDISCLI_AUTH
+        IFS= read -r session
+        export REDISCLI_AUTH
+        redis-cli --raw EXISTS "spring:session:sessions:$session"
+        redis-cli --raw EXISTS "web-bff:profile-lock:$session"
+      ') || return
+    case $keys in
+      $'1\n0') return ;;
+      $'1\n1') ;;
+      *) echo 'BFF session lock state is unreadable' >&2; return 1 ;;
+    esac
+    if (( SECONDS >= deadline )); then
+      echo 'BFF session lock was not released' >&2
+      return 1
+    fi
   done
-  mn56_sc_bff_api "$@"
 }
 
 # The direct Auth token covers auth.oauth.clients[0].user-scopes. The second
@@ -185,11 +205,14 @@ mn56_profile_e2e() {
   mn56_sc_bff_login
   mn56_sc_bff_api PATCH me/profile 200 "${patch[@]}" '{"bio":"BFF edited"}' |
     jq -e --arg user "$other" '.userId == $user and .bio == "BFF edited"' >/dev/null
-  # The pinned BFF frees its per-session lock only after responding, so an immediate
-  # next request can get a 503 before it is processed. Retry only that 503.
-  profile_bff_retry GET me/profile 200 |
+  # BFF f8670c5 (mn56-revisions.tsv) locks the session for every profile request and
+  # releases it after responding. BFF 798a4bb (mn56-social-content-revisions.tsv)
+  # locks only token refresh and logout, so there the lock is normally already free.
+  profile_bff_unlocked
+  mn56_sc_bff_api GET me/profile 200 |
     jq -e --arg user "$other" '.userId == $user and .bio == "BFF edited"' >/dev/null
-  profile_bff_retry POST auth/logout 200 >/dev/null
+  profile_bff_unlocked
+  mn56_sc_bff_api POST auth/logout 200 >/dev/null
   [[ $(profile_row "$account") == "$before" ]]
   echo 'PASS profile edit: owner PATCH and re-read by token and BFF; missing user.profile:write 403, another user 403/400 and unchanged'
 }
