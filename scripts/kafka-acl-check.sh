@@ -513,15 +513,16 @@ dlt_replay_checks() {
 }
 send_failure_checks() {
   failures=0
-  local topic=badge.award.events dlt=badge.award.events.user-service.dlt waiting
+  local topic=badge.award.events dlt=badge.award.events.user-service.dlt
   echo 'CASE replay send failures leave the DLT offsets uncommitted'
-  # The write checks left records in this DLT; one more is written below.
-  waiting=$(($(wc -l <"$work/records/$dlt") + 1))
   pending() { # number of records the replay group still has to send
     local listed
     listed=$(replay) || return
     sed -nE 's/^DRY-RUN .* pending=([0-9]+) .*/\1/p' <<<"$listed"
   }
+  # Send what the write checks left in this DLT. The case then starts empty and with recorded offsets:
+  # replay-no-write sees only this DLT, and a group without any visible offset is refused before sending.
+  replay --execute >/dev/null
   second=$(uuid)
   second_record="$second"$'\t'"{\"type\":\"title.award.granted.v1\",\"data\":{\"awardId\":\"$second\"}}"
   expect_write allow user-service "$dlt" "$second_record"
@@ -533,8 +534,8 @@ send_failure_checks() {
   chmod 700 "$work/shim/docker"
   before=$(total "$topic")
   if PATH="$work/shim:$PATH" refused 'Producer exit status 1[.]' replay --execute &&
-    (( $(total "$topic") == before )) && [[ $(pending) == "$waiting" ]]; then
-    pass 'producer exit status 1 without output fails the replay and keeps the records pending'
+    (( $(total "$topic") == before )) && [[ $(pending) == 1 ]]; then
+    pass 'producer exit status 1 without output fails the replay and keeps the record pending'
   else
     fail 'producer exit status was ignored'
   fi
@@ -545,14 +546,14 @@ send_failure_checks() {
   done
   if refused 'TopicAuthorizationException' bash scripts/kafka-dlt-replay.sh --container "$name" \
     --bootstrap localhost:9092 --command-config /tmp/replay-no-write.properties --dlt "$dlt" --execute &&
-    (( $(total "$topic") == before )) && [[ $(pending) == "$waiting" ]]; then
-    pass 'refused send fails the replay and keeps the records pending'
+    (( $(total "$topic") == before )) && [[ $(pending) == 1 ]]; then
+    pass 'refused send fails the replay and keeps the record pending'
   else
     fail 'refused send was not reported as a failure'
   fi
-  if out=$(replay --execute) && grep -q " records=$waiting " <<<"$out" && (( $(total "$topic") == before + waiting )) &&
+  if out=$(replay --execute) && grep -q ' records=1 ' <<<"$out" && (( $(total "$topic") == before + 1 )) &&
     [[ $(pending) == 0 ]]; then
-    pass 'the pending records are sent once the cause is fixed'
+    pass 'the pending record is sent once the cause is fixed'
   else
     fail "retry after failure: ${out:-}"
   fi
