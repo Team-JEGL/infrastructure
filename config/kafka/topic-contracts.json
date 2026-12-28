@@ -12,7 +12,9 @@
     "reward-service": "754bdcc",
     "notification-service": "afab561",
     "community-service": "7436e10",
-    "social-service": "dc44715"
+    "social-service": "dc44715",
+    "content-service": "a267382",
+    "activity-service": "a93e5b8"
   },
   "topics": [
     {
@@ -248,6 +250,13 @@
         "content.catalog.item-approved.v2",
         "content.catalog.item-updated.v1",
         "content.catalog.item-rejected.v2"
+      ],
+      "producer": "content-service",
+      "consumers": [
+        {
+          "service": "activity-service",
+          "group": "activity-content-reference"
+        }
       ]
     },
     {
@@ -284,7 +293,7 @@
     },
     {
       "name": "activity.record.events",
-      "status": "candidate",
+      "status": "draft",
       "phases": [
         "E2"
       ],
@@ -292,7 +301,10 @@
         "activity.record.created.v1",
         "activity.record.verified.v1",
         "activity.record.corrected.v1"
-      ]
+      ],
+      "producer": "activity-service",
+      "key": "recordId",
+      "consumers": []
     },
     {
       "name": "schedule.events",
