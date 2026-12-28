@@ -176,7 +176,7 @@ request() {
     wget -O - --header "Host: $1" --header 'Forwarded: host=invalid' \
       --header 'X-Forwarded-For: spoof' --header 'X-Real-IP: spoof' \
       --header 'X-Forwarded-Host: spoof' --header 'X-Forwarded-Port: 80' \
-      --header 'X-Forwarded-Prefix: /evil' --header 'CF-Connecting-IP: spoof' \
+      --header 'X-Forwarded-Prefix: /evil' --header 'CF-Connecting-IP: 203.0.113.7' \
       --header 'Authorization: Bearer fake' --header 'Cookie: test=fake' \
       --header 'X-CSRF-Token: fake' --header "CF-Ray: ${ray-test}" \
       --header "X-Forwarded-Proto: ${proto-https}" "http://127.0.0.1:8080$2"
@@ -205,7 +205,7 @@ probe() {
     curl --silent --show-error --path-as-is --max-time 3 --noproxy '*' \
         -D /tmp/headers -o /tmp/body -w '%{http_code}' \
         -H "Host: ${probe_host:-ggyaal.com}" -H 'CF-Ray: test' -H 'X-Forwarded-Proto: https' \
-        "$@" "http://127.0.0.1:8080$route"
+        -H "CF-Connecting-IP: ${client_ip-203.0.113.7}" "$@" "http://127.0.0.1:8080$route"
 }
 header() {
     tr -d '\r' </tmp/headers | grep -Fix "$1" >/dev/null || { echo "Missing $1"; exit 1; }
@@ -294,8 +294,43 @@ header 'Location: https://issuer.invalid/login?state=fake'
 header 'Set-Cookie: sid=fake; Path=/; Secure; HttpOnly; SameSite=Lax'
 header 'Referrer-Policy: no-referrer'
 for route in session 'auth/callback?code=fake%2B%2F%3D&state=test%26x%3Fy'; do
-    expect "/api/v1/$route" "/api/v1/$route ggyaal.com https [] ggyaal.com 443 test=fake fake"
+    expect "/api/v1/$route" "/api/v1/$route ggyaal.com https [203.0.113.7] ggyaal.com 443 test=fake fake"
 done
+# The mock echoes every client address header, so the brackets must hold only the verified address.
+client_address() {
+    expected=$1
+    shift
+    [ "$(probe /api/v1/session -H 'X-Forwarded-For: 198.51.100.1, 198.51.100.2' \
+        -H 'X-Real-IP: 198.51.100.3' -H 'Forwarded: for=198.51.100.4' "$@")" = 200 ]
+    grep -Fq " [$expected] " /tmp/body || { echo "Unexpected client address: $(cat /tmp/body)"; exit 1; }
+}
+client_address 203.0.113.7
+client_ip=203.0.113.8 client_address 203.0.113.8
+client_ip=2001:db8:1:2::7 client_address 2001:db8:1:2::7
+client_ip=2001:DB8:1:2:0:0:0:7 client_address 2001:db8:1:2::7
+client_ip=::ffff:203.0.113.9 client_address ::ffff:203.0.113.9
+: >/tmp/requests
+no_client_address() {
+    [ "$(probe /api/v1/session -H 'X-Forwarded-For: 198.51.100.1' -H 'X-Real-IP: 198.51.100.3' \
+        -H 'Forwarded: for=198.51.100.4' "$@")" = 403 ] || { echo "Unverified client accepted: $*"; exit 1; }
+    tail -n 1 /var/log/nginx/web-edge.log | grep -Eq '^403 - - [0-9.]+ GET api$'
+}
+for bad in '' spoof 999.0.0.1 203.0.113.7:443 '[2001:db8::7]' 2001:db8::7::1 \
+    '203.0.113.7, 198.51.100.1' 0.0.0.0 10.0.0.1 100.64.0.1 127.0.0.1 169.254.0.1 172.16.0.1 \
+    192.168.0.1 :: ::1 fd00::1 fe80::1 ::ffff:10.0.0.1; do
+    client_ip=$bad no_client_address
+done
+# A repeated header is ambiguous even when both values are valid.
+no_client_address -H 'CF-Connecting-IP: 198.51.100.1'
+# Another peer cannot name a visitor, not even from the rest of the loopback block.
+no_client_address --interface 127.0.0.2
+[ ! -s /tmp/requests ]
+[ "$(client_ip='' probe /)" = 200 ]
+if grep -Eq '203[.]0[.]113[.]|198[.]51[.]100[.]|2001:db8' /var/log/nginx/web-edge.log /tmp/edge-error.log; then
+    echo 'Client address logged' >&2
+    exit 1
+fi
+echo 'Client address forwarding and spoof rejection OK'
 [ "$(probe /api/v1/me/profile)" = 200 ]
 [ "$(cat /tmp/body)" = /api/v1/me/profile ]
 write_probe() {
@@ -329,7 +364,7 @@ for occupant in plain other untrusted; do
     fi
 done
 start_mock bff
-expect "$callback" "$callback ggyaal.com https [] ggyaal.com 443 test=fake fake"
+expect "$callback" "$callback ggyaal.com https [203.0.113.7] ggyaal.com 443 test=fake fake"
 stop_mock
 echo 'BFF stop, replacement identity rejection and restart OK'
 for path in /api/v1/registrations /api/v1/accounts /api/v1/email-verifications /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.edge-ready /.env /assets/missing.js; do
