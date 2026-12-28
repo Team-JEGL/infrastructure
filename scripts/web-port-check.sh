@@ -23,9 +23,12 @@ class ComposeLoader(yaml.SafeLoader):
 
 ComposeLoader.add_constructor("!reset", ComposeLoader.construct_sequence)
 
+def scan_error(error):
+    raise SystemExit(f"cannot inspect {error.filename}: {error.strerror}")
+
 # Inspect every service, including inactive profiles and standalone overrides.
 def compose_candidates():
-    for root, dirs, files in os.walk("."):
+    for root, dirs, files in os.walk(".", onerror=scan_error):
         dirs[:] = [name for name in dirs if name not in (".git", ".ai")]
         for name in files:
             yield Path(root, name)

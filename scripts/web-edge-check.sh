@@ -34,7 +34,30 @@ bash "$fixtures/scripts/web-port-check.sh"
 sed 's/in compose_candidates():/in ():/' "$fixtures/scripts/web-port-check.sh" >"$fixtures/scripts/empty.sh"
 if bash "$fixtures/scripts/empty.sh" >"$fixtures/result" 2>&1; then exit 1; fi
 grep -q 'no Compose files inspected' "$fixtures/result"
-mkdir "$fixtures/nested"
+# Inject EACCES at directory enumeration even when root could read mode 000.
+mkdir "$tmp/inject"
+cat >"$tmp/inject/sitecustomize.py" <<'PYTHON'
+import errno
+import os
+
+scandir = os.scandir
+
+def deny_scan(path):
+    if isinstance(path, str) and os.path.basename(path) == "unreadable":
+        raise PermissionError(errno.EACCES, "Permission denied", path)
+    return scandir(path)
+
+os.scandir = deny_scan
+PYTHON
+mkdir "$fixtures"/{.git,.ai}/unreadable
+PYTHONPATH="$tmp/inject" bash "$fixtures/scripts/web-port-check.sh"
+mkdir "$fixtures/nested" "$fixtures/nested/unreadable"
+if PYTHONPATH="$tmp/inject" bash "$fixtures/scripts/web-port-check.sh" >"$fixtures/result" 2>&1; then
+  echo 'Unreadable directory skipped' >&2
+  exit 1
+fi
+grep -Fq 'cannot inspect ./nested/unreadable' "$fixtures/result"
+mkdir "$fixtures"/{.github,.ai-x}
 deny_compose() {
   printf '%s\n' "$2" >"$fixtures/$1"
   if bash "$fixtures/scripts/web-port-check.sh" >"$fixtures/result" 2>&1; then
@@ -50,7 +73,8 @@ deny_compose compose.ports.yaml 'x-p: &p {ports: ["0.0.0.0:8080:80"]}
 services: {probe: {<<: *p}}' 'unreviewed host port'
 deny_compose compose.ext.yaml 'services: {probe: {extends: base}}' 'extends is unsupported'
 deny_compose compose.inc.yaml 'include: [base.yaml]' 'include is unsupported'
-for name in compose.yml docker-compose.yaml nested/docker-compose.override.yml; do
+for name in compose.yml docker-compose.yaml nested/docker-compose.override.yml \
+    .github/compose.yaml .ai-x/compose.yaml; do
   deny_compose "$name" 'services: {probe: {profiles: [hidden], network_mode: host}}' 'unreviewed network mode'
 done
 sed -i '/^services:$/a\  probe: {image: scratch, network_mode: host}' "$fixtures/compose.local.yaml"
@@ -195,6 +219,9 @@ security_headers() {
 for bad in '/a%2fb' '/a;b' '/a//b'; do
     [ "$(probe "$bad")" = 400 ]
 done
+for bad in '/x/../a' '/a\b'; do
+    [ "$(probe / --request-target "$bad")" = 400 ]
+done
 # URL fragments are stripped by curl unless the raw request target is supplied.
 [ "$(probe / --request-target '/api/v1/session#x')" = 400 ]
 for bad in '/api//v1/session' '/api/v1/%73ession' '/x/../api/v1/session' \
@@ -205,7 +232,7 @@ for bad in '/api//v1/session' '/api/v1/%73ession' '/x/../api/v1/session' \
     case "$(probe "$bad")" in 400|404) ;; *) echo "Unexpected route: $bad"; exit 1 ;; esac
 done
 [ ! -s /tmp/requests ]
-for method in SYNTHETIC-METHOD-MARKER "$(printf '%0512d' 0 | tr 0 Z)"; do
+for method in GETX SYNTHETIC-METHOD-MARKER "$(printf '%0512d' 0 | tr 0 Z)"; do
     [ "$(probe /assets/app.js -X "$method")" = 405 ]
     tail -n 1 /var/log/nginx/web-edge.log | grep -Eq '^405 - - [0-9.]+ other asset$'
 done
