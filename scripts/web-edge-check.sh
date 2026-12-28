@@ -14,15 +14,45 @@ for assignment in MN56_PORT_18086=8080 MN56_PORT_18087=29081 MAILPIT_HTTP_PORT=2
   fi
 done
 umask 077
-fixtures=$(mktemp -d)
-trap 'rm -rf -- "$fixtures"' EXIT
+tmp=$(mktemp -d)
+fixtures=$tmp/.ai/worktree
+trap 'rm -rf -- "$tmp"' EXIT
 # Exercise both checks on disposable copies. No service is ever started.
-mkdir "$fixtures/scripts"
+mkdir -p "$fixtures/scripts"
 cp scripts/{resource-stack,web-port-check}.sh "$fixtures/scripts/"
 cp .env.example compose{,.local}.yaml "$fixtures/"
 printf 'services:\n  probe:\n    image: scratch\n    network_mode: host\n' >"$fixtures/compose.bad.yaml"
 if bash "$fixtures/scripts/web-port-check.sh" >"$fixtures/result" 2>&1; then exit 1; fi
 grep -q 'host or unreviewed network mode' "$fixtures/result"
+for hidden in .git .ai; do
+  mkdir -p "$fixtures/$hidden/worktrees"
+  cp "$fixtures/compose.bad.yaml" "$fixtures/$hidden/worktrees/"
+done
+rm "$fixtures/compose.bad.yaml"
+bash "$fixtures/scripts/web-port-check.sh"
+# Simulate a scan matching nothing while keeping Compose rendering intact.
+sed 's/in compose_candidates():/in ():/' "$fixtures/scripts/web-port-check.sh" >"$fixtures/scripts/empty.sh"
+if bash "$fixtures/scripts/empty.sh" >"$fixtures/result" 2>&1; then exit 1; fi
+grep -q 'no Compose files inspected' "$fixtures/result"
+mkdir "$fixtures/nested"
+deny_compose() {
+  printf '%s\n' "$2" >"$fixtures/$1"
+  if bash "$fixtures/scripts/web-port-check.sh" >"$fixtures/result" 2>&1; then
+    echo "Unsafe Compose accepted: $1" >&2
+    exit 1
+  fi
+  grep -Fq "$3" "$fixtures/result"
+  rm "$fixtures/$1"
+}
+deny_compose compose.merge.yaml 'x-n: &n {network_mode: host}
+services: {probe: {<<: *n}}' 'unreviewed network mode'
+deny_compose compose.ports.yaml 'x-p: &p {ports: ["0.0.0.0:8080:80"]}
+services: {probe: {<<: *p}}' 'unreviewed host port'
+deny_compose compose.ext.yaml 'services: {probe: {extends: base}}' 'extends is unsupported'
+deny_compose compose.inc.yaml 'include: [base.yaml]' 'include is unsupported'
+for name in compose.yml docker-compose.yaml nested/docker-compose.override.yml; do
+  deny_compose "$name" 'services: {probe: {profiles: [hidden], network_mode: host}}' 'unreviewed network mode'
+done
 sed -i '/^services:$/a\  probe: {image: scratch, network_mode: host}' "$fixtures/compose.local.yaml"
 if bash "$fixtures/scripts/web-port-check.sh" >"$fixtures/result" 2>&1; then exit 1; fi
 grep -q 'rendered host network' "$fixtures/result"
@@ -150,12 +180,23 @@ probe() {
     shift
     curl --silent --show-error --path-as-is --max-time 3 --noproxy '*' \
         -D /tmp/headers -o /tmp/body -w '%{http_code}' \
-        -H 'Host: ggyaal.com' -H 'CF-Ray: test' -H 'X-Forwarded-Proto: https' \
+        -H "Host: ${probe_host:-ggyaal.com}" -H 'CF-Ray: test' -H 'X-Forwarded-Proto: https' \
         "$@" "http://127.0.0.1:8080$route"
 }
 header() {
     tr -d '\r' </tmp/headers | grep -Fix "$1" >/dev/null || { echo "Missing $1"; exit 1; }
 }
+security_headers() {
+    header 'Cache-Control: no-store'
+    header "Referrer-Policy: ${1:-strict-origin}"
+    header "Content-Security-Policy: frame-ancestors 'none'"
+    header 'X-Content-Type-Options: nosniff'
+}
+for bad in '/a%2fb' '/a;b' '/a//b'; do
+    [ "$(probe "$bad")" = 400 ]
+done
+# URL fragments are stripped by curl unless the raw request target is supplied.
+[ "$(probe / --request-target '/api/v1/session#x')" = 400 ]
 for bad in '/api//v1/session' '/api/v1/%73ession' '/x/../api/v1/session' \
     '/api/v1/./session' '/api/v1/session%0A' '/api/v1/session%0D%0A' \
     '/api/v1/session%3Fadmin' '/api/v1/session;admin' '/api/v1/session%2Fadmin' \
@@ -164,16 +205,35 @@ for bad in '/api//v1/session' '/api/v1/%73ession' '/x/../api/v1/session' \
     case "$(probe "$bad")" in 400|404) ;; *) echo "Unexpected route: $bad"; exit 1 ;; esac
 done
 [ ! -s /tmp/requests ]
+for method in SYNTHETIC-METHOD-MARKER "$(printf '%0512d' 0 | tr 0 Z)"; do
+    [ "$(probe /assets/app.js -X "$method")" = 405 ]
+    tail -n 1 /var/log/nginx/web-edge.log | grep -Eq '^405 - - [0-9.]+ other asset$'
+done
 # Check before mock restarts truncate the request log. The sentinel never goes to stdout.
 marker=synthetic-verification-sentinel
 verify_url="https://ggyaal.com/verify?token=$marker"
 check_privacy() {
-    for file in /tmp/edge-access.log /tmp/edge-error.log /tmp/requests /tmp/body /tmp/headers; do
+    for file in /var/log/nginx/web-edge.log /tmp/edge-access.log /tmp/edge-error.log /tmp/requests /tmp/body /tmp/headers; do
         rc=0
         grep -aFq "$marker" "$file" || rc=$?
         [ "$rc" = 1 ] || { echo "Verification marker check failed: $file" >&2; exit 1; }
     done
 }
+[ "$(probe "/$marker" --header "Cookie: sid=$marker" --header "Referer: $verify_url")" = 200 ]
+check_privacy
+[ "$(probe_host=invalid.example probe "/$marker")" = 404 ]
+check_privacy
+for suffix in '%zz' '%00'; do
+    [ "$(probe "/$marker$suffix")" = 400 ]
+    check_privacy
+done
+[ "$(probe "/$marker" -H 'Content-Length: invalid')" = 400 ]
+check_privacy
+[ "$(probe "/$marker" -X POST -H 'Content-Length: 2097152')" = 413 ]
+check_privacy
+long_target=$(printf '/%s%09000d' "$marker" 0)
+[ "$(probe / --request-target "$long_target")" = 414 ]
+check_privacy
 for page in /verify /verify-email /VERIFY/; do
     [ "$(probe "$page?token=$marker")" = 200 ]
     header 'Referrer-Policy: no-referrer'
@@ -186,17 +246,22 @@ check_privacy
 for page in / /profile '/verify?token=fake' '/verify-email?token=fake'; do
     [ "$(probe "$page")" = 200 ]
     header 'Content-Type: text/html'
-    header "Content-Security-Policy: frame-ancestors 'none'"
-    header 'X-Content-Type-Options: nosniff'
     case "$page" in
-        /verify*) header 'Referrer-Policy: no-referrer' ;;
-        *) header 'Referrer-Policy: strict-origin' ;;
+        /verify*) security_headers no-referrer ;;
+        *) security_headers ;;
     esac
 done
 [ "$(probe /assets/app.js)" = 200 ]
+security_headers
 header 'Content-Type: application/javascript'
 [ "$(probe /assets/app.css)" = 200 ]
+security_headers
 header 'Content-Type: text/css'
+[ "$(probe /assets/missing.js)" = 404 ]
+security_headers
+grep -Eq '^200 200 [0-9]+[.][0-9]+ [0-9]+[.][0-9]+ GET api$' /var/log/nginx/web-edge.log
+grep -Eq '^200 - - [0-9]+[.][0-9]+ GET asset$' /var/log/nginx/web-edge.log
+awk 'NF != 6 || $6 !~ /^(page|asset|api|verification)$/ {exit 1}' /var/log/nginx/web-edge.log
 [ "$(probe /api/v1/auth/login)" = 302 ]
 header 'Location: https://issuer.invalid/login?state=fake'
 header 'Set-Cookie: sid=fake; Path=/; Secure; HttpOnly; SameSite=Lax'
@@ -222,6 +287,7 @@ blocked_bff() {
 }
 blocked_bff
 [ "$(probe /api/v1/session -H "Referer: $verify_url")" = 502 ]
+security_headers no-referrer
 check_privacy
 echo 'Verification link and downstream Referer/log checks OK'
 for occupant in plain other untrusted; do
@@ -242,7 +308,7 @@ echo 'BFF stop, replacement identity rejection and restart OK'
 for path in /api/v1/registrations /api/v1/accounts /api/v1/email-verifications /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.edge-ready /.env /assets/missing.js; do
     reject ggyaal.com "$path"
 done
-reject invalid.example /
+
 ln -s candidate /srv/web/swap
 mv -Tf /srv/web/swap /srv/web/current
 expect / NEXT
@@ -252,5 +318,7 @@ expect / SPA
 rm /srv/web/current/.edge-ready
 reject ggyaal.com / 503
 reject ggyaal.com /api/v1/session 503
+[ "$(probe /)" = 503 ]
+security_headers
 echo 'web edge routing OK'
 SH
