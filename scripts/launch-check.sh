@@ -329,12 +329,13 @@ check_containers() {
       .State.Health.Status == "healthy" and .RestartCount == 0' >/dev/null ||
       { echo "Unexpected container state: $service" >&2; return 1; }
   done
-  # A container refuses a JAR that is not the pinned one.
-  if error=$(timeout 60 "${compose[@]}" run --rm --no-deps -T -e "APP_SHA256=$(printf '0%.0s' {1..64})" auth-service 2>&1); then
+  # A container refuses a JAR that is not the pinned one. user-service has no fixed address, so a
+  # second container can start next to it.
+  if error=$(timeout 60 "${compose[@]}" run --rm --no-deps -T -e "APP_SHA256=$(printf '0%.0s' {1..64})" user-service 2>&1); then
     echo 'A JAR with another digest started' >&2
     return 1
   fi
-  [[ $error == *'app.jar does not match the pinned digest'* ]]
+  [[ $error == *'app.jar does not match the pinned digest'* ]] || { echo "$error" | tail -n 3 | cut -c1-300 >&2; return 1; }
 }
 check_no_leaks() {
   local -a ids
@@ -1080,6 +1081,27 @@ check_auth_administrator() {
   [[ $redirected == "$issuer/login" && $(logins) == "$before" ]]
   step 'PASS an administrator password gives no login and no code, the second factor stays closed'
 }
+auth_closed() { # Reads "METHOD TARGET" lines and sends them in one go. nginx must refuse every one.
+  local method target
+  local -a arguments=() targets=() results
+  while read -r method target; do
+    targets+=("$method $target")
+    if (( ${#arguments[@]} )); then arguments+=(--next); fi
+    if [[ $method == HEAD ]]; then arguments+=(--head); else arguments+=(--request "$method"); fi
+    arguments+=(--silent --path-as-is --max-time 5 --noproxy '*' --output /dev/null --request-target "$target"
+      -H 'Host: auth.ggyaal.com' -H 'X-Forwarded-Proto: https' -H 'CF-Ray: check' -H 'CF-Connecting-IP: 8.8.8.8'
+      --write-out '%{exitcode} %{http_code} [%header{x-frame-options}%header{location}]\n' http://127.0.0.1:8080/)
+  done
+  # curl's own exit code covers the last request only. The results hold the code of each.
+  mapfile -t results < <(in_tunnel curl "${arguments[@]}" </dev/null)
+  [[ ${#targets[@]} -gt 0 && ${#results[@]} == "${#targets[@]}" ]] || { echo "${#results[@]} answers to ${#targets[@]} requests" >&2; return 1; }
+  for method in "${!targets[@]}"; do
+    [[ ${results[method]} =~ ^0\ (400|404|405)\ \[\]$ ]] || { echo "${targets[method]}: ${results[method]}" >&2; return 1; }
+    # Only a malformed request or TRACE, which nginx refuses itself, may differ from 404.
+    if [[ ${results[method]} == '0 405 '* && ${targets[method]} != TRACE* ]]; then echo "${targets[method]}: 405" >&2; return 1; fi
+    if [[ ${results[method]} == '0 400 '* && ! ${targets[method]} =~ [%.\\#] ]]; then echo "${targets[method]}: 400" >&2; return 1; fi
+  done
+}
 check_auth_routes() {
   local path method status op_cookie='' redirected=''
   # Auth answers these itself, so the 404 below come from nginx.
@@ -1087,27 +1109,28 @@ check_auth_routes() {
     status=$(auth_call -o /dev/null -w '%{http_code}' "$issuer$path")
     expect_status 200 "$status" "Auth $path"
   done
-  for path in / /login/mfa /oauth2/token /oauth2/revoke /oauth2/introspect /oauth2/jwks /oauth2/register \
-    /oauth2/device_authorization /oauth2/device_verification /oauth2/par /userinfo /connect/logout /connect/register /logout /error \
-    /.well-known/openid-configuration /.well-known/oauth-authorization-server /actuator /actuator/health \
-    /api/v1/accounts /api/v1/email-verifications /api/v1/sessions /api/v1/internal/ai-accounts \
-    /login/webauthn.js /favicon.ico /index.html /.edge-ready; do
-    for method in GET POST; do auth_edge 404 nginx "$path" -X "$method"; done
-  done
-  for method in PUT PATCH DELETE OPTIONS TRACE; do
-    # nginx refuses TRACE itself.
-    for path in /login /oauth2/authorize /default-ui.css; do auth_edge '404|405' nginx "$path" -X "$method"; done
-  done
-  for path in /login /oauth2/authorize /default-ui.css; do auth_edge 404 nginx "$path" --head; done
-  for path in /oauth2/authorize /default-ui.css; do auth_edge 404 nginx "$path" -X POST; done
-  for path in /LOGIN /Login /login/ //login /./login /x/../login /login/. /login/../login /%6cogin /%6Cogin /login%2f /login%20 \
-    /login%00 /login%0a /login%3ferror '/login;x' '/login;x=/../../oauth2/token' '/login#x' '/login\..\oauth2\token' \
-    /login/%6dfa /login%2fmfa /login//mfa /login/../oauth2/token /login/..%2foauth2%2ftoken '/login/..;/oauth2/token' \
-    /login%252fmfa /OAuth2/authorize /oauth2//authorize /oauth2/./authorize /oauth2/authorize/ /oauth2/%61uthorize \
-    /oauth2%2fauthorize '/oauth2/authorize;a=b' /oauth2/authorize/../token /oauth2/authorize%2f..%2ftoken \
-    /default-ui.css/../oauth2/token /DEFAULT-UI.CSS /default-uiXcss https://auth.ggyaal.com/oauth2/token; do
-    auth_edge '400|404' nginx "$path"
-  done
+  # One request with all header checks, then the rest together.
+  auth_edge 404 nginx /oauth2/token -X POST
+  {
+    for path in / /login/mfa /oauth2/token /oauth2/revoke /oauth2/introspect /oauth2/jwks /oauth2/register \
+      /oauth2/device_authorization /oauth2/device_verification /oauth2/par /userinfo /connect/logout /connect/register \
+      /logout /error /.well-known/openid-configuration /.well-known/oauth-authorization-server /actuator /actuator/health \
+      /api/v1/accounts /api/v1/email-verifications /api/v1/sessions /api/v1/internal/ai-accounts \
+      /login/webauthn.js /favicon.ico /index.html /.edge-ready; do
+      printf '%s\n' "GET $path" "POST $path"
+    done
+    for path in /login /oauth2/authorize /default-ui.css; do
+      for method in HEAD PUT PATCH DELETE OPTIONS TRACE; do echo "$method $path"; done
+    done
+    printf 'POST %s\n' /oauth2/authorize /default-ui.css
+    printf 'GET %s\n' /LOGIN /Login /login/ //login /./login /x/../login /login/. /login/../login /%6cogin /%6Cogin /login%2f \
+      /login%20 /login%00 /login%0a /login%3ferror '/login;x' '/login;x=/../../oauth2/token' '/login#x' '/login\..\oauth2\token' \
+      /login/%6dfa /login%2fmfa /login//mfa /LOGIN/mfa /login/../oauth2/token /login/..%2foauth2%2ftoken '/login/..;/oauth2/token' \
+      /login%252fmfa /OAuth2/authorize /oauth2//authorize /oauth2/./authorize /oauth2/authorize/ /oauth2/%61uthorize \
+      /oauth2%2fauthorize '/oauth2/authorize;a=b' /oauth2/authorize/../token /oauth2/authorize%2f..%2ftoken \
+      /default-ui.css/../oauth2/token /DEFAULT-UI.CSS /default-uiXcss https://auth.ggyaal.com/oauth2/token
+  } >"$work/closed"
+  auth_closed <"$work/closed"
   # Headers cannot name another host, scheme or path, and foreign redirect targets are refused.
   auth_edge 302 auth "$(authorize_target synthetic-forwarded-state)" -H 'Accept: text/html' -H 'X-Forwarded-Host: evil.example' \
     -H 'X-Forwarded-Port: 8443' -H 'Forwarded: host=evil.example;proto=http' -H 'X-Original-URL: /oauth2/token' -H 'X-Rewrite-URL: /oauth2/token'
