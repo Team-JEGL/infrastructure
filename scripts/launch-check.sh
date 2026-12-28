@@ -483,7 +483,22 @@ run_tls() {
   done
   sql_is notification_db 'SELECT count(published_at) FROM email_request' 0
   sql_is auth_db 'SELECT count(published_at) FROM activation_outbox' 0
+  for service in user-service notification-service; do
+    if logged "$service" 'partitions assigned'; then
+      echo "$service consumed from Kafka under the wrong name" >&2
+      return 1
+    fi
+  done
   swap kafka right
+  for service in user-service notification-service; do
+    e2e_wait "$service consumers recover without a restart" logged "$service" 'partitions assigned'
+  done
+  # The Kafka producer loses its first producer ID request when that meets a TLS error, and never
+  # sends again. docs/launch-services.md tells operators to restart the producers.
+  timeout 120 "${compose[@]}" restart --no-deps auth-service user-service notification-service
+  for service in auth-service notification-service; do expect_certificate "$service" right; done
+  expect_certificate user-service wrong
+  refresh_addresses
   e2e_wait 'mail job published' sql_is notification_db 'SELECT count(published_at) FROM email_request' 1
   e2e_wait 'account event published' sql_is auth_db 'SELECT count(published_at) FROM activation_outbox' 1
   step 'PASS Kafka: three services refuse the wrong name and publish later'

@@ -83,6 +83,12 @@ bash scripts/launch-kafka.sh "$("${kafka[@]}" ps -q kafka)" "$ADMIN_CONFIG"   # 
 |client-jwks|client-jwks.internal|Auth|
 
 발급자 `https://auth.ggyaal.com`은 스택 안에서 네트워크 별칭으로 Auth 컨테이너에 연결된다.
+
+앱이 시작할 때 Kafka 인증서나 계정이 잘못되어 있었다면, 고친 뒤 Auth, User, 알림을 재시작한다.
+소비자는 10초마다 다시 연결하지만, 생산자는 첫 연결에서 인증 오류를 만나면 재시작하기 전까지
+이벤트를 보내지 못한다(kafka-clients 4.4.0). 상태 검사는 이 상태를 알아채지 못한다.
+보내지 못한 이벤트는 outbox에 남아 있다가 재시작 뒤 전송된다.
+
 메일 제공자는 공인 인증서를 쓰므로 알림 서비스만 공인 CA도 신뢰한다. 외부로 나가는
 네트워크도 알림 서비스에만 있다.
 
