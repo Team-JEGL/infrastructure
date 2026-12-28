@@ -11,6 +11,7 @@ mode=${1:?Supply static, flow, tls, jwks or restart}
 files=(-f compose.launch-data.yaml -f compose.launch.yaml)
 
 static_check() {
+  bash scripts/launch-monitor-test.sh
   python3 scripts/launch-jwks-test.py
   local config variable error
   export LAUNCH_SECRET_DIR=/nonexistent/secrets LAUNCH_RELEASE_DIR=/nonexistent/release LAUNCH_MAIL_FROM=no-reply@example.test
@@ -464,7 +465,22 @@ monitor() {
   MAX_PENDING=0 bash scripts/launch-monitor.sh "$(container postgres)" "$(container kafka)" /etc/kafka/secrets/admin.properties
 }
 check_recent_failures() {
-  local status=0
+  local status=0 result
+  # A single statement fixes now() for both fixtures and the real monitor query.
+  bash scripts/launch-monitor-test.sh "$work/inbox.sql"
+  result=$(e2e_sql notification_db -c "WITH delivery_inbox(state,failure_reason,created_at,updated_at) AS (
+    SELECT state,reason,now()-interval '1 day',now()-age*interval '1 second'
+    FROM (VALUES ('SENDING','ACCEPTANCE_UNKNOWN',120),
+                 ('SENDING','ACCEPTANCE_UNKNOWN',121),
+                 ('SENDING',NULL,240),
+                 ('SENDING','ACCEPTANCE_UNKNOWN',240),
+                 ('SENDING','ACCEPTANCE_UNKNOWN',241),
+                 ('READY','ACCEPTANCE_UNKNOWN',10),
+                 ('READY',NULL,10),
+                 ('SENT','ACCEPTANCE_UNKNOWN',150)) AS cases(state,reason,age))
+    $(cat "$work/inbox.sql")")
+  [[ $result == '6|86400|0|1|86400|3|4' ]]
+  step 'PASS retry and stalled mail window boundaries'
   e2e_wait 'no pending work before failure fixtures' monitor
   e2e_sql notification_db -c "INSERT INTO delivery_inbox(event_id,state,created_at)
     VALUES (gen_random_uuid(),'FAILED',now()-interval '1 day')"
@@ -483,8 +499,8 @@ check_recent_failures() {
   monitor >"$work/dlt-alert" || status=$?
   [[ $status == 1 ]]
   grep -Eq '^dlt[.]auth[.]account[.]events[.]user-service[.]dlt count=1 .*recent_dlt=1$' "$work/dlt-alert"
-  sleep 2
-  DLT_WINDOW_SECONDS=1 monitor >"$work/dlt-old"
+  sleep 121
+  DLT_WINDOW_SECONDS=120 monitor >"$work/dlt-old"
   grep -Eq '^dlt[.]auth[.]account[.]events[.]user-service[.]dlt count=1 .*recent_dlt=0$' "$work/dlt-old"
   step 'PASS retained DLT still counted after alert window closes'
 }
