@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 2,
+  "purpose": "Launch only. No DLT replay grants.",
+  "sourceRevisions": {
+    "auth-service": "056fffa",
+    "user-service": "1fa8a97",
+    "notification-service": "06be1fb",
+    "web-bff": "05410a5"
+  },
+  "principals": {
+    "auth-service": "User:auth-service",
+    "user-service": "User:user-service",
+    "notification-service": "User:notification-service"
+  },
+  "topics": [
+    {
+      "name": "auth.account.events",
+      "producers": [
+        "auth-service"
+      ],
+      "consumers": [
+        {
+          "principal": "user-service",
+          "group": "user-service-profile",
+          "deadLetter": {
+            "env": "USER_PROFILE_DEAD_LETTER_TOPIC"
+          }
+        }
+      ]
+    },
+    {
+      "name": "challenge.participation.events",
+      "producers": [],
+      "consumers": [
+        {
+          "principal": "notification-service",
+          "group": {
+            "env": "NOTIFICATION_CONSUMER_GROUP",
+            "suffix": ".web"
+          },
+          "deadLetter": {
+            "env": "NOTIFICATION_DLT_TOPIC"
+          }
+        }
+      ]
+    },
+    {
+      "name": "reward.level.events",
+      "producers": [],
+      "consumers": [
+        {
+          "principal": "notification-service",
+          "group": {
+            "env": "NOTIFICATION_CONSUMER_GROUP",
+            "suffix": ".web"
+          },
+          "deadLetter": {
+            "env": "NOTIFICATION_DLT_TOPIC"
+          }
+        },
+        {
+          "principal": "user-service",
+          "group": "user-service-growth",
+          "deadLetter": "reward.level.events.user-service.dlt"
+        }
+      ]
+    },
+    {
+      "name": "reward.experience.events",
+      "producers": [],
+      "consumers": [
+        {
+          "principal": "user-service",
+          "group": "user-service-growth",
+          "deadLetter": "reward.experience.events.user-service.dlt"
+        }
+      ]
+    },
+    {
+      "name": "badge.award.events",
+      "producers": [],
+      "consumers": [
+        {
+          "principal": "notification-service",
+          "group": {
+            "env": "NOTIFICATION_CONSUMER_GROUP",
+            "suffix": ".web"
+          },
+          "deadLetter": {
+            "env": "NOTIFICATION_DLT_TOPIC"
+          }
+        }
+      ]
+    },
+    {
+      "name": {
+        "env": "NOTIFICATION_DELIVERY_TOPIC"
+      },
+      "producers": [
+        "notification-service"
+      ],
+      "consumers": [
+        {
+          "principal": "notification-service",
+          "group": {
+            "env": "NOTIFICATION_CONSUMER_GROUP"
+          },
+          "deadLetter": {
+            "env": "NOTIFICATION_DLT_TOPIC"
+          }
+        }
+      ]
+    },
+    {
+      "name": "user.profile.events",
+      "producers": [
+        "user-service"
+      ],
+      "consumers": []
+    }
+  ],
+  "dltReplay": false
+}

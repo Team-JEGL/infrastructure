@@ -343,3 +343,7 @@ check_sequence_insert
 check_access
 check_admin_access
 echo 'Legacy 6-DB backup restored via explicit --legacy-6db with verified content, ACLs, sequence ownership and isolation.'
+
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  bash scripts/launch-data-check.sh
+fi
