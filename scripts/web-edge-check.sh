@@ -176,7 +176,7 @@ request() {
     wget -O - --header "Host: $1" --header 'Forwarded: host=invalid' \
       --header 'X-Forwarded-For: spoof' --header 'X-Real-IP: spoof' \
       --header 'X-Forwarded-Host: spoof' --header 'X-Forwarded-Port: 80' \
-      --header 'X-Forwarded-Prefix: /evil' --header 'CF-Connecting-IP: 203.0.113.7' \
+      --header 'X-Forwarded-Prefix: /evil' --header 'CF-Connecting-IP: 8.8.8.8' \
       --header 'Authorization: Bearer fake' --header 'Cookie: test=fake' \
       --header 'X-CSRF-Token: fake' --header "CF-Ray: ${ray-test}" \
       --header "X-Forwarded-Proto: ${proto-https}" "http://127.0.0.1:8080$2"
@@ -192,8 +192,13 @@ reject() {
 reject ggyaal.com / 503
 reject ggyaal.com /api/v1/session 503
 touch /srv/web/current/.edge-ready /srv/web/candidate/.edge-ready
+logged() {
+    tail -n 1 /var/log/nginx/web-edge.log | grep -Eq "$1" || { echo "Unexpected log, wanted: $1"; exit 1; }
+}
 proto=http reject ggyaal.com / 403
+logged '^403 - - [0-9.]+ GET page proto$'
 ray= reject ggyaal.com / 403
+logged '^403 - - [0-9.]+ GET page ray$'
 expect / SPA
 expect /profile SPA
 expect "/verify?token=fake" SPA
@@ -205,7 +210,7 @@ probe() {
     curl --silent --show-error --path-as-is --max-time 3 --noproxy '*' \
         -D /tmp/headers -o /tmp/body -w '%{http_code}' \
         -H "Host: ${probe_host:-ggyaal.com}" -H 'CF-Ray: test' -H 'X-Forwarded-Proto: https' \
-        -H "CF-Connecting-IP: ${client_ip-203.0.113.7}" "$@" "http://127.0.0.1:8080$route"
+        -H "CF-Connecting-IP: ${client_ip-8.8.8.8}" "$@" "http://127.0.0.1:8080$route"
 }
 header() {
     tr -d '\r' </tmp/headers | grep -Fix "$1" >/dev/null || { echo "Missing $1"; exit 1; }
@@ -234,7 +239,7 @@ done
 [ ! -s /tmp/requests ]
 for method in GETX SYNTHETIC-METHOD-MARKER "$(printf '%0512d' 0 | tr 0 Z)"; do
     [ "$(probe /assets/app.js -X "$method")" = 405 ]
-    tail -n 1 /var/log/nginx/web-edge.log | grep -Eq '^405 - - [0-9.]+ other asset$'
+    logged '^405 - - [0-9.]+ other asset ok$'
 done
 # Check before mock restarts truncate the request log. The sentinel never goes to stdout.
 marker=synthetic-verification-sentinel
@@ -286,15 +291,19 @@ security_headers
 header 'Content-Type: text/css'
 [ "$(probe /assets/missing.js)" = 404 ]
 security_headers
-grep -Eq '^200 200 [0-9]+[.][0-9]+ [0-9]+[.][0-9]+ GET api$' /var/log/nginx/web-edge.log
-grep -Eq '^200 - - [0-9]+[.][0-9]+ GET asset$' /var/log/nginx/web-edge.log
-awk 'NF != 6 || $6 !~ /^(page|asset|api|verification)$/ {exit 1}' /var/log/nginx/web-edge.log
+grep -Eq '^200 200 [0-9]+[.][0-9]+ [0-9]+[.][0-9]+ GET api ok$' /var/log/nginx/web-edge.log
+grep -Eq '^200 - - [0-9]+[.][0-9]+ GET asset ok$' /var/log/nginx/web-edge.log
+check_log_fields() {
+    awk 'NF != 7 || $6 !~ /^(page|asset|api|verification)$/ ||
+        $7 !~ /^(ok|proto|ray|peer|missing|multiple|invalid|nonpublic)$/ {exit 1}' /var/log/nginx/web-edge.log
+}
+check_log_fields
 [ "$(probe /api/v1/auth/login)" = 302 ]
 header 'Location: https://issuer.invalid/login?state=fake'
 header 'Set-Cookie: sid=fake; Path=/; Secure; HttpOnly; SameSite=Lax'
 header 'Referrer-Policy: no-referrer'
 for route in session 'auth/callback?code=fake%2B%2F%3D&state=test%26x%3Fy'; do
-    expect "/api/v1/$route" "/api/v1/$route ggyaal.com https [203.0.113.7] ggyaal.com 443 test=fake fake"
+    expect "/api/v1/$route" "/api/v1/$route ggyaal.com https [8.8.8.8] ggyaal.com 443 test=fake fake"
 done
 # The mock echoes every client address header, so the brackets must hold only the verified address.
 client_address() {
@@ -304,32 +313,83 @@ client_address() {
         -H 'X-Real-IP: 198.51.100.3' -H 'Forwarded: for=198.51.100.4' "$@")" = 200 ]
     grep -Fq " [$expected] " /tmp/body || { echo "Unexpected client address: $(cat /tmp/body)"; exit 1; }
 }
-client_address 203.0.113.7
-client_ip=203.0.113.8 client_address 203.0.113.8
-client_ip=2001:db8:1:2::7 client_address 2001:db8:1:2::7
-client_ip=2001:DB8:1:2:0:0:0:7 client_address 2001:db8:1:2::7
-client_ip=::ffff:203.0.113.9 client_address ::ffff:203.0.113.9
+# Visitor fixtures are well-known public DNS addresses. The container has no external network.
+client_address 8.8.8.8
+client_ip=1.1.1.1 client_address 1.1.1.1
+client_ip=2001:4860:4860::8888 client_address 2001:4860:4860::8888
+client_ip=2606:4700:4700:0:0:0:0:1111 client_address 2606:4700:4700::1111
+client_ip=2001:4860:4860::ABCD client_address 2001:4860:4860::abcd
+client_ip=::ffff:9.9.9.9 client_address ::ffff:9.9.9.9
+# nginx drops header names with underscores, so this alias cannot replace or duplicate the real one.
+client_address 8.8.8.8 -H 'CF_Connecting_IP: 1.1.1.1'
 : >/tmp/requests
+rm -f /tmp/denied.body /tmp/denied.headers
 no_client_address() {
-    [ "$(probe /api/v1/session -H 'X-Forwarded-For: 198.51.100.1' -H 'X-Real-IP: 198.51.100.3' \
-        -H 'Forwarded: for=198.51.100.4' "$@")" = 403 ] || { echo "Unverified client accepted: $*"; exit 1; }
-    tail -n 1 /var/log/nginx/web-edge.log | grep -Eq '^403 - - [0-9.]+ GET api$'
+    reason=$1
+    shift
+    [ "$(probe "${route_under_test:-/api/v1/session}" -H 'X-Forwarded-For: 1.1.1.1' -H 'X-Real-IP: 1.1.1.1' \
+        -H 'Forwarded: for=1.1.1.1' "$@")" = 403 ] || { echo "Unverified client accepted: $reason ${client_ip-} $*"; exit 1; }
+    logged "^403 - - [0-9.]+ GET api $reason\$"
+    # Every reason must look the same from outside.
+    grep -vi '^date:' /tmp/headers >/tmp/current.headers
+    if [ ! -e /tmp/denied.body ]; then
+        cp /tmp/body /tmp/denied.body
+        cp /tmp/current.headers /tmp/denied.headers
+    fi
+    cmp /tmp/body /tmp/denied.body
+    cmp /tmp/current.headers /tmp/denied.headers
 }
-for bad in '' spoof 999.0.0.1 203.0.113.7:443 '[2001:db8::7]' 2001:db8::7::1 \
-    '203.0.113.7, 198.51.100.1' 0.0.0.0 10.0.0.1 100.64.0.1 127.0.0.1 169.254.0.1 172.16.0.1 \
-    192.168.0.1 :: ::1 fd00::1 fe80::1 ::ffff:10.0.0.1; do
-    client_ip=$bad no_client_address
+long=$(printf '%04000d' 0 | sed 's/00000/:8888/g')
+for bad in spoof 8.8.8.8:443 '[2001:4860:4860::8888]' "2001:4860:4860$long" "::$(printf '%04000d' 0)"; do
+    client_ip=$bad no_client_address invalid
 done
-# A repeated header is ambiguous even when both values are valid.
-no_client_address -H 'CF-Connecting-IP: 198.51.100.1'
+# The first and last address of each denied block, plus values that only look like addresses.
+for bad in 999.0.0.1 2001:4860::1::1 1:2:3:4:5:6:7:8:9 \
+    0.0.0.0 0.255.255.255 10.0.0.0 10.255.255.255 100.64.0.0 100.127.255.255 127.0.0.1 127.255.255.255 \
+    169.254.0.0 169.254.255.255 172.16.0.0 172.31.255.255 192.0.0.0 192.0.0.255 192.0.2.0 192.0.2.255 \
+    192.31.196.0 192.31.196.255 192.52.193.0 192.52.193.255 192.88.99.0 192.88.99.255 \
+    192.168.0.0 192.168.255.255 192.175.48.0 192.175.48.255 198.18.0.0 198.19.255.255 \
+    198.51.100.0 198.51.100.255 203.0.113.0 203.0.113.255 224.0.0.0 239.255.255.255 240.0.0.0 255.255.255.255 \
+    :: ::1 64:ff9b::808:808 64:ff9b:1::1 100::1 100:0:0:1::1 1fff:ffff::1 \
+    2001::1 2001:1::1 2001:2::1 2001:3::1 2001:4:112::1 2001:10::1 2001:20::1 2001:30::1 2001:1ff:ffff::1 \
+    2001:db8::1 2001:db8:ffff::1 2002:808:808::1 2620:4f:8000::1 3fff::1 3fff:fff:ffff::1 \
+    4000::1 5f00::1 fc00::1 fdff::1 fe80::1 ff02::1 \
+    ::ffff:0.0.0.1 ::ffff:10.0.0.1 ::ffff:100.64.0.1 ::ffff:127.0.0.1 ::ffff:169.254.0.1 ::ffff:172.16.0.1 \
+    ::ffff:192.0.2.1 ::ffff:192.168.0.1 ::ffff:198.18.0.1 ::ffff:198.51.100.1 ::ffff:203.0.113.1 \
+    ::ffff:224.0.0.1 ::ffff:240.0.0.1 ::ffff:a00:1; do
+    client_ip=$bad no_client_address nonpublic
+done
+client_ip='' no_client_address missing
+client_ip='' no_client_address missing -H 'CF-Connecting-IP;'
+client_ip='' no_client_address missing -H 'CF_Connecting_IP: 8.8.8.8'
+client_ip='8.8.8.8, 1.1.1.1' no_client_address multiple
+# Repeated headers are ambiguous even when every value is valid or one is empty.
+no_client_address multiple -H 'CF-Connecting-IP: 1.1.1.1'
+no_client_address multiple -H 'cf-connecting-ip: 1.1.1.1'
+no_client_address multiple -H 'Cf-CoNnEcTiNg-Ip: 8.8.8.8'
+no_client_address multiple -H 'CF-Connecting-IP;'
+client_ip='' no_client_address multiple -H 'cf-connecting-ip;' -H 'CF-Connecting-IP: 8.8.8.8'
 # Another peer cannot name a visitor, not even from the rest of the loopback block.
-no_client_address --interface 127.0.0.2
+no_client_address peer --interface 127.0.0.2
+for route_under_test in /api/v1/auth/login '/api/v1/auth/callback?code=fake&state=test'; do
+    client_ip='' no_client_address missing
+done
+unset route_under_test
 [ ! -s /tmp/requests ]
+# Neighbours of denied blocks stay usable. These strings are header values only, never contacted.
+for good in 9.255.255.255 11.0.0.0 100.63.255.255 100.128.0.0 172.15.255.255 172.32.0.0 192.0.1.0 192.0.3.0 \
+    198.17.255.255 198.20.0.0 223.255.255.255 2001:200::1 2001:db7::1 2001:db9::1 2003::1 3fff:1000::1; do
+    client_ip=$good client_address "$good"
+done
 [ "$(client_ip='' probe /)" = 200 ]
-if grep -Eq '203[.]0[.]113[.]|198[.]51[.]100[.]|2001:db8' /var/log/nginx/web-edge.log /tmp/edge-error.log; then
-    echo 'Client address logged' >&2
-    exit 1
-fi
+logged '^200 - - [0-9.]+ GET page missing$'
+check_log_fields
+for file in /var/log/nginx/web-edge.log /tmp/edge-error.log; do
+    if grep -Fq -e 8.8.8.8 -e 1.1.1.1 -e 9.9.9.9 -e 192.0.2. -e 198.51.100. -e 4860 -e 4700 -e code=fake "$file"; then
+        echo "Client address or query logged: $file" >&2
+        exit 1
+    fi
+done
 echo 'Client address forwarding and spoof rejection OK'
 [ "$(probe /api/v1/me/profile)" = 200 ]
 [ "$(cat /tmp/body)" = /api/v1/me/profile ]
@@ -364,7 +424,7 @@ for occupant in plain other untrusted; do
     fi
 done
 start_mock bff
-expect "$callback" "$callback ggyaal.com https [203.0.113.7] ggyaal.com 443 test=fake fake"
+expect "$callback" "$callback ggyaal.com https [8.8.8.8] ggyaal.com 443 test=fake fake"
 stop_mock
 echo 'BFF stop, replacement identity rejection and restart OK'
 for path in /api/v1/registrations /api/v1/accounts /api/v1/email-verifications /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.edge-ready /.env /assets/missing.js; do
