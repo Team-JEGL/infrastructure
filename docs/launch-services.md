@@ -1,11 +1,12 @@
 # 첫 공개 서비스 구성
 
 [데이터 구성](launch-data.md) 위에서 auth-service, user-service, notification-service,
-web-bff를 실행한다. 호스트 포트는 게시하지 않는다. nginx, 터널, 가입 경로 공개는 다음 단계다.
+web-bff를 실행한다. 호스트 포트는 게시하지 않는다. nginx, 터널, 정적 파일은
+[외부 접속 구성](launch-edge.md)에 있다. 가입 경로 공개는 다음 단계다.
 
 |파일|역할|
 |---|---|
-|`compose.launch.yaml`|네 서비스와 client-jwks. 항상 `compose.launch-data.yaml` 뒤에 붙인다.|
+|`compose.launch.yaml`|네 서비스와 client-jwks, mail-relay, nginx, cloudflared. 항상 `compose.launch-data.yaml` 뒤에 붙인다.|
 |`compose.launch-kafka.yaml`|`compose.production.yaml` 뒤에 붙여 Kafka 네트워크를 내부 전용으로 만든다.|
 |`config/launch/apps/`, `kafka.env`|비밀이 아닌 앱 설정|
 |`config/launch/secrets.tsv`|비밀 파일 목록|
@@ -63,7 +64,7 @@ Kafka 브로커의 비밀은 `KAFKA_SECRET_DIR`에 따로 두고 uid 1000만 읽
 
 ## 기동 순서
 
-`OPS.env`에는 `LAUNCH_SECRET_DIR`, `LAUNCH_RELEASE_DIR`, `LAUNCH_MAIL_FROM`을 둔다.
+`OPS.env`에는 `LAUNCH_SECRET_DIR`, `LAUNCH_RELEASE_DIR`, `LAUNCH_MAIL_FROM`, `LAUNCH_WEB_DIR`을 둔다.
 배포 때 반드시 `LAUNCH_MAIL_FROM=no-reply@mail.ggyaal.com`을 넣는다.
 `KAFKA.env`의 `LAUNCH_MONITOR_DIR`은 배포별 디렉터리 밖에 있는 점검 전용 고정 절대 경로다.
 같은 값을 셸에도 설정한다. 최초 기동 전과 점검 코드 변경 시에만 아래처럼 설치한다.
@@ -84,6 +85,7 @@ kafka=(docker compose --env-file OPS.env --env-file KAFKA.env -p ggyaal-launch-k
 bash scripts/launch-kafka.sh "$("${kafka[@]}" ps -q kafka)" "$ADMIN_CONFIG"   # 3. 토픽과 ACL
 "${app[@]}" up -d --wait auth-service notification-service user-service       # 4. 마이그레이션
 "${app[@]}" up -d --wait web-bff                                              # 5. BFF
+"${app[@]}" up -d --wait nginx                                                # 6. nginx. 터널은 launch-edge.md
 ```
 
 - Kafka 프로젝트를 먼저 올려야 앱이 연결할 네트워크가 생긴다.
@@ -103,7 +105,7 @@ bash scripts/launch-kafka.sh "$("${kafka[@]}" ps -q kafka)" "$ADMIN_CONFIG"   # 
 |Auth|auth.ggyaal.com|web-bff, User, 알림|
 |User|user-service.internal|web-bff|
 |알림|notification-service.internal|Auth|
-|web-bff|web-bff.internal|Auth (백채널 로그아웃)|
+|web-bff|web-bff.internal|nginx, Auth (백채널 로그아웃). 클라이언트 인증서 필요|
 |client-jwks|client-jwks.internal|Auth|
 
 발급자 `https://auth.ggyaal.com`은 스택 안에서 네트워크 별칭으로 Auth 컨테이너에 연결된다.
@@ -131,6 +133,7 @@ TLS 종료와 인증서 검증은 알림에서 수행한다. 외부망은 중계
 |auth-bff, auth-user, auth-mail|Auth와 각각 BFF, User, 알림|
 |user-bff|User, BFF|
 |relay-link|알림, mail-relay|
+|edge-bff|BFF, nginx|
 
 공유 데이터망의 앱끼리도 TCP 접근이 가능하다. DB 계정과 Kafka ACL로 권한을 구분한다.
 
@@ -155,10 +158,7 @@ TLS 종료와 인증서 검증은 알림에서 수행한다. 외부망은 중계
   끄는 설정이 없어 빈 토픽을 구독한다. 토픽과 ACL은 준비되어 있다.
 - User는 이미지 저장소 설정이 없으면 시작하지 않는다. 업로드를 제공하지 않으므로 연결할 수
   없는 자리표시 값을 넣었다.
-- `bff.registration-limits.trusted-proxies`가 비어 있어 가입 횟수 제한이 모든 요청을 한 출처로 센다.
-  nginx를 붙이는 단계에서 설정한다.
-
-다음 nginx 단계에서는 `GET /api/v1/profiles/{userId}/image`를 반드시 차단한다.
+- `GET /api/v1/profiles/{userId}/image`는 nginx가 404로 막는다.
 
 ## 시험
 
@@ -172,6 +172,7 @@ TLS 종료와 인증서 검증은 알림에서 수행한다. 외부망은 중계
 |tls|서버마다 이름이 틀린 인증서를 거부하고 인증서만 바꾸면 동작|
 |jwks|User와 알림의 공개 키 캐시를 비우고 같은 토큰으로 정상·이름 오류·복구 확인|
 |restart|컨테이너 재생성과 순서 없는 동시 시작 뒤의 동작|
+|edge|nginx 격리, mTLS, 접속자 주소, 정적 릴리스. [외부 접속 구성](launch-edge.md) 참고|
 
 실제 메일 발송, DNS, 운영 PC의 성능, 백업은 이 시험의 범위가 아니다.
 

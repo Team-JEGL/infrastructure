@@ -6,6 +6,7 @@ on:
       - 'compose.launch*.yaml'
       - 'compose.production.yaml'
       - 'config/launch/**'
+      - 'config/web/**'
       - 'scripts/launch-*'
       - 'scripts/kafka-acls.sh'
       - 'scripts/resource-build.sh'
@@ -75,7 +76,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [flow, tls, jwks, restart]
+        mode: [flow, tls, jwks, restart, edge]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

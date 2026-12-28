@@ -77,6 +77,13 @@ for name in compose.yml docker-compose.yaml nested/docker-compose.override.yml \
     .github/compose.yaml .ai-x/compose.yaml; do
   deny_compose "$name" 'services: {probe: {profiles: [hidden], network_mode: host}}' 'unreviewed network mode'
 done
+# Only the tunnel in the launch definition may join another namespace, and only that of nginx.
+printf 'services: {cloudflared: {network_mode: "service:nginx"}}\n' >"$fixtures/compose.launch.yaml"
+bash "$fixtures/scripts/web-port-check.sh"
+rm "$fixtures/compose.launch.yaml"
+deny_compose compose.launch.yaml 'services: {probe: {network_mode: "service:nginx"}}' 'unreviewed network mode'
+deny_compose compose.launch.yaml 'services: {cloudflared: {network_mode: "service:web-bff"}}' 'unreviewed network mode'
+deny_compose compose.other.yaml 'services: {cloudflared: {network_mode: "service:nginx"}}' 'unreviewed network mode'
 sed -i '/^services:$/a\  probe: {image: scratch, network_mode: host}' "$fixtures/compose.local.yaml"
 if bash "$fixtures/scripts/web-port-check.sh" >"$fixtures/result" 2>&1; then exit 1; fi
 grep -q 'rendered host network' "$fixtures/result"
@@ -97,6 +104,9 @@ for role in bff other untrusted; do
     -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$host") \
     -out "$fixtures/mock/$role.pem" 2>/dev/null
 done
+# The client certificate that nginx presents to the BFF.
+openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=edge-client \
+  -keyout "$fixtures/mock/client.key" -out "$fixtures/mock/client.pem" 2>/dev/null
 timeout 45 docker run --rm -i --pull never --network none \
   -v "$fixtures/mock:/mock:ro" \
   -v "$PWD/config/web/ggyaal.conf:/edge.conf:ro" --entrypoint sh "$image" -eu <<'SH'
@@ -115,6 +125,9 @@ http {
 }
 NGINX
 cp /mock/ca.pem /etc/nginx/web-bff-ca.pem
+cp /mock/client.pem /etc/nginx/web-bff-client.crt
+cp /mock/client.key /etc/nginx/web-bff-client.key
+echo '127.0.0.1 web-bff.internal' >>/etc/hosts
 nginx -t -c /tmp/check.conf
 nginx -c /tmp/check.conf
 start_mock() {
@@ -126,6 +139,8 @@ start_mock() {
 listen 127.0.0.1:29081 ssl;
 ssl_certificate /mock/$1.pem;
 ssl_certificate_key /mock/$1.key;
+ssl_client_certificate /mock/client.pem;
+ssl_verify_client on;
 TLS
     fi
     cat >/tmp/mock.conf <<'NGINX'
@@ -204,6 +219,9 @@ expect /profile SPA
 expect "/verify?token=fake" SPA
 expect /assets/app.js JS
 start_mock bff
+# The mock refuses clients without the certificate, so every proxied answer below proves mTLS.
+[ "$(curl -s -o /dev/null -w '%{http_code}' --cacert /mock/ca.pem https://web-bff.internal:29081/api/v1/session)" = 400 ]
+: >/tmp/requests
 probe() {
     route=$1
     shift
@@ -427,13 +445,37 @@ start_mock bff
 expect "$callback" "$callback ggyaal.com https [8.8.8.8] ggyaal.com 443 test=fake fake"
 stop_mock
 echo 'BFF stop, replacement identity rejection and restart OK'
-for path in /api/v1/registrations /api/v1/accounts /api/v1/email-verifications /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.edge-ready /.env /assets/missing.js; do
+for path in /api/v1/profiles/00000000-0000-7000-8000-000000000001/image /api/v1/profiles/me /api/v1/registrations /api/v1/accounts /api/v1/email-verifications /api/v1/spaces /api/v1/auth/backchannel-logout /api/v1/admin /actuator/health /.edge-ready /.env /assets/missing.js; do
     reject ggyaal.com "$path"
 done
 
 ln -s candidate /srv/web/swap
 mv -Tf /srv/web/swap /srv/web/current
 expect / NEXT
+# A page opened before the switch still loads the assets under /srv/web/previous.
+expect /assets/app.js JS
+reject ggyaal.com /assets/missing.js
+# nginx follows `current`, which every request above used, but no link inside a release.
+mkdir -p /srv/web/candidate/assets /srv/outside
+echo OUTSIDE >/srv/outside/leak.js
+cp /srv/outside/leak.js /srv/web/candidate/assets/plain.js
+expect /assets/plain.js OUTSIDE
+for release in candidate previous; do
+    ln -s /srv/outside/leak.js "/srv/web/$release/assets/leak.js"
+    ln -s /srv/outside "/srv/web/$release/assets/dir"
+    reject ggyaal.com /assets/leak.js
+    reject ggyaal.com /assets/dir/leak.js
+    rm "/srv/web/$release/assets/leak.js" "/srv/web/$release/assets/dir"
+done
+ln -s /srv/outside/leak.js /srv/web/candidate/leak.js
+expect /leak.js NEXT
+rm /srv/web/candidate/leak.js /srv/web/candidate/.edge-ready
+ln -s /srv/outside/leak.js /srv/web/candidate/.edge-ready
+reject ggyaal.com / 503
+rm /srv/web/candidate/.edge-ready
+touch /srv/web/candidate/.edge-ready
+expect / NEXT
+echo 'Links inside a release are not served'
 ln -s previous /srv/web/swap
 mv -Tf /srv/web/swap /srv/web/current
 expect / SPA

@@ -44,7 +44,10 @@ for path in compose_candidates():
     for service, spec in config.get("services", {}).items():
         if "extends" in spec:
             raise SystemExit(f"{path}: {service}: extends is unsupported")
-        if "network_mode" in spec and spec["network_mode"] not in ("none", "bridge"):
+        # The tunnel joins the nginx namespace. No other service may join one.
+        tunnel = str(path) == "compose.launch.yaml" and service == "cloudflared"
+        allowed = ("service:nginx",) if tunnel else ("none", "bridge")
+        if "network_mode" in spec and spec["network_mode"] not in allowed:
             raise SystemExit(f"{path}: {service}: host or unreviewed network mode")
         for mapping in spec.get("ports", []):
             match = re.fullmatch(r"127\.0\.0\.1:(\d+|\$\{(\w+):(?:-(\d+)|\?[^}]+)\}):\d+", str(mapping))

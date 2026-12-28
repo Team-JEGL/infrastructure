@@ -1,27 +1,32 @@
 #!/usr/bin/env bash
 # Checks the first-release definition in compose.launch.yaml.
 #   launch-check.sh static                        configuration only, no containers
-#   launch-check.sh flow|tls|jwks|restart RELEASE_DIR  disposable stack, GitHub Actions only
+#   launch-check.sh flow|tls|jwks|restart|edge RELEASE_DIR  disposable stack, GitHub Actions only
 # The stack uses the production files unchanged. Only secrets, the mail provider (a local receiver
 # under the name api.resend.com) and the project and network names differ.
 set -Eeuo pipefail
 umask 077
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-mode=${1:?Supply static, flow, tls, jwks or restart}
+mode=${1:?Supply static, flow, tls, jwks, restart or edge}
 files=(-f compose.launch-data.yaml -f compose.launch.yaml)
 
 static_check() {
   bash scripts/launch-monitor-test.sh
   python3 scripts/launch-jwks-test.py
+  bash scripts/launch-web-test.sh
   local config variable error
   export LAUNCH_SECRET_DIR=/nonexistent/secrets LAUNCH_RELEASE_DIR=/nonexistent/release LAUNCH_MAIL_FROM=no-reply@example.test
   export LAUNCH_MONITOR_DIR=/nonexistent/monitor KAFKA_CLUSTER_ID=check KAFKA_CONFIG_DIR=/nonexistent/config KAFKA_SECRET_DIR=/nonexistent/kafka
-  local -a required=(LAUNCH_SECRET_DIR LAUNCH_RELEASE_DIR LAUNCH_MAIL_FROM)
+  export LAUNCH_WEB_DIR=/nonexistent/web
+  local -a required=(LAUNCH_SECRET_DIR LAUNCH_RELEASE_DIR LAUNCH_MAIL_FROM LAUNCH_WEB_DIR)
   for variable in AUTH USER NOTIFICATION BFF; do
     export "LAUNCH_${variable}_REVISION=check" "LAUNCH_${variable}_SHA256=check"
     required+=("LAUNCH_${variable}_REVISION" "LAUNCH_${variable}_SHA256")
   done
   config=$(docker compose --env-file /dev/null "${files[@]}" config --format json)
+  # Starting everything must not connect the tunnel.
+  jq -e '.services | has("nginx") and (has("cloudflared") | not)' <<<"$config" >/dev/null
+  config=$(docker compose --env-file /dev/null "${files[@]}" --profile tunnel config --format json)
   python3 scripts/launch-ipam-check.py <<<"$config"
   if jq 'del(.networks["relay-link"].ipam.config[0].ip_range)' <<<"$config" |
     python3 scripts/launch-ipam-check.py 2>/dev/null; then
@@ -37,28 +42,41 @@ static_check() {
   done
   jq -e '
     def need($ok; $message): if $ok then . else error($message) end;
-    ["auth-service", "client-jwks", "mail-relay", "notification-service", "user-service", "web-bff"] as $new |
+    ["auth-service", "client-jwks", "cloudflared", "mail-relay", "nginx", "notification-service", "user-service", "web-bff"] as $new |
     need((.services | keys) == ($new + ["postgres", "redis"] | sort); "unexpected services") |
     need(all(.services[]; (.ports // []) == [] and .restart == "unless-stopped" and .healthcheck != null and
       (.image | test("@sha256:[0-9a-f]{64}$"))); "ports, restart, healthcheck or image pin") |
     need(all(.services[$new[]]; .read_only and .cap_drop == ["ALL"] and .privileged != true and
-      .security_opt == ["no-new-privileges:true"] and (.user | test("^1000[1-57]:")) and .cpus > 0 and .pids_limit > 0 and
+      .security_opt == ["no-new-privileges:true"] and (.user | test("^1000[1-57-9]:")) and .cpus > 0 and .pids_limit > 0 and
       (.mem_limit | tonumber) > 0 and .mem_limit == .memswap_limit); "hardening or limits") |
     need(([.services[$new[]].user] | unique | length) == ($new | length); "services must not share a user") |
-    need((.networks | with_entries(select(.key != "launch-mail" and .key != "launch-kafka")) | all(.[]; .internal)); "internal networks") |
-    need((.services | map_values(.networks | keys)) == {
+    need((.networks | with_entries(select(.key | IN("launch-mail", "launch-kafka", "edge-out") | not)) | all(.[]; .internal)); "internal networks") |
+    need(.services["web-bff"].environment.BFF_TRUSTED_PROXIES == .services.nginx.networks["edge-bff"].ipv4_address; "trusted proxy") |
+    need(.services.nginx.extra_hosts == ["web-bff.internal=" + .services["web-bff"].networks["edge-bff"].ipv4_address]; "BFF address") |
+    need((.services | map_values(.network_mode // empty)) == {"cloudflared": "service:nginx"}; "network namespace") |
+    need(all(.services[].volumes[]?; (.source // "" | test("docker[.]sock") | not)); "Docker socket") |
+    need(all(.services.nginx.volumes[]; .read_only); "nginx mounts") |
+    need((.services | map_values((.networks // {}) | keys)) == {
       "postgres":["launch-data"], "redis":["launch-redis"], "client-jwks":["launch-keys"],
       "mail-relay":["launch-mail","relay-link"],
       "auth-service":["auth-bff","auth-mail","auth-user","launch-data","launch-kafka","launch-keys"],
       "notification-service":["auth-mail","launch-data","launch-kafka","relay-link"],
       "user-service":["auth-user","launch-data","launch-kafka","user-bff"],
-      "web-bff":["auth-bff","launch-redis","user-bff"]
+      "nginx":["edge-bff","edge-out"], "cloudflared":[],
+      "web-bff":["auth-bff","edge-bff","launch-redis","user-bff"]
     }; "unexpected service network membership")
   ' <<<"$config" >/dev/null
   # Every service reads exactly the files that the manifest assigns to it.
   diff <(jq -r '.services | to_entries[] | .key as $s | .value.secrets[]?.source | "\(.) \($s)"' <<<"$config" | sort) \
-    <(awk -F'\t' '!/^#/ { if ($5 == "all") $5 = "auth-service client-jwks notification-service postgres redis user-service web-bff"
+    <(awk -F'\t' '!/^#/ { if ($5 == "all") $5 = "auth-service client-jwks nginx notification-service postgres redis user-service web-bff"
       n = split($5, readers, " "); for (i = 1; i <= n; i++) print $1, readers[i] }' config/launch/secrets.tsv | sort)
+
+  # Production runs the image that the routing checks use.
+  local image
+  image=$(sed -n 's/^image=nginx@//p' scripts/web-edge-check.sh)
+  [[ -n $image && $(jq -r .services.nginx.image <<<"$config") == *"@$image" ]] ||
+    { echo 'nginx differs from the image in scripts/web-edge-check.sh' >&2; exit 1; }
+  grep -Fxq 'server.ssl.client-auth=need' config/launch/apps/web-bff.properties
 
   local kafka
   kafka=$(docker compose --env-file /dev/null -f compose.production.yaml -f compose.launch-kafka.yaml config --format json)
@@ -84,7 +102,7 @@ CLIENTS
 }
 if [[ $mode == static ]]; then static_check; exit; fi
 
-[[ $mode =~ ^(flow|tls|jwks|restart)$ ]] || { echo "Unknown mode: $mode" >&2; exit 2; }
+[[ $mode =~ ^(flow|tls|jwks|restart|edge)$ ]] || { echo "Unknown mode: $mode" >&2; exit 2; }
 [[ ${GITHUB_ACTIONS:-} == true ]] || { echo 'Container checks run in GitHub Actions only.' >&2; exit 2; }
 LAUNCH_RELEASE_DIR=$(realpath -- "${2:?Supply the release directory}")
 export LAUNCH_RELEASE_DIR
@@ -104,6 +122,8 @@ export LAUNCH_MONITOR_DIR=$work/monitor
 install -D -m 0444 "$LAUNCH_RELEASE_DIR/LaunchLag.class" "$LAUNCH_MONITOR_DIR/LaunchLag.class"
 project="launch-$(cat /proc/sys/kernel/random/uuid)"
 export LAUNCH_SECRET_DIR=$work/secrets LAUNCH_CHECK_MAIL_DIR=$work/mail LAUNCH_KAFKA_NETWORK=$project-kafka
+export LAUNCH_WEB_DIR=$work/web
+install -d -m 0755 "$LAUNCH_WEB_DIR"
 export LAUNCH_MAIL_FROM=no-reply@example.test
 export KAFKA_CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk KAFKA_CONFIG_DIR=$work/kafka-config KAFKA_SECRET_DIR=$work/kafka-secrets
 compose=(docker compose --env-file "$LAUNCH_RELEASE_DIR/release.env" -p "$project" "${files[@]}" -f compose.launch-check.yaml)
@@ -116,7 +136,7 @@ cleanup() {
   if (( status != 0 )); then
     timeout 20 "${compose[@]}" ps -a >&2 || true
     # Values are synthetic. Keep the output short all the same.
-    timeout 30 "${compose[@]}" logs --no-color --tail 40 "${apps[@]}" client-jwks redis 2>&1 | cut -c1-600 >&2 || true
+    timeout 30 "${compose[@]}" logs --no-color --tail 40 "${apps[@]}" nginx client-jwks redis 2>&1 | cut -c1-600 >&2 || true
     timeout 30 "${kafka[@]}" logs --no-color --tail 30 2>&1 | cut -c1-400 >&2 || true
   fi
   timeout 90 "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || status=1
@@ -151,11 +171,13 @@ declare -a sc_bff_curl
 issuer=https://auth.ggyaal.com
 redirect=https://ggyaal.com/api/v1/auth/callback
 sc_bff=https://web-bff.internal:29081
+# web-bff accepts only clients of its own CA. These checks use the certificate of nginx.
+edge_client=(--cert "$src/edge-client.crt" --key "$src/edge-client.key")
 curl_args=(--noproxy '*' --silent --show-error --max-time 20 --cacert "$src/ca.crt")
 # Addresses can change when containers restart. nginx will send the same Host header.
 refresh_addresses() {
   auth_address=$(address auth-service)
-  sc_bff_curl=(curl "${curl_args[@]}" --resolve "web-bff.internal:29081:$(address web-bff)" -H 'Host: ggyaal.com')
+  sc_bff_curl=(curl "${curl_args[@]}" "${edge_client[@]}" --resolve "web-bff.internal:29081:$(address web-bff)" -H 'Host: ggyaal.com')
 }
 auth_call() { curl "${curl_args[@]}" --resolve "auth.ggyaal.com:443:$auth_address" "$@"; }
 
@@ -295,7 +317,7 @@ start_all() { start_infrastructure; prepare_kafka; start_apps; }
 
 check_containers() {
   local service error
-  for service in "${apps[@]}" client-jwks mail-relay; do
+  for service in "${apps[@]}" client-jwks mail-relay nginx; do
     docker inspect "$(container "$service")" | jq -e '.[0] | .HostConfig.ReadonlyRootfs and
       .HostConfig.CapDrop == ["ALL"] and .HostConfig.SecurityOpt == ["no-new-privileges:true"] and
       (.HostConfig.PortBindings // {}) == {} and .HostConfig.Memory > 0 and .HostConfig.MemorySwap == .HostConfig.Memory and
@@ -312,7 +334,7 @@ check_containers() {
 }
 check_no_leaks() {
   local -a ids
-  cat "$src"/*.password "$src"/*.secret "$work/token" >"$work/values"
+  cat "$src"/*.password "$src"/*.secret "$src/tunnel.token" "$work/token" >"$work/values"
   # The account password file has no final newline.
   { cat "$work/password"; echo; } >>"$work/values"
   mapfile -t ids < <("${compose[@]}" ps -aq)
@@ -414,6 +436,7 @@ probe_tls() { # NAME [HOST]: verifies the chain, and the name when HOST is given
   local -a options=()
   read -r _ port _ <<<"${tls[$name]}"
   if [[ $name == postgres ]]; then options+=(-starttls postgres); fi
+  if [[ $name == web-bff ]]; then options+=(-cert "$src/edge-client.crt" -key "$src/edge-client.key"); fi
   if [[ -n $host ]]; then options+=(-verify_hostname "$host"); fi
   timeout 10 openssl s_client -connect "$(address "$name"):$port" -CAfile "$src/ca.crt" -verify_return_error \
     "${options[@]}" </dev/null >"$work/tls.log" 2>&1
@@ -671,6 +694,14 @@ run_jwks() {
   done
 }
 
+restart_docker() { # IDS: every container on this machine
+  # Never restart a shared or self-hosted Docker daemon.
+  [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${RUNNER_OS:-} == Linux ]]
+  diff <(printf '%s\n' "$@" | sort) <(docker ps -aq --no-trunc | sort)
+  [[ $(docker info --format '{{.LiveRestoreEnabled}}') == false ]]
+  timeout 120 sudo systemctl restart docker
+}
+
 run_restart() {
   local email=restart@example.test
   local -a ids
@@ -711,15 +742,347 @@ run_restart() {
   signup second second@example.test
   step 'PASS after an unordered start: session kept, logout, login, edit and a new registration'
 
-  # Never restart a shared or self-hosted Docker daemon.
-  [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${RUNNER_OS:-} == Linux ]]
-  diff <(printf '%s\n' "${ids[@]}" | sort) <(docker ps -aq --no-trunc | sort)
-  [[ $(docker info --format '{{.LiveRestoreEnabled}}') == false ]]
-  timeout 120 sudo systemctl restart docker
+  restart_docker "${ids[@]}"
   e2e_wait_seconds=300 e2e_wait 'healthy after Docker daemon restart' all_healthy "${ids[@]}"
   refresh_addresses
   signup reboot reboot@example.test
   step 'PASS Docker daemon restart and mail delivery'
+}
+
+# The stand-in for cloudflared shares the namespace of nginx, like the real tunnel.
+in_tunnel() { "${compose[@]}" exec -T cloudflared "$@"; }
+edge() { # PORT PATH [CURL ARGS]: request as the tunnel sends it, for the visitor in $visitor
+  local port=$1 path=$2
+  shift 2
+  in_tunnel curl --silent --path-as-is --max-time 25 --noproxy '*' -H 'Host: ggyaal.com' -H 'X-Forwarded-Proto: https' \
+    -H 'CF-Ray: check' -H "CF-Connecting-IP: ${visitor:-8.8.8.8}" "$@" "http://127.0.0.1:$port$path"
+}
+edge_status() { # EXPECTED PATH [CURL ARGS]
+  local expected=$1 path=$2 status
+  shift 2
+  status=$(edge 8080 "$path" -o /dev/null -w '%{http_code}' "$@") ||
+    { local code=$?; echo "edge $path: curl exit $code" >&2; return "$code"; }
+  expect_status "$expected" "$status" "edge $path"
+}
+site_is() { [[ $(edge 8080 /) == "$1" ]]; }
+up_edge() { timeout 120 "${compose[@]}" up -d --wait --wait-timeout 110 --force-recreate nginx cloudflared; }
+pid_of() { docker inspect -f '{{.State.Pid}}' "$(container "$1")"; }
+edge_address() { # NAME
+  docker inspect "$(container "$1")" |
+    jq -er '.[0].NetworkSettings.Networks | to_entries[] | select(.key | endswith("_edge-bff")) | .value.IPAddress'
+}
+from() { # host|SERVICE COMMAND...: runs in that network namespace
+  local where=$1
+  shift
+  if [[ $where == host ]]; then "$@"; else sudo nsenter -t "$(pid_of "$where")" -n "$@"; fi
+}
+# shellcheck disable=SC2016 # Expanded by the inner shell.
+connects() { from "$1" timeout 5 bash -c ': <"/dev/tcp/$0/$1"' "$2" "$3" 2>/dev/null; } # WHERE ADDRESS PORT
+bff_call() { # WHERE [CURL ARGS]: sets the curl exit code and the HTTP status separately
+  local where=$1
+  shift
+  bff_exit=0
+  bff_status=$(from "$where" curl "${curl_args[@]}" --resolve "web-bff.internal:29081:$(edge_address web-bff)" \
+    -H 'Host: ggyaal.com' -o /dev/null -w '%{http_code}' "$@" https://web-bff.internal:29081/api/v1/session \
+    2>"$work/bff.error") || bff_exit=$?
+}
+bff_accepts() { # WHERE [CURL ARGS]
+  bff_call "$@"
+  [[ $bff_exit == 0 && $bff_status == 200 ]] || { bff_report "$1" 'did not accept'; return 1; }
+}
+# Only an alert about the client certificate counts. Every other failure means nothing was tested.
+bff_refuses() { # WHERE [CURL ARGS]
+  bff_call "$@"
+  if [[ ! $bff_exit =~ ^(35|55|56)$ || $bff_status != 000 ]] ||
+    ! grep -Eiq 'alert (certificate required|bad certificate|certificate unknown|unknown ca)' "$work/bff.error"; then
+    bff_report "$1" 'did not refuse the certificate of'
+    return 1
+  fi
+}
+bff_report() { echo "web-bff $2 $1: curl exit $bff_exit, HTTP $bff_status, $(cut -c1-200 "$work/bff.error")" >&2; }
+
+check_isolation() {
+  local where address listener
+  local -a addresses
+  mapfile -t addresses < <(docker inspect -f '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' \
+    "$(container nginx)" | awk NF)
+  [[ ${#addresses[@]} == 2 ]]
+  # The probe must notice a listener that is not limited to the loopback.
+  sudo nsenter -t "$(pid_of nginx)" -n timeout 12 python3 -m http.server 8082 --bind 0.0.0.0 --directory "$LAUNCH_WEB_DIR" >/dev/null 2>&1 &
+  listener=$!
+  for where in host web-bff; do
+    e2e_wait "control listener seen from $where" connects "$where" "$(edge_address nginx)" 8082
+  done
+  wait "$listener" || true # It ends by its time limit.
+  connects cloudflared 127.0.0.1 8080
+  # A failure to enter a namespace must not look like a blocked connection.
+  for where in web-bff client-jwks user-service; do from "$where" true; done
+  for address in 127.0.0.1 "${addresses[@]}"; do
+    for where in host web-bff client-jwks user-service; do
+      if connects "$where" "$address" 8080; then
+        echo "$where reaches nginx at $address" >&2
+        return 1
+      fi
+    done
+  done
+}
+# Failures that never reach a certificate decision must not pass as a refusal.
+not_a_refusal() { # CURL_EXIT HOST:PORT [CURL ARGS]
+  local expected=$1 target=$2
+  shift 2
+  if bff_refuses host --connect-to "web-bff.internal:29081:$target" "$@" 2>"$work/control"; then
+    echo "Counted as a refusal: $target" >&2
+    return 1
+  fi
+  [[ $bff_exit == "$expected" ]] || { cat "$work/control" >&2; return 1; }
+}
+check_refusal_controls() {
+  local servers port code=0
+  # One server accepts connections and stays silent, the other answers without TLS.
+  timeout 30 python3 -c '
+import http.server, socket, threading
+silent = socket.create_server(("127.0.0.1", 29097))
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1", 29098), http.server.SimpleHTTPRequestHandler).serve_forever).start()
+' >/dev/null 2>&1 &
+  servers=$!
+  for port in 29097 29098; do e2e_wait "control server $port" connects host 127.0.0.1 "$port"; done
+  not_a_refusal 28 127.0.0.1:29097 --max-time 2
+  not_a_refusal 35 127.0.0.1:29098
+  not_a_refusal 7 127.0.0.1:29099
+  not_a_refusal 6 missing.invalid:29081
+  kill "$servers" || true
+  wait "$servers" || true
+  # A valid certificate is not a refusal either.
+  if bff_refuses host "${edge_client[@]}" 2>/dev/null; then return 1; fi
+  # The status check passes the curl failure on, even when the expected status is 000.
+  edge_status 000 / --connect-to '::127.0.0.1:29099' 2>/dev/null || code=$?
+  [[ $code == 7 ]]
+}
+check_client_certificates() {
+  local where name
+  for where in host cloudflared; do
+    bff_accepts "$where" "${edge_client[@]}"
+    bff_refuses "$where"
+    # The same subject from another CA, and a server certificate from the internal CA.
+    for name in rogue user; do
+      bff_refuses "$where" --cert "$src/$name.crt" --key "$src/$name.key"
+    done
+  done
+  if in_tunnel test -e /etc/nginx/web-bff-client.key; then return 1; fi
+  "${compose[@]}" exec -T nginx test -r /etc/nginx/web-bff-client.key
+}
+
+# A second nginx with the production site file, where only the port, the log and one more allowed
+# path differ. The closed verification route is the one that shows which address web-bff counts.
+start_open_edge() {
+  # shellcheck disable=SC2016 # Expanded in the container.
+  "${compose[@]}" exec -T nginx sh -ec '
+    sed -e "s/127[.]0[.]0[.]1:8080/127.0.0.1:8081/" -e "s#/var/log/nginx/web-edge.log#/tmp/open.log#" \
+      -e "s#me/profile)#me/profile|email-verifications)#" /launch/ggyaal.conf >/tmp/open-site.conf
+    grep -q "|email-verifications)" /tmp/open-site.conf
+    sed -e "s#/launch/ggyaal.conf#/tmp/open-site.conf#" -e "s#/tmp/nginx.pid#/tmp/open.pid#" \
+      -e "s#/dev/stderr#/tmp/open-error.log#" /launch/edge.conf >/tmp/open.conf
+    nginx -c /tmp/open.conf'
+}
+visitor_session() { # Sets the cookie and token of a new anonymous session.
+  edge 8081 /api/v1/session -D - >"$work/visitor"
+  cookie=$(grep -io '__Host-session=[^;]*' "$work/visitor")
+  csrf=$(tr -d '\r' <"$work/visitor" | sed '1,/^$/d' | jq -er .csrfToken)
+}
+verification() { # EXPECTED VISITOR [CURL ARGS]
+  local expected=$1 visitor=$2 status
+  shift 2
+  status=$(edge 8081 /api/v1/email-verifications -X POST -H "Cookie: $cookie" -H "X-CSRF-Token: $csrf" \
+    -H 'Origin: https://ggyaal.com' -H 'Content-Type: application/json' -o /dev/null -w '%{http_code}' \
+    --data '{"token":"synthetic-invalid-token"}' "$@")
+  expect_status "$expected" "$status" "verification for $visitor $*"
+}
+check_visitor_address() {
+  local cookie csrf
+  start_open_edge
+  visitor_session
+  for _ in 1 2 3; do verification 400 8.8.8.8; done
+  verification 429 8.8.8.8
+  # A new session and forged headers stay in the exhausted source.
+  visitor_session
+  verification 429 8.8.8.8 -H 'X-Forwarded-For: 1.1.1.1'
+  verification 429 8.8.8.8 -H 'X-Forwarded-For: 1.1.1.1' -H 'X-Real-IP: 1.1.1.1' -H 'Forwarded: for=1.1.1.1'
+  verification 403 8.8.8.8 -H 'CF-Connecting-IP: 1.1.1.1'
+  # Another visitor is not affected, so the limit is not shared by everyone behind nginx.
+  verification 400 1.1.1.1 -H 'X-Forwarded-For: 8.8.8.8'
+  # A peer other than nginx is counted by its own address, whatever it claims.
+  local address status
+  for address in 9.9.9.1 9.9.9.2 9.9.9.3 9.9.9.4; do
+    status=$(curl "${curl_args[@]}" "${edge_client[@]}" --resolve "web-bff.internal:29081:$(edge_address web-bff)" \
+      -X POST -H 'Host: ggyaal.com' -H "Cookie: $cookie" -H "X-CSRF-Token: $csrf" -H 'Origin: https://ggyaal.com' \
+      -H 'Content-Type: application/json' -H "X-Forwarded-For: $address" --data '{"token":"synthetic-invalid-token"}' \
+      -o /dev/null -w '%{http_code}' https://web-bff.internal:29081/api/v1/email-verifications)
+    if [[ $address == 9.9.9.4 ]]; then expect_status 429 "$status" 'untrusted peer'; else expect_status 400 "$status" 'untrusted peer'; fi
+  done
+}
+check_closed_routes() {
+  local path image=/api/v1/profiles/00000000-0000-7000-8000-000000000001/image
+  edge_status 200 /api/v1/session
+  edge_status 401 /api/v1/me/profile
+  # web-bff itself asks for a login here, so the 404 comes from nginx.
+  bff_api probe GET "${image#/api/v1/}" 401 >/dev/null
+  edge_status 404 "$image"
+  for path in registrations email-verifications auth/backchannel-logout; do
+    edge_status 404 "/api/v1/$path" -X POST -H 'Content-Type: application/json' --data '{}'
+  done
+}
+
+site_release() { # NAME REVISION
+  mkdir -p "$work/dist-$1/assets"
+  echo "$1" >"$work/dist-$1/index.html"
+  echo "$1" >"$work/dist-$1/assets/$1.js"
+  bash scripts/launch-web.sh add "$work/dist-$1" "$2"
+}
+check_releases() { # Release one is live.
+  local two
+  two=$(printf '2%.0s' {1..40})
+  site_release two "$two"
+  site_is one
+  bash scripts/launch-web.sh approve "$two"
+  bash scripts/launch-web.sh switch "$two"
+  site_is two
+  edge_status 200 /assets/two.js
+  edge_status 200 /assets/one.js
+  bash scripts/launch-web.sh rollback
+  site_is one
+  chmod u+w "$LAUNCH_WEB_DIR/releases/$two/index.html"
+  echo damaged >>"$LAUNCH_WEB_DIR/releases/$two/index.html"
+  if bash scripts/launch-web.sh switch "$two"; then return 1; fi
+  site_is one
+  bash scripts/launch-web.sh close
+  edge_status 503 /
+  edge_status 503 /api/v1/session
+  bash scripts/launch-web.sh rollback
+  site_is one
+  edge_status 200 /api/v1/session
+}
+
+# Checks the pinned program, user and options. Without a network it cannot contact Cloudflare.
+check_cloudflared() {
+  local definition image error
+  local -a arguments
+  definition=$(docker compose --env-file "$LAUNCH_RELEASE_DIR/release.env" "${files[@]}" --profile tunnel config --format json |
+    jq -e .services.cloudflared)
+  image=$(jq -er .image <<<"$definition")
+  mapfile -t arguments < <(jq -er '.command[]' <<<"$definition")
+  local -a run=(timeout 60 docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true
+    --user "$(jq -er .user <<<"$definition")" -v "$LAUNCH_SECRET_DIR/tunnel.token:/run/secrets/tunnel.token:ro" "$image")
+  timeout 120 docker pull --quiet "$image"
+  if error=$("${run[@]}" "${arguments[@]}" 2>&1); then return 1; fi
+  echo "$error" | cut -c1-300
+  [[ $error == *'token is not valid'* ]]
+  mapfile -t arguments < <(jq -er '.healthcheck.test[2:][]' <<<"$definition")
+  if error=$("${run[@]}" "${arguments[@]}" 2>&1); then return 1; fi
+  echo "$error" | cut -c1-300
+  [[ $error == *'connection refused'* ]]
+}
+
+recreate_bff() { timeout 200 "${compose[@]}" up -d --no-deps --wait --wait-timeout 190 --force-recreate web-bff; }
+# shellcheck disable=SC2024 # This user owns the sources, only the targets need sudo.
+install_edge_client() { # SOURCE
+  local kind
+  for kind in crt key; do sudo tee "$LAUNCH_SECRET_DIR/edge-client.$kind" <"$src/$1.$kind" >/dev/null; done
+}
+
+# shellcheck disable=SC2024 # As above.
+run_edge() {
+  # Three verification attempts per address are enough to tell the sources apart.
+  export LAUNCH_TEST_VERIFICATION_LIMIT=3
+  local one id code
+  local -a ids
+  one=$(printf '1%.0s' {1..40})
+  check_cloudflared
+  step 'PASS the pinned cloudflared reads its token file and refuses the synthetic value'
+  start_all
+  [[ -z $(container cloudflared) ]]
+  export COMPOSE_PROFILES=tunnel
+  up_edge
+  check_containers
+  edge_status 503 /
+  edge_status 503 /api/v1/session
+  site_release one "$one"
+  edge_status 503 /
+  bash scripts/launch-web.sh approve "$one"
+  bash scripts/launch-web.sh switch "$one"
+  site_is one
+  edge 8080 '/api/v1/session?synthetic-query' | jq -e '.authenticated == false' >/dev/null
+  step 'PASS a plain start leaves the tunnel out, the site answers 503 until a release is approved'
+  check_isolation
+  step 'PASS neither the host nor another network reaches nginx'
+  check_refusal_controls
+  step 'PASS timeouts, closed ports, unknown names and plain HTTP do not count as a refused certificate'
+  check_client_certificates
+  step 'PASS web-bff refuses callers without a certificate or with one from another CA'
+  anonymous_session probe
+  check_closed_routes
+  step 'PASS profile images, registration and verification stay closed'
+  check_visitor_address
+  step 'PASS forged address headers do not change the source that web-bff counts'
+  check_releases
+  step 'PASS release switch, rollback, damaged release and closed site'
+  e2e_wait 'access log' logged nginx '200 200 [0-9.]+ [0-9.]+ GET api ok$'
+  if logged nginx '8[.]8[.]8[.]8|1[.]1[.]1[.]1|synthetic-query'; then return 1; fi
+  step 'PASS the access log has request classes but no addresses or queries'
+
+  # The CA rotation in docs/launch-edge.md: trust both, then only one.
+  cat "$src/bff-client-ca.crt" "$src/rogue-ca.crt" | sudo tee "$LAUNCH_SECRET_DIR/bff-client-ca.crt" >/dev/null
+  sudo bash scripts/launch-secrets-check.sh "$LAUNCH_SECRET_DIR"
+  recreate_bff
+  edge_status 200 /api/v1/session
+  bff_accepts host --cert "$src/rogue.crt" --key "$src/rogue.key"
+  step 'PASS nginx reconnects to a recreated web-bff without a reload, which trusts two client CAs'
+  sudo tee "$LAUNCH_SECRET_DIR/bff-client-ca.crt" <"$src/bff-client-ca.crt" >/dev/null
+  recreate_bff
+  edge_status 200 /api/v1/session
+  bff_refuses host --cert "$src/rogue.crt" --key "$src/rogue.key"
+  step 'PASS web-bff refuses the removed client CA'
+
+  # A restarted owner gets a new namespace. The tunnel keeps the old one and must not work.
+  timeout 60 docker restart "$(container nginx)" >/dev/null
+  e2e_wait 'nginx healthy again' all_healthy "$(container nginx)"
+  code=0
+  edge 8080 / -o /dev/null || code=$?
+  [[ $code == 7 ]] || { echo "Tunnel after a restart of nginx alone: curl exit $code, expected 7" >&2; return 1; }
+  id=$(container nginx)
+  up_edge
+  [[ $(container nginx) != "$id" ]]
+  [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$(container cloudflared)") == "container:$(container nginx)" ]]
+  site_is one
+  edge_status 200 /api/v1/session
+  check_isolation
+  step 'PASS recreating nginx and the tunnel together reconnects both'
+
+  # nginx with a certificate from another CA cannot use the API.
+  install_edge_client rogue
+  up_edge
+  site_is one
+  edge_status 502 /api/v1/session
+  install_edge_client edge-client
+  up_edge
+  edge_status 200 /api/v1/session
+  step 'PASS nginx with a foreign certificate gets 502 and recovers with the right one'
+
+  : >"$work/token" # This mode sends no mail and creates no account.
+  openssl rand -hex 24 | tr -d '\n' >"$work/password"
+  check_no_leaks
+  step 'PASS no secret value in container metadata or logs'
+
+  # Like a host reboot. Docker may leave the tunnel stopped or in a dead namespace, so the
+  # documented command follows.
+  mapfile -t ids < <("${compose[@]}" ps -aq; container kafka)
+  restart_docker "${ids[@]}"
+  mapfile -t ids < <(for id in "${apps[@]}" nginx; do container "$id"; done)
+  e2e_wait_seconds=300 e2e_wait 'applications healthy after the Docker restart' all_healthy "${ids[@]}"
+  docker inspect -f 'tunnel after the Docker restart: {{.State.Status}}' "$(container cloudflared)"
+  up_edge
+  site_is one
+  edge_status 200 /api/v1/session
+  step 'PASS nginx and the tunnel recover after a Docker restart'
 }
 
 timeout 240 "${kafka[@]}" pull --quiet
