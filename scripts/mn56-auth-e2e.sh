@@ -129,30 +129,30 @@ profile_row() {
 # answers lock contention and dependency failures with the same 503, so the
 # caller waits here before its next request instead of retrying a 503.
 profile_bff_unlocked() {
-  local session keys deadline=$((SECONDS + 10))
+  local session keys remaining deadline=$((SECONDS + 10))
   session=$(awk '$6 == "__Host-session" { print $7 }' "$sc_work/bff.cookies" | base64 -d) || return
   [[ $session =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 1
-  while true; do
-    # The session key must exist: it proves that the lock key names the right session.
-    # shellcheck disable=SC2016 # Expanded by the container's shell.
-    keys=$({ cat "$state/data/redis.password"; printf '%s\n' "$session"; } |
-      timeout 10 "${compose[@]}" exec -T redis sh -ec '
-        IFS= read -r REDISCLI_AUTH
-        IFS= read -r session
-        export REDISCLI_AUTH
-        redis-cli --raw EXISTS "spring:session:sessions:$session"
-        redis-cli --raw EXISTS "web-bff:profile-lock:$session"
-      ') || return
+  while remaining=$((deadline - SECONDS)); (( remaining > 0 )); do
+    # An existing session key shows only that the cookie names a live session. The
+    # lock key prefix comes from ProfileSessionLock.kt at both pinned BFF revisions.
+    # Commands go through stdin to keep the session ID out of process arguments.
+    # redis-cli can then exit 0 after an error, so only exact replies are accepted.
+    keys=$({
+      cat "$state/data/redis.password"
+      printf 'EXISTS %s\n' "spring:session:sessions:$session" "web-bff:profile-lock:$session"
+    } | timeout -k 1 "$remaining" "${compose[@]}" exec -T redis sh -ec '
+      IFS= read -r REDISCLI_AUTH
+      export REDISCLI_AUTH
+      exec redis-cli --raw
+    ') || { echo 'BFF session lock lookup failed or timed out' >&2; return 1; }
     case $keys in
-      $'1\n0') return ;;
+      $'1\n0') if (( SECONDS < deadline )); then return 0; fi ;;
       $'1\n1') ;;
       *) echo 'BFF session lock state is unreadable' >&2; return 1 ;;
     esac
-    if (( SECONDS >= deadline )); then
-      echo 'BFF session lock was not released' >&2
-      return 1
-    fi
   done
+  echo 'BFF session lock was not confirmed released in time' >&2
+  return 1
 }
 
 # The direct Auth token covers auth.oauth.clients[0].user-scopes. The second
