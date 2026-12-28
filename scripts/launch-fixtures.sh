@@ -26,6 +26,23 @@ issue web-bff web-bff.internal
 issue client-jwks client-jwks.internal
 issue mail api.resend.com
 issue wrong wrong.internal
+# Client certificates for web-bff come from their own CA. `rogue` has the same name from another CA.
+for name in bff-client-ca rogue-ca; do
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$name" -keyout "$name.key" -out "$name.crt" 2>/dev/null
+done
+client() { # FILE CA NAME
+  openssl req -newkey rsa:2048 -nodes -subj "/CN=$3" -keyout "$1.key" -out "$1.csr" 2>/dev/null
+  openssl x509 -req -in "$1.csr" -CA "$2.crt" -CAkey "$2.key" -days 2 \
+    -extfile <(echo extendedKeyUsage=clientAuth) -out "$1.crt" 2>/dev/null
+}
+client edge-client bff-client-ca nginx
+client rogue rogue-ca nginx
+for name in auth-client web-bff-probe; do
+  client "$name" bff-client-ca "$name"
+  openssl pkcs12 -export -inkey "$name.key" -in "$name.crt" -passout pass:changeit -out "$name.p12"
+done
+# Not a tunnel token. The real cloudflared must refuse it.
+openssl rand -hex 32 >tunnel.token
 
 for name in postgres auth user notification web-bff kafka-admin kafka-health kafka-auth kafka-user kafka-notification; do
   openssl rand -hex 32 >"$name.password"

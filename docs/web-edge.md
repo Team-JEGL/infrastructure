@@ -1,5 +1,8 @@
 # ggyaal.com 동일 출처 전환안
 
+운영용 컨테이너, 클라이언트 인증서, 정적 릴리스 명령은 [첫 공개 외부 접속 구성](launch-edge.md)이
+기준이다. 이 문서는 그 구성이 쓰는 `config/web/ggyaal.conf`의 근거와 전환 조건을 설명한다.
+
 2026-12-28 KST 공개 조회에서 루트 A/AAAA는 Cloudflare, HTTPS HEAD /는 502였다.
 엣지 인증서 만료일은 2027-03-05 UTC다. 공개 TLS 1.3 호스트 검증은 성공했다.
 같은 날 01:01:33 KST의 cloudflared 기록에서 루트 요청과 규칙 0의 로컬 HTTP
@@ -39,7 +42,8 @@ MX/SPF/DKIM/DMARC 및 발신 도메인을 확인하고 기존 설정과 복귀 �
 
 ## 프록시가 확인하는 BFF 신원
 
-구현한 경로는 cloudflared → 루프백 HTTP 8080 → Nginx → 루프백 HTTPS 29081이다.
+구현한 경로는 cloudflared → 루프백 HTTP 8080 → Nginx → 전용망 web-bff.internal의 HTTPS 29081이다.
+Nginx는 전용 클라이언트 인증서를 제시하고 BFF는 인증서 없는 연결을 거부한다.
 Nginx는 매 연결에서 전용 CA 체인과 web-bff.internal 이름을 검증하고 SNI를 보낸다.
 검증 전에는 쿠키·CSRF·콜백 쿼리를 전송하지 않는다. 연결 거절, 평문, 다른 이름,
 미신뢰 인증서에는 502로 종료한다. 평문 대체 경로나 다른 서버 재시도는 없다.
@@ -63,9 +67,9 @@ web-bff 00e6432는 가입과 이메일 인증을 접속 출처별로 제한한�
 | --- | --- | --- | --- |
 | 접속자 → Cloudflare | 접속자 주소 | 없음. 접속자가 보낸 헤더는 근거가 아니다 | 루트가 Cloudflare 주소임은 공개 조회로 확인 |
 | Cloudflare → cloudflared → Nginx 8080 | cloudflared의 연결 대상은 127.0.0.1:8080 | CF-Connecting-IP를 기대 | 연결 대상은 운영 경로 조사로 확인. Nginx가 보는 연결 주소, 헤더 전달과 덮어쓰기는 **미확인** |
-| Nginx → BFF 29081 | 127.0.0.1로 설계 | X-Forwarded-For 값 하나 | 모의 BFF로 시험. 운영 BFF가 보는 주소는 **미확인** |
+| Nginx → BFF 29081 | 전용망의 nginx 고정 주소 | X-Forwarded-For 값 하나 | 모의 BFF와 CI의 실제 BFF로 시험. 운영 PC에서는 **미확인** |
 
-저장소에는 운영 cloudflared, Nginx, BFF의 Compose나 서비스 정의가 없다.
+cloudflared, Nginx, BFF의 서비스 정의는 `compose.launch.yaml`에 있다.
 
 - Nginx는 연결 주소가 정확히 127.0.0.1일 때만 CF-Connecting-IP를 읽는다. 다른
   루프백 주소와 사설망은 신뢰하지 않는다. 접속자가 보낸 X-Forwarded-For, X-Real-IP,
@@ -118,7 +122,7 @@ IANA의 [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/),
 
 | 설정 | 값 | 주의 |
 | --- | --- | --- |
-| `BFF_TRUSTED_PROXIES` | 같은 네트워크 네임스페이스에서 루프백으로 연결하면 `127.0.0.1` | BFF가 실제로 보는 Nginx 주소만 단일 주소로 지정한다. 컨테이너 경계를 넘으면 주소가 달라지므로 확인 후 정한다. 0.0.0.0/0이나 사설망 전체를 쓰지 않는다 |
+| `BFF_TRUSTED_PROXIES` | 전용망의 nginx 고정 주소 하나. Compose가 설정한다 | BFF가 실제로 보는 Nginx 주소만 단일 주소로 지정한다. 0.0.0.0/0이나 사설망 전체를 쓰지 않는다 |
 | `BFF_REGISTRATION_TOTAL_LIMIT` | 메일 공급자 한도와 예상 가입량으로 결정. 기본값 300 | 모든 접속자를 합친 가입 상한이다. 시간 창은 `BFF_REGISTRATION_TOTAL_WINDOW`이며 기본 1시간이다. 운영 값은 미정이다 |
 | `server.forward-headers-strategy` | `none` | BFF가 실제 연결 주소를 봐야 한다. 다른 값이면 기동하지 않는다. `server.tomcat.remoteip.remote-ip-header` 또는 `server.tomcat.remoteip.protocol-header`가 설정돼 있어도 기동하지 않는다 |
 | `BFF_SIGNING_JWK` | 비공개 JWK 파일 경로 | 모든 인스턴스에 같은 키를 마운트한다. 키가 다르면 제한 카운터가 나뉘어 실제 한도가 늘어난다. 교체하면 카운터가 새로 시작된다. 키를 저장소나 로그에 남기지 않는다 |

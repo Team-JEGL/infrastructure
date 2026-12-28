@@ -7,7 +7,17 @@ services:
   auth-service:
     environment: {JAVA_TOOL_OPTIONS: "${LAUNCH_TEST_DEBUG:-}"}
   web-bff:
-    environment: {JAVA_TOOL_OPTIONS: "${LAUNCH_TEST_DEBUG:-}"}
+    environment:
+      JAVA_TOOL_OPTIONS: "${LAUNCH_TEST_DEBUG:-}"
+      BFF_VERIFICATION_SOURCE_LIMIT: "${LAUNCH_TEST_VERIFICATION_LIMIT:-60}"
+  # Stands in for the tunnel. It shares the namespace but never contacts Cloudflare.
+  cloudflared:
+    image: nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    entrypoint: [sleep]
+    command: [infinity]
+    stop_grace_period: 1s
+    healthcheck:
+      test: [CMD, curl, --silent, --max-time, "5", --output, /dev/null, "http://127.0.0.1:8080/"]
   mail-receiver:
     restart: unless-stopped
     image: eclipse-temurin:25-jre-noble@sha256:04c0a4b8142d7076cdf29a1620086935887ecb45568a24fb881234863a94ef7a
@@ -22,4 +32,6 @@ services:
 
 networks:
   launch-mail:
+    internal: true
+  edge-out:
     internal: true
