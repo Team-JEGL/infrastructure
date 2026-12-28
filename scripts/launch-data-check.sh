@@ -10,6 +10,7 @@ cleanup() {
   rm -rf -- "$dir"
 }
 trap cleanup EXIT
+trap 'echo "Launch data check failed at line $LINENO" >&2' ERR
 for service in postgres auth user notification web-bff; do
   openssl rand -hex 32 >"$dir/$service.password"
 done
@@ -64,7 +65,7 @@ if error=$(pg auth auth_db 'SELECT 1' verify-full postgres user 2>&1); then exit
 
 # Re-run the real initializer against the existing role. Never print captured logs.
 if timeout 20 "${compose[@]}" exec -T -u postgres postgres \
-  /docker-entrypoint-initdb.d/10-launch.sh >"$dir/client.log" 2>&1; then exit 1; fi
+  bash /docker-entrypoint-initdb.d/10-launch.sh >"$dir/client.log" 2>&1; then exit 1; fi
 grep -Fq 'role "auth_service" already exists' "$dir/client.log"
 timeout 20 "${compose[@]}" logs --no-color postgres >"$dir/server.log" 2>&1
 grep -Fq 'role "auth_service" already exists' "$dir/server.log"
