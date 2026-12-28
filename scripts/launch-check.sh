@@ -14,6 +14,7 @@ static_check() {
   bash scripts/launch-monitor-test.sh
   python3 scripts/launch-jwks-test.py
   bash scripts/launch-web-test.sh
+  bash scripts/launch-install-test.sh
   local config variable error
   export LAUNCH_SECRET_DIR=/nonexistent/secrets LAUNCH_RELEASE_DIR=/nonexistent/release LAUNCH_MAIL_FROM=no-reply@example.test
   export LAUNCH_MONITOR_DIR=/nonexistent/monitor KAFKA_CLUSTER_ID=check KAFKA_CONFIG_DIR=/nonexistent/config KAFKA_SECRET_DIR=/nonexistent/kafka
@@ -94,7 +95,7 @@ auth.oauth.clients[1].service-scopes=notification.email:send
 CLIENTS
   # The Kafka contract was reviewed at the revisions that the release builds.
   local service revision
-  while read -r service revision; do
+  while read -r service revision _; do
     [[ $revision == "$(jq -er --arg s "$service" '.sourceRevisions[$s]' config/launch/kafka-acls.json)"* ]] ||
       { echo "Review config/launch/kafka-acls.json for $service $revision" >&2; exit 1; }
   done <scripts/launch-revisions.tsv

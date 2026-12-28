@@ -33,10 +33,10 @@ redis.key와 redis.acl은 Redis 실행 사용자, 앱 DB 암호는 postgres 실�
 
 ## Kafka 계약
 
-검토한 서비스 커밋은 auth-service 056fffa (ActivationOutbox),
-user-service ad302ff (ActivationConsumer, RewardGrowth, BadgeOwnership,
-TitleOwnership, ProfileOutbox), notification-service c7a04c7 (EmailOutbox,
-EmailEventListener, WebNotificationEvents), web-bff 05410a5 (Kafka 사용 없음).
+검토한 서비스 커밋은 auth-service 8693d24 (ActivationOutbox),
+user-service 1d95d9c (ActivationConsumer, RewardGrowth, BadgeOwnership,
+TitleOwnership, ProfileOutbox), notification-service 3e52724 (EmailOutbox,
+EmailEventListener, WebNotificationEvents), web-bff 7a8731a (Kafka 사용 없음).
 N은 NOTIFICATION_CONSUMER_GROUP, D는 NOTIFICATION_DLT_TOPIC이다.
 대문자 변수는 배포 시 실제 리터럴로 치환한다. 생산자는 토픽 Write/Describe,
 소비자는 토픽 Read/Describe와 그룹 Read, DLT 발행자는 해당 DLT Write/Describe다.

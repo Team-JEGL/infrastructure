@@ -10,22 +10,80 @@ web-bff를 실행한다. 호스트 포트는 게시하지 않는다. nginx, 터�
 |`compose.launch-kafka.yaml`|`compose.production.yaml` 뒤에 붙여 Kafka 네트워크를 내부 전용으로 만든다.|
 |`config/launch/apps/`, `kafka.env`|비밀이 아닌 앱 설정|
 |`config/launch/secrets.tsv`|비밀 파일 목록|
-|`scripts/launch-revisions.tsv`|배포할 서비스 커밋|
+|`scripts/launch-revisions.tsv`|배포할 서비스의 커밋, 릴리스 버전, JAR SHA-256|
+|`scripts/launch-install.sh`|고정한 릴리스를 받아 검증하고 설치한다.|
 
 client-jwks는 두 클라이언트의 공개 키만 제공하는 nginx다. Auth는 클라이언트 공개 키를
 HTTP(S) 주소로만 읽는데, 현재 이 키를 공개하는 서비스가 없다.
 
 ## 고정
 
-이미지는 다이제스트로 고정한다. JAR은 커밋 SHA로 빌드하고 SHA-256을 기록한다.
+이미지는 다이제스트로 고정한다. JAR은 네 서비스 저장소의 GitHub Release에서 받고
+`scripts/launch-revisions.tsv`에 고정한 값과 비교한다. 한 줄에 서비스 하나를 적는다.
 
-```sh
-bash scripts/resource-build.sh "$RELEASE" scripts/launch-revisions.tsv
-bash scripts/launch-release.sh "$RELEASE"   # release.env 작성
+```text
+서비스 커밋(40자) 버전(1.2.3) JAR의 SHA-256
+서비스 커밋(40자) unreleased unreleased
 ```
 
+둘째 형식은 아직 릴리스가 없다는 뜻이다. 한 서비스라도 `unreleased`이면 설치가 실패한다.
+소스 빌드로 대신하지 않는다.
+
+```sh
+bash scripts/launch-install.sh install "$STORE" "$RELEASE"
+```
+
+- `STORE`는 검증한 파일을 `서비스/v버전/`으로 보관하는 고정 디렉터리다. 이미 있는 버전은 다시 받지 않고 검증만 한다.
+- `RELEASE`는 배포마다 새로 정하는 디렉터리다. 네 JAR, 점검 클래스, `release.env`가 모두 준비된 뒤에 한 번에 생긴다.
+- 토큰 없이 정해진 태그의 세 파일만 받는다. 리다이렉트는 GitHub 파일 호스트로 한 번만 따라가며 크기와 시간을 제한한다.
+- `.sha256`, `release.json`, 실제 JAR이 모두 고정한 버전, 커밋, 해시와 같아야 저장한다.
+- 보관한 파일이 고정 값과 다르면 다시 받지 않고 실패한다. 디스크나 메모리 손상일 수 있으므로 원인을 확인한 뒤
+  해당 `서비스/v버전` 디렉터리를 지우고 다시 실행한다.
+- JDK 21 이상, curl 8.4 이상, jq, unzip이 필요하다.
+
 컨테이너는 시작할 때마다 JAR의 SHA-256을 `release.env` 값과 비교하고 다르면 종료한다.
-배포마다 새 디렉터리를 쓴다. 되돌릴 때는 이전 디렉터리와 그 `release.env`로 다시 올린다.
+
+CI의 종단 시험은 같은 파일의 커밋을 소스에서 빌드해 쓴다(`resource-build.sh`, `launch-release.sh`).
+`launch-release.sh`는 GitHub Actions 밖에서 실행되지 않는다. 종단 시험은 게시된 JAR 자체를 실행하지 않는다.
+
+### 첫 릴리스 순서
+
+1. **태그.** 종단 시험을 통과한, 이 파일에 고정된 커밋에 `ggyaal`이 각 저장소에서 `v1.0.0` 형식의 태그를 만든다.
+   태그는 고치거나 지울 수 없으므로 커밋을 먼저 확인한다.
+
+   ```sh
+   git tag v1.0.0 <고정한 커밋> && git push origin v1.0.0
+   ```
+
+2. **게시 확인.** 저장소의 Release 워크플로가 끝난 뒤 네 서비스 모두 확인한다.
+   `draft`는 false, `immutable`은 true, 파일은 정확히 세 개여야 한다.
+
+   ```sh
+   curl -fsS "https://api.github.com/repos/Team-JEGL/$SERVICE/releases/tags/v1.0.0" |
+     jq '{draft, immutable, files: [.assets[] | {name, digest}]}'
+   curl -fsSL "https://github.com/Team-JEGL/$SERVICE/releases/download/v1.0.0/$SERVICE.release.json"
+   curl -fsSL "https://github.com/Team-JEGL/$SERVICE/releases/download/v1.0.0/$SERVICE.jar" | sha256sum
+   ```
+
+   직접 계산한 해시, API의 `digest`, `release.json`의 `sha256`이 같고 `commit`이 태그한 커밋이어야 한다.
+3. **고정 PR.** 네 줄의 `unreleased`를 버전과 해시로 바꾼다. 커밋이 바뀌면 Kafka 계약을 다시 검토하고
+   `config/launch/kafka-acls.json`의 `sourceRevisions`도 바꾼다. 병합 전에 이 브랜치에서 임시 디렉터리로
+   `install`을 실행해 고정 값을 확인한다. CI는 게시된 파일을 받지 않는다.
+4. **설치.** 병합된 main에서 `install`을 실행하고, `OPS.env`의 `LAUNCH_RELEASE_DIR`을 새 `RELEASE`로 바꾼 뒤
+   아래 기동 순서를 따른다.
+
+### 되돌리기
+
+이전 `RELEASE` 디렉터리를 지우지 않았다면 그대로 쓴다. 네트워크는 필요 없다.
+
+```sh
+bash scripts/launch-install.sh verify "$PREVIOUS"
+```
+
+성공하면 `RELEASE`와 `OPS.env`의 `LAUNCH_RELEASE_DIR`을 모두 `$PREVIOUS`로 바꾸고 기동 순서의 4, 5번을 다시 실행한다.
+한쪽만 바꾸면 해시가 달라 컨테이너가 시작하지 않는다. 그다음 고정 값을 되돌리는 PR을 올려 저장소와 맞춘다.
+
+이전 디렉터리가 없으면 고정 값을 되돌린 커밋에서 새 `RELEASE`로 `install`을 실행한다. `STORE`에 있는 버전은 받지 않는다.
 Flyway는 되돌리는 마이그레이션을 실행하지 않으므로, 스키마가 바뀐 배포는 이전 JAR이
 새 스키마에서 동작하는지 먼저 확인한다.
 
@@ -167,7 +225,7 @@ TLS 종료와 인증서 검증은 알림에서 수행한다. 외부망은 중계
 
 |모드|확인하는 것|
 |---|---|
-|static|포트, 고정, 권한, 제한, 네트워크, 비밀 파일 배정, 권한 선언|
+|static|릴리스 받기(모의 서버), 포트, 고정, 권한, 제한, 네트워크, 비밀 파일 배정, 권한 선언|
 |flow|가입부터 로그아웃까지, Redis ACL, 권한 부족 403, 소비자 그룹, 비밀 노출|
 |tls|서버마다 이름이 틀린 인증서를 거부하고 인증서만 바꾸면 동작|
 |jwks|User와 알림의 공개 키 캐시를 비우고 같은 토큰으로 정상·이름 오류·복구 확인|
@@ -180,8 +238,7 @@ TLS 종료와 인증서 검증은 알림에서 수행한다. 외부망은 중계
 
 초기 정책값은 이 PR의 설정대로 확정했다. 발신 주소는 `LAUNCH_MAIL_FROM=no-reply@mail.ggyaal.com`이다.
 Kafka 토픽과 그룹은 현재 kafka.env와 kafka-acls.json 기준이며 인증은 TLS 위의 PLAIN이다.
-실행 파일은 별도 PR에서 GitHub Release에 보관한다. 지금 생성한 SHA-256은 해당 빌드의
-기동 무결성을 확인한다. 독립 재빌드의 동일성이나 출처까지 증명하지 않는다.
+고정한 SHA-256은 검토한 게시 파일과 같은지만 확인한다. 독립 재빌드의 동일성은 증명하지 않는다.
 
 위 기동 예시의 배열과 브로커 내부 관리자 설정 경로를 사용해 **1분마다** 실행한다.
 한 번의 점검 누락을 견디도록 DLT_WINDOW_SECONDS는 점검 간격의 2배인 120초 이상으로 둔다.

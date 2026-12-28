@@ -41,7 +41,8 @@ build_boot_jar() {
   done
 }
 
-while read -r service revision; do
+# Further columns, such as the release pins in launch-revisions.tsv, do not concern a source build.
+while read -r service revision _; do
   [[ "$service" =~ ^[a-z-]+$ && "$revision" =~ ^[a-f0-9]{40}$ ]]
   source_dir="$work/$service"
   git init -q "$source_dir"

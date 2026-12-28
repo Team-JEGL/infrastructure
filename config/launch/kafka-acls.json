@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "purpose": "Launch only. No DLT replay grants.",
   "sourceRevisions": {
-    "auth-service": "056fffa",
-    "user-service": "ad302ff",
-    "notification-service": "c7a04c7",
-    "web-bff": "05410a5"
+    "auth-service": "8693d24",
+    "user-service": "1d95d9c",
+    "notification-service": "3e52724",
+    "web-bff": "7a8731a"
   },
   "principals": {
     "auth-service": "User:auth-service",
