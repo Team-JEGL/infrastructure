@@ -2,8 +2,13 @@
 set -euo pipefail
 umask 077
 
+inventory=default
+if [[ ${1:-} == --launch-3db ]]; then
+  inventory=launch
+  shift
+fi
 if (( $# == 0 )); then
-  echo "Usage: $0 NEW_BACKUP_DIRECTORY [docker compose options...]" >&2
+  echo "Usage: $0 [--launch-3db] NEW_BACKUP_DIRECTORY [docker compose options...]" >&2
   exit 2
 fi
 
@@ -12,7 +17,7 @@ shift
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=scripts/postgres-databases.sh
 source "$script_dir/postgres-databases.sh"
-postgres_load_databases
+postgres_load_backup_inventory "$inventory"
 
 if [[ -e $backup_dir || -L $backup_dir ]]; then
   echo "Backup directory already exists: $backup_dir" >&2

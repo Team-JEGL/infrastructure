@@ -69,12 +69,23 @@ for app in auth user notification; do
   query postgres "CREATE DATABASE ${app}_db"
   query "${app}_db" "CREATE TABLE sample(id int); INSERT INTO sample VALUES (17),(29); ALTER TABLE sample OWNER TO ${app}_service"
 done
+bash scripts/postgres-backup.sh --launch-3db "$work/plain" "${compose[@]}"
 offsite backup config pub
 cp "$work/last" "$work/original"
 reject upload backup missing pub
 cmp "$work/original" "$work/last"
 reject 'target preflight' restore config id
 [[ $(query auth_db 'SELECT sum(id) FROM sample') == 46 ]]
+dc down -v
+dc up -d --wait
+for app in auth user notification; do
+  query postgres "CREATE ROLE ${app}_service LOGIN"
+  query postgres "CREATE DATABASE ${app}_db"
+done
+bash scripts/postgres-restore.sh --launch-3db "$work/plain" "${compose[@]}"
+for app in auth user notification; do
+  [[ $(query "${app}_db" "SELECT sum(id) FROM sample") == 46 ]]
+done
 dc down -v
 dc up -d --wait
 reject decrypt restore config wrong
