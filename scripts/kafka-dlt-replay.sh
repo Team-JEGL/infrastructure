@@ -10,10 +10,14 @@
 # consumer group "ops-dlt-replay", so a second run does not send them again.
 # Pending = from the group's committed offset (or the earliest offset) up to the
 # end offset read at the start of the run. Records that arrive later wait for the next run.
+# Delivery is at least once: a run that fails after sending leaves the offsets, so the next run sends again.
 # NAME is the running Kafka container; PATH is a client configuration inside it.
 # Exit status: 0 done, 1 Kafka or validation failure, 2 usage.
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# For ended_by_itself and end_reason; kafka is defined below for one container and configuration.
+# shellcheck source=scripts/kafka-acl-check-lib.sh
+. "$root/scripts/kafka-acl-check-lib.sh"
 contracts=${KAFKA_TOPIC_CONTRACTS:-$root/config/kafka/topic-contracts.json}
 group=ops-dlt-replay
 container='' bootstrap='' command_config='' dlt='' execute=false
@@ -56,13 +60,65 @@ work=$(umask 077 && mktemp -d)
 null_token="NULL-$(cat /proc/sys/kernel/random/uuid)"
 trap 'rm -rf -- "$work"' EXIT
 
+nothing_sent() { # REASON [FILE...]: show the client output and stop
+  local reason=$1
+  shift
+  (( $# == 0 )) || cat -- "$@" >&2
+  printf '%s; nothing was sent.\n' "$reason" >&2
+  exit 1
+}
+partitions_of() { # LABEL FILE: sorted partitions of topic:partition:offset lines, each of $dlt and listed once
+  awk -F: -v label="$1" -v t="$dlt" '
+    NF != 3 || $1 != t || $2 !~ /^(0|[1-9][0-9]*)$/ || $3 !~ /^[0-9]+$/ {
+      printf "Unexpected line in the %s of %s: %s\n", label, t, $0 >"/dev/stderr"; bad = 1; next }
+    seen[$2]++ { printf "Partition %s is listed twice in the %s of %s\n", $2, label, t >"/dev/stderr"; bad = 1; next }
+    { print $2 }
+    END { exit bad }' "$2" | sort -n
+}
+
 # topic:partition:offset lines for the earliest (-2) and latest (-1) offsets.
 kafka kafka-get-offsets.sh --topic "$dlt" --time -2 >"$work/earliest"
 kafka kafka-get-offsets.sh --topic "$dlt" --time -1 >"$work/latest"
-# Committed offsets of the replay group; a group that has never committed has none.
-kafka kafka-consumer-groups.sh --describe --group "$group" --offsets >"$work/committed" 2>"$work/committed.err" || {
-  grep -q 'does not exist' "$work/committed.err" || { cat "$work/committed.err" >&2; exit 1; }
-}
+# The partitions of the topic as the broker describes it. kafka-get-offsets.sh leaves out a partition
+# whose offset it cannot read and still exits 0. This dry run of an offset reset changes nothing, asks
+# the broker for the topic description and prints one line per partition, or none if any of them fails.
+# kafka-topics.sh --describe also needs DescribeConfigs, which the replay principal does not have.
+kafka kafka-consumer-groups.sh --reset-offsets --group "$group" --topic "$dlt" --to-latest --dry-run \
+  >"$work/described" 2>"$work/described.err" ||
+  nothing_sent "Reading the partitions of $dlt: $(end_reason $?)" "$work/described" "$work/described.err"
+awk -v g="$group" 'NF == 0 { next }
+  !header && $0 ~ /^GROUP +TOPIC +PARTITION +NEW-OFFSET *$/ { header = 1; next }
+  header && NF == 4 && $1 == g { print $2 ":" $3 ":" $4; next }
+  { exit 1 }' "$work/described" >"$work/topic" ||
+  nothing_sent "The broker did not describe $dlt" "$work/described" "$work/described.err"
+for list in earliest latest topic; do
+  partitions_of "$list offsets" "$work/$list" >"$work/$list.partitions" || nothing_sent "Bad partition list for $dlt"
+done
+partition_count=$(wc -l <"$work/topic.partitions")
+# Kafka numbers partitions from 0 without gaps.
+if (( partition_count == 0 )) || ! cmp -s "$work/topic.partitions" <(seq 0 $((partition_count - 1))); then
+  nothing_sent "The broker listed an incomplete set of partitions of $dlt" "$work/described"
+fi
+for list in earliest latest; do
+  cmp -s "$work/$list.partitions" "$work/topic.partitions" ||
+    nothing_sent "$(printf 'The %s offsets of %s cover partitions [%s], the topic has [%s]' "$list" "$dlt" \
+      "$(paste -sd' ' "$work/$list.partitions")" "$(paste -sd' ' "$work/topic.partitions")")"
+done
+
+# Committed offsets of the replay group. How the client ended comes first. The tool also exits 0 after
+# an error, which it prints as "Error: ..."; only "the group does not exist" means a first run.
+status=0
+kafka kafka-consumer-groups.sh --describe --group "$group" --offsets \
+  >"$work/committed" 2>"$work/committed.err" || status=$?
+ended_by_itself "$status" ||
+  nothing_sent "Reading the offsets of group $group: $(end_reason "$status")" "$work/committed" "$work/committed.err"
+no_group="^Error: (((The c|C)onsumer group '$group' does not exist)|(Executing consumer group command failed due to org\\.apache\\.kafka\\.common\\.errors\\.GroupIdNotFoundException: (Consumer g|G)roup $group not found))\\.\$"
+if [[ $(grep -c '^Error:' "$work/committed") == 1 ]] && grep -Eq "$no_group" "$work/committed"; then
+  : >"$work/committed"
+elif (( status != 0 )) || grep -q '^Error:' "$work/committed" ||
+  ! grep -Eq '^GROUP +TOPIC +PARTITION +CURRENT-OFFSET ' "$work/committed"; then
+  nothing_sent "Reading the offsets of group $group: $(end_reason "$status")" "$work/committed" "$work/committed.err"
+fi
 
 declare -A earliest committed
 while IFS=: read -r _ partition offset; do earliest[$partition]=$offset; done <"$work/earliest"
@@ -74,17 +130,20 @@ total=0
 : >"$work/records"
 declare -A end
 while IFS=: read -r _ partition last <&3; do
-  [[ $partition =~ ^[0-9]+$ && $last =~ ^[0-9]+$ ]] || { echo "Unexpected offset line for $dlt" >&2; exit 1; }
   end[$partition]=$last
-  start=${committed[$partition]:-${earliest[$partition]:-0}}
-  (( start < ${earliest[$partition]:-0} )) && start=${earliest[$partition]}
+  start=${committed[$partition]:-${earliest[$partition]}}
+  (( start < ${earliest[$partition]} )) && start=${earliest[$partition]}
   count=$((last - start))
   (( count > 0 )) || { printf 'PARTITION %s pending=0\n' "$partition"; continue; }
   kafka kafka-console-consumer.sh --topic "$dlt" --partition "$partition" --offset "$start" \
     --max-messages "$count" --timeout-ms 30000 \
     --formatter-property print.key=true --formatter-property key.separator=$'\t' \
     --formatter-property "null.literal=$null_token" \
-    >"$work/part" 2>"$work/part.err" || true
+    >"$work/part" 2>"$work/part.err" && status=0 || status=$?
+  # The consumer exits 0 when it has every record and when its own --timeout-ms ends the wait; the
+  # count below tells those apart. After any other end the output proves nothing, complete or not.
+  (( status == 0 )) ||
+    nothing_sent "Reading $dlt partition $partition: $(end_reason "$status")" "$work/part.err"
   read_count=$(wc -l <"$work/part")
   if (( read_count != count )); then
     printf 'Read %s of %s records from %s partition %s.\n' "$read_count" "$count" "$dlt" "$partition" >&2
@@ -104,10 +163,8 @@ while IFS=: read -r _ partition last <&3; do
   cat "$work/part" >>"$work/records"
   total=$((total + count))
 done 3<"$work/latest"
-if (( ${#end[@]} == 0 || ${#end[@]} != $(wc -l <"$work/latest") )); then
-  printf 'Read %s of %s partitions of %s; nothing was sent.\n' "${#end[@]}" "$(wc -l <"$work/latest")" "$dlt" >&2
-  exit 1
-fi
+(( ${#end[@]} == partition_count )) ||
+  nothing_sent "Read ${#end[@]} of $partition_count partitions of $dlt"
 
 if [[ $execute != true ]]; then
   printf 'DRY-RUN %s -> %s pending=%s (add --execute to send)\n' "$dlt" "$source_topic" "$total"

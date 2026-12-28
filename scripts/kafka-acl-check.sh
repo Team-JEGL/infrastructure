@@ -307,6 +307,10 @@ first_without() { # FLAG NAME OPERATION [PREFER_OPERATION]: first principal with
 }
 
 echo "CASE write permissions on every topic"
+declared_checks "$KAFKA_ACLS_FILE" >"$work/declared"
+: >"$work/ran-write"
+: >"$work/ran-read"
+: >"$work/ran-replay"
 # One allowed write per writer and one denied write per topic: a reader of the topic when there is one.
 : >"$work/writes"
 mkdir "$work/records"
@@ -330,6 +334,7 @@ run_parallel "$work/writes" 'write checks'
 for out in "$work"/out/*; do
   IFS=$'\t' read -r want user t <"$out"
   status=$(<"$work/done/${out##*/}")
+  printf 'write\t%s\t%s\t%s\n' "$want" "$user" "$t" >>"$work/ran-write"
   if ! write_verdict "$want" "$status" "$(<"$out")"; then
     fail "$user $want write $t: $(end_reason "$status"), $(first_exception "$(<"$out")")"
   elif [[ $want == allow ]]; then
@@ -338,6 +343,7 @@ for out in "$work"/out/*; do
     pass "$user is denied write on $t"
   fi
 done
+all_declared_ran write "$work/ran-write"
 # End offsets of every topic in one call: each topic holds exactly its allowed writes.
 kafka admin kafka-get-offsets.sh --time -1 --exclude-internal-topics >"$work/offsets"
 for t in "${topics[@]}"; do
@@ -385,6 +391,7 @@ for end in "$work"/results/*.end; do
   IFS=$'\t' read -r want user t g status <"$end"
   output=$(<"${end%.end}.out")
   finished=$((finished + 1))
+  printf 'read\t%s\t%s\t%s\t%s\n' "$want" "$user" "$t" "$g" >>"$work/ran-read"
   if ! read_verdict "$want" "$status" "$output" "$t"; then
     fail "$user $want read $t as $g: $(end_reason "$status"), $(first_exception "$output")"
   elif [[ $want == allow ]]; then
@@ -395,6 +402,7 @@ for end in "$work"/results/*.end; do
 done
 # One allowed read per declared consumer, plus every denied read of the list.
 finished_all 'read checks' "$(($(wc -l <<<"$consumer_rows") + $(grep -c '^deny' "$work/reads")))" "$finished"
+all_declared_ran read "$work/ran-read"
 
 echo "CASE dry run of every replayable DLT as ops-dlt-replay"
 replay() { # [--dlt TOPIC] [--execute] as ops-dlt-replay; default DLT is $dlt
@@ -413,12 +421,15 @@ for out in "$work"/out/*; do
   IFS=$'\t' read -r d s <"$out"
   want=$(wc -l <"$work/records/$d")
   status=$(<"$work/done/${out##*/}")
+  printf 'replay\tallow\tops-dlt-replay\t%s\t%s\n' "$d" "$s" >>"$work/ran-replay"
   if (( status == 0 )) && grep -q "^DRY-RUN $d -> $s pending=$want " "$out"; then
     pass "ops-dlt-replay lists $want pending record(s) of $d for $s"
   else
     fail "dry run of $d: $(end_reason "$status"), $(grep -m1 -E 'DRY-RUN|Exception|Error' "$out" || echo 'no output')"
   fi
 done
+
+all_declared_ran replay "$work/ran-replay"
 
 other="$(uuid)"$'\t''{"type":"denied"}'
 

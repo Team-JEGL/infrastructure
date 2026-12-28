@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Kafka client helpers of scripts/kafka-acl-check.sh, tested without a broker by
-# scripts/kafka-acl-check-test.sh. The caller sets:
+# scripts/kafka-acl-check-test.sh. scripts/kafka-dlt-replay.sh uses ended_by_itself and end_reason.
+# The caller sets:
 #   work      private directory with records/<topic>
 #   name      broker container
 #   parallel  most jobs of run_parallel at a time
@@ -47,6 +48,7 @@ consume() { # USER TOPIC GROUP: prints the first record as key<TAB>value plus cl
     --formatter-property print.key=true --formatter-property key.separator=$'\t' 2>&1
 }
 
+ended_by_itself() { (( $1 != 124 && $1 < 128 )); } # STATUS: neither the outer timeout nor a signal ended the client
 end_reason() { # STATUS
   if (( $1 == 124 )); then
     echo 'ended by the outer timeout (status 124)'
@@ -99,9 +101,9 @@ refused() { # REASON COMMAND...: the command fails by itself with status 1 and p
   local reason=$1 output status=0
   shift
   output=$("$@" 2>&1) || status=$?
-  # kafka-dlt-replay.sh reports how its producer ended; a killed producer is not the wanted failure.
+  # kafka-dlt-replay.sh reports how its clients ended; a killed client is not the wanted failure.
   if (( status == 1 )) && grep -Eq "$reason" <<<"$output" &&
-    ! grep -Eq 'Producer exit status ([2-9]|[0-9]{2,})[.]' <<<"$output"; then
+    ! grep -Eq 'Producer exit status ([2-9]|[0-9]{2,})[.]|ended by the outer timeout|killed by signal' <<<"$output"; then
     return 0
   fi
   printf 'Expected "%s" but got: %s\n%s\n' "$reason" "$(end_reason "$status")" "$(tail -n 5 <<<"$output")"
@@ -133,4 +135,46 @@ run_parallel() { # JOB_FILE LABEL
   done 3<"$1"
   wait
   finished_all "$2" "$planned" "$(find "$work/done" -type f | wc -l)"
+}
+
+# The checks that the ACL declaration asks for, read from the declaration itself and not from the plan
+# of kafka-acls.sh or a job list, so a check lost on that way is noticed. Tab-separated:
+#   write   allow|deny  USER  TOPIC           every writer; one denied user per topic
+#   read    allow|deny  USER  TOPIC  GROUP    every consumer; one denied user per consumer; every
+#                                             consumer principal in the group "acl-check-undeclared-group"
+#   replay  allow       USER  DLT  SOURCE     every replayable DLT
+# A denied user is the first one without the permission; for writes one that may read the topic goes first.
+declared_checks() { # ACLS_FILE
+  jq -er '
+    def text: if type == "string" then . else ($ENV[.env] // error("unset " + .env)) + (.suffix // "") end;
+    .principals as $p | def user: $p[.] // error("unknown principal " + .) | ltrimstr("User:");
+    [.topics[] | (.name | text) as $t | .consumers[] |
+      {user: (.principal | user), topic: $t, group: (.group | text), dlt: (.deadLetter // null | if . then text else . end)}] as $consumers |
+    (.dltReplay.principal | user) as $replayer |
+    [.dltReplay.deadLetters[] as $d | {dlt: $d, source: ($consumers[] | select(.dlt == $d) | .topic)}] as $replays |
+    ([.topics[] | (.name | text) as $t | .producers[] | [user, $t]] +
+      [$consumers[] | select(.dlt) | [.user, .dlt]] + [$replays[] | [$replayer, .source]] | unique) as $writes |
+    ([$consumers[] | [.user, .topic]] + [$replays[] | [$replayer, .dlt]] | unique) as $reads |
+    ($writes + $reads | map(.[0]) | unique) as $users |
+    def without($grants; $t): [$users[] | select([., $t] | IN($grants[]) | not)];
+    ($writes[] | ["write", "allow"] + .),
+    ($writes + $reads | map(.[1]) | unique[] as $t | without($writes; $t) as $denied |
+      ["write", "deny", (first($denied[] | select([., $t] | IN($reads[]))) // $denied[0]), $t]),
+    ($consumers[] | ["read", "allow", .user, .topic, .group], ["read", "deny", without($reads; .topic)[0], .topic, .group]),
+    ($consumers | group_by(.user)[] | ["read", "deny", .[0].user, (map(.topic) | min), "acl-check-undeclared-group"]),
+    ($replays[] | ["replay", "allow", $replayer, .dlt, .source]) | @tsv
+  ' "$1" | sort -u
+}
+# Compares the declared checks of one kind with those that have a result, one line each in FILE.
+all_declared_ran() { # KIND FILE
+  local missing extra
+  missing=$(comm -23 <(grep "^$1"$'\t' "$work/declared") <(sort -u "$2"))
+  extra=$(comm -13 <(grep "^$1"$'\t' "$work/declared") <(sort -u "$2"))
+  if [[ -s $2 && -z $missing && -z $extra ]]; then
+    pass "$1 checks equal the ACL declaration ($(sort -u "$2" | wc -l))"
+  else
+    fail "$1 checks differ from the ACL declaration"
+    [[ -z $missing ]] || awk '{ print "NOT RUN " $0 }' <<<"$missing"
+    [[ -z $extra ]] || awk '{ print "NOT DECLARED " $0 }' <<<"$extra"
+  fi
 }

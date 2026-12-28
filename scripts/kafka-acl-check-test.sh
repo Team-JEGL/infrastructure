@@ -2,7 +2,7 @@
 # Tests scripts/kafka-acl-check-lib.sh and scripts/kafka-dlt-replay.sh without Docker or Kafka.
 # A docker shim plays the client: it prints a chosen output, ends with a chosen status and, like
 # "docker exec -i", reads all of its stdin. A timeout shim shortens the outer 90 seconds to one.
-# KAFKA_ACL_CHECK_LIB and KAFKA_DLT_REPLAY replace the tested files.
+# KAFKA_ACL_CHECK_LIB, KAFKA_DLT_REPLAY and KAFKA_ACL_CHECK replace the tested files.
 set -euo pipefail
 exec </dev/null
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -13,6 +13,7 @@ name=none parallel=4 failures=0
 # shellcheck source=scripts/kafka-acl-check-lib.sh
 . "${KAFKA_ACL_CHECK_LIB:-scripts/kafka-acl-check-lib.sh}"
 replay_script=${KAFKA_DLT_REPLAY:-scripts/kafka-dlt-replay.sh}
+check_script=${KAFKA_ACL_CHECK:-scripts/kafka-acl-check.sh}
 
 mkdir "$work/bin" "$work/records" "$work/mock"
 export MOCK=$work/mock REAL_TIMEOUT
@@ -30,9 +31,12 @@ stdin=''
 if [[ $1 == -i ]]; then stdin=$(cat); shift; fi
 tool=${2##*/}
 shift 2
-partition=''
+partition='' group='' user='' dry_run=''
 while (( $# )); do
   case $1 in
+    --group) group=$2 ;;
+    --command-config) user=${2##*/}; user=${user%.properties} ;;
+    --dry-run) dry_run=1 ;;
     --partition) partition=$2 ;;
     --topic) topic=$2 ;;
     --to-offset) to=$2 ;;
@@ -40,8 +44,22 @@ while (( $# )); do
   esac
   shift
 done
+if [[ -e $MOCK/grants ]]; then # a broker that enforces "USER OPERATION NAME" lines
+  may() { grep -Fxq "$user $1 $2" "$MOCK/grants"; }
+  case $tool in
+    kafka-get-offsets.sh) for file in "$MOCK"/log.*; do echo "${file##*/log.}:0:$(wc -l <"$file")"; done ;;
+    kafka-console-producer.sh)
+      if may Write "$topic"; then printf '%s\n' "$stdin" >>"$MOCK/log.$topic"; else echo TopicAuthorizationException; fi ;;
+    kafka-console-consumer.sh)
+      if ! may Read "$topic"; then echo TopicAuthorizationException
+      elif ! may Read "$group"; then echo GroupAuthorizationException
+      else head -n 1 "$MOCK/log.$topic"; fi ;;
+  esac
+  exit
+fi
 case $tool in
   kafka-get-offsets.sh)
+    if [[ -e $MOCK/offsets$time ]]; then cat "$MOCK/offsets$time"; exit; fi
     if [[ -e $MOCK/partitions ]]; then # one pending count per line, for the replay
       n=0
       while read -r count; do if [[ $time == -2 ]]; then count=0; fi; echo "$topic:$n:$count"; n=$((n + 1)); done <"$MOCK/partitions"
@@ -50,7 +68,21 @@ case $tool in
     fi
     exit ;;
   kafka-consumer-groups.sh)
-    if [[ -n ${to:-} ]]; then echo "$topic $to" >>"$MOCK/committed"; fi
+    if [[ -n ${to:-} ]]; then
+      echo "$topic $to" >>"$MOCK/committed"
+    elif [[ -n $dry_run ]]; then
+      if [[ -e $MOCK/described ]]; then cat "$MOCK/described"; exit; fi
+      printf '\n%-15s %-15s %-10s %s' GROUP TOPIC PARTITION NEW-OFFSET
+      n=0
+      while read -r count; do printf '\n%-15s %-15s %-10s %s' "$group" "$topic" "$n" "$count"; n=$((n + 1)); done <"$MOCK/partitions"
+      echo
+    elif [[ -e $MOCK/group ]]; then
+      tee /dev/stderr <"$MOCK/group"
+      if [[ $(<"$MOCK/group-status") == hang ]]; then exec sleep 20; fi
+      exit "$(<"$MOCK/group-status")"
+    else # Kafka 4.3 reports a group that does not exist on stdout and exits 0
+      printf '\nError: Executing consumer group command failed due to org.apache.kafka.common.errors.GroupIdNotFoundException: Group %s not found.\n' "$group"
+    fi
     exit ;;
 esac
 if [[ -e $MOCK/partitions ]]; then
@@ -58,6 +90,10 @@ if [[ -e $MOCK/partitions ]]; then
     printf '%s\n' "$stdin" >>"$MOCK/sent"
   else
     for (( i = 1; i <= $(sed -n "$((partition + 1))p" "$MOCK/partitions"); i++ )); do printf 'p%s-%s\t{}\n' "$partition" "$i"; done
+    if [[ -e $MOCK/consumer-status ]]; then
+      if [[ $(<"$MOCK/consumer-status") == hang ]]; then exec sleep 20; fi
+      exit "$(<"$MOCK/consumer-status")"
+    fi
   fi
   exit
 fi
@@ -145,6 +181,118 @@ out=$(replay --execute 2>&1) || true
 check 'replay reports every record' 1 "$(grep -c ' records=6 ' <<<"$out" || true)"
 check 'replay sends every record once' 'p0-1 p0-2 p2-1 p2-2 p2-3 p3-1' "$(cut -f1 "$MOCK/sent" 2>/dev/null | sort | paste -sd' ' -)"
 check 'replay commits every partition' "$dlt:0 2,$dlt:1 0,$dlt:2 3,$dlt:3 1" "$(sort "$MOCK/committed" 2>/dev/null | paste -sd, -)"
+
+# The replay sends nothing unless every client it reads from ended by itself and every partition is known.
+pending() { rm -f "$MOCK"/*; printf '%s\n' 2 0 3 1 >"$MOCK/partitions"; }
+offsets() { printf "$dlt:%s\n" "$@"; }
+sends_nothing() { # LABEL [REASON]: the replay fails, sends and commits nothing and says why
+  local out status=0 got
+  out=$(replay --execute 2>&1) || status=$?
+  got="$(if (( status )); then echo failed; else echo succeeded; fi), $({ cat "$MOCK/sent" "$MOCK/committed" 2>/dev/null || true; } | wc -l) lines"
+  if [[ $got == 'failed, 0 lines' ]] && ! grep -Eq -- "${2:-.}" <<<"$out"; then got="another reason: $(tail -n 1 <<<"$out")"; fi
+  check "$1" 'failed, 0 lines' "$got"
+}
+for status in 124 137 143 hang; do
+  pending; echo $status >"$MOCK/consumer-status"
+  sends_nothing "every record printed, then $status" 'outer timeout|killed by signal'
+done
+pending; echo 1 >"$MOCK/consumer-status"; sends_nothing 'every record printed, then client status 1' 'client exit status 1;'
+# The consumer's own wait ends with status 0 and too few records.
+pending; echo "$dlt:0:9" >"$MOCK/offsets-1"; offsets 1:0 2:3 3:1 >>"$MOCK/offsets-1"
+sends_nothing "consumer's own wait ended early" 'Read 2 of 9 records'
+
+pending; offsets 0:2 1:0 2:3 >"$MOCK/offsets-1"; sends_nothing 'latest offsets miss a partition' 'latest offsets .*\[0 1 2\].*\[0 1 2 3\]'
+pending; offsets 0:0 1:0 3:0 >"$MOCK/offsets-2"; sends_nothing 'earliest offsets miss a partition' 'earliest offsets .*\[0 1 3\]'
+pending; offsets 0:0 1:0 2:0 >"$MOCK/offsets-2"; offsets 0:2 1:0 2:3 >"$MOCK/offsets-1"
+sends_nothing 'both offset lists miss the same partition' 'the topic has \[0 1 2 3\]'
+pending; offsets 0:2 1:0 2:3 2:3 3:1 >"$MOCK/offsets-1"; sends_nothing 'latest offsets list a partition twice' 'Partition 2 is listed twice'
+pending; offsets 0:0 0:0 1:0 2:0 3:0 >"$MOCK/offsets-2"; sends_nothing 'earliest offsets list a partition twice' 'Partition 0 is listed twice'
+pending; { offsets 0:2 1:0 2:3; echo other.dlt:3:1; } >"$MOCK/offsets-1"; sends_nothing 'latest offsets name another topic' 'Unexpected line'
+table() { printf '\nGROUP TOPIC PARTITION NEW-OFFSET'; printf "\nops-dlt-replay $dlt %s 1" "$@"; echo; }
+pending; table 0 1 3 >"$MOCK/described"; sends_nothing 'the broker lists a gap in the partitions' 'incomplete set'
+pending; printf '\nError: Executing consumer group command failed due to TimeoutException\n' >"$MOCK/described"
+sends_nothing 'the broker does not describe the topic' 'did not describe'
+
+group() { pending; printf '%s\n' "$1" >"$MOCK/group-status"; printf '%s\n' "$2" >"$MOCK/group"; }
+for status in 124 137 hang; do
+  group $status "Error: Consumer group 'ops-dlt-replay' does not exist."; sends_nothing "group reported missing, then $status" 'Reading the offsets of group .*(outer timeout|killed by signal)'
+done
+group 0 'Error: Executing consumer group command failed due to org.apache.kafka.common.errors.TimeoutException: Timed out waiting for a node assignment.'
+sends_nothing 'group lookup fails with client status 0' 'Reading the offsets of group'
+group 0 'Error: Executing consumer group command failed due to org.apache.kafka.common.errors.GroupIdNotFoundException: Group ops-dlt-replay is not a classic group.'
+sends_nothing 'the group is of another type' 'Reading the offsets of group'
+group 0 ''; sends_nothing 'group lookup prints nothing' 'Reading the offsets of group'
+sent() { { cat "$MOCK/sent" 2>/dev/null || true; } | wc -l; }
+group 0 "Error: Consumer group 'ops-dlt-replay' does not exist."; replay --execute >/dev/null 2>&1 || true
+check 'a missing group is a first run' 6 "$(sent)"
+columns='GROUP TOPIC PARTITION CURRENT-OFFSET LOG-END-OFFSET LAG CONSUMER-ID HOST CLIENT-ID'
+group 0 "$columns"$'\n'"ops-dlt-replay other.dlt 0 7 7 0 - - -"; replay --execute >/dev/null 2>&1 || true
+check 'a group with offsets of another DLT only starts at the earliest offset' 6 "$(sent)"
+group 0 "$columns"$'\n'"ops-dlt-replay $dlt 2 3 3 0 - - -"; replay >"$work/log" 2>&1 || true
+check 'committed offsets are kept' 1 "$(grep -c ' pending=3 ' "$work/log" || true)"
+
+# The write and read checks of kafka-acl-check.sh itself, against a broker that enforces the declaration.
+# A check that is lost before or in a job list must fail the run, whatever the rest of it reports.
+export LC_ALL=C KAFKA_ACLS_FILE=$PWD/config/kafka/acls.json
+export NOTIFICATION_DELIVERY_TOPIC=mock.delivery NOTIFICATION_DLT_TOPIC=mock.dlt
+export NOTIFICATION_CONSUMER_GROUP=mock-notification USER_PROFILE_DEAD_LETTER_TOPIC=mock.profile.dlt
+{
+  sed -n '/^first_without() {/,/^}/p' "$check_script"
+  sed -n '/^echo "CASE write permissions/,/^echo "CASE dry run/p' "$check_script" | sed '$d'
+} >"$work/section"
+full_plan=$(bash scripts/kafka-acls.sh --plan)
+eval "original_$(declare -f run_parallel)"
+# shellcheck disable=SC2030,SC2031,SC2317,SC2329 # The subshell keeps its own work; the section calls the functions.
+acl_checks() ( # DROP: "" or acl|consumer (a row of the plan) or write|read (a denied check of the job list)
+  failures=0 lost=$1
+  work=$work/acl
+  rm -rf "$work" "$MOCK" && mkdir "$work" "$MOCK"
+  awk -F'\t' '$1 == "ACL" { sub(/^User:/, "", $2); print $2, $5, $4 }' <<<"$full_plan" >"$MOCK/grants"
+  acl_rows=$(awk -F'\t' '$1 == "ACL"' <<<"$full_plan")
+  consumer_rows=$(awk -F'\t' '$1 == "CONSUMER"' <<<"$full_plan")
+  mapfile -t principals < <(awk -F'\t' '{ print $2 }' <<<"$acl_rows" | sort -u)
+  mapfile -t topics < <(awk -F'\t' '$3 == "--topic" { print $4 }' <<<"$acl_rows" | sort -u)
+  for t in "${topics[@]}"; do : >"$MOCK/log.$t"; done
+  case $lost in
+    acl) acl_rows=$(grep -v $'User:ops-dlt-replay\t--topic\ttitle.award.events\tWrite' <<<"$acl_rows") ;;
+    consumer) consumer_rows=$(sed '$d' <<<"$consumer_rows") ;;
+  esac
+  uuid() { cat /proc/sys/kernel/random/uuid; }
+  has_acl() { awk -F'\t' -v p="$1" -v f="$2" -v n="$3" -v o="$4" '$2 == p && $3 == f && $4 == n && $5 == o { found = 1 } END { exit !found }' <<<"$acl_rows"; }
+  run_parallel() {
+    if [[ $1 == */"${lost}s" ]]; then sed -i '0,/^deny/{/^deny/d}' "$1"; fi
+    original_run_parallel "$@"
+  }
+  # shellcheck source=/dev/null # Cut from kafka-acl-check.sh above.
+  . "$work/../section"
+  declare -p topics principals >/dev/null
+  (( failures == 0 ))
+)
+judged pass 'every declared write and read check runs' acl_checks ''
+lost_check() { # LABEL DROP NOT_RUN: the run fails and names the check that is missing
+  local got=accepted
+  # shellcheck disable=SC2031
+  if ! acl_checks "$2" >"$work/log" 2>&1; then
+    got='failed for another reason'
+    if grep -Eq "^NOT RUN $3" "$work/log"; then got=named; fi
+  fi
+  check "$1" named "$got"
+}
+lost_check 'the plan lost a writer' acl $'write\tallow\tops-dlt-replay\ttitle.award.events$'
+lost_check 'the plan lost a consumer' consumer $'read\tallow\t'
+lost_check 'the write list lost a denied check' write $'write\tdeny\t'
+lost_check 'the read list lost a denied check' read $'read\tdeny\t'
+# The dry runs use the same comparison.
+# shellcheck disable=SC2031
+ran_replays() { # SED: the declared dry runs, edited, as if they were the results
+  declared_checks "$KAFKA_ACLS_FILE" >"$work/declared" && grep ^replay "$work/declared" | sed "$1" >"$work/ran"
+  all_declared_ran replay "$work/ran"
+}
+judged pass 'every declared dry run has a result' ran_replays ''
+# shellcheck disable=SC2031
+ran_replays 2d >"$work/log" 2>&1 || true
+# shellcheck disable=SC2031
+check 'a lost dry run is named' 1 "$(grep -c '^NOT RUN replay' "$work/log" || true)"
 
 if (( errors )); then printf '%s checks failed.\n' "$errors" >&2; exit 1; fi
 echo 'Kafka check helpers and multi-partition replay passed.'
