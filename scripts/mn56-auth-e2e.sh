@@ -125,6 +125,16 @@ profile_row() {
   e2e_sql user_db -c "SELECT revision, coalesce(bio, '') FROM profile WHERE user_id='$1'"
 }
 
+profile_bff_retry() {
+  local _
+  for _ in 1 2 3 4; do
+    if mn56_sc_bff_api "$@"; then return; fi
+    jq -e '.status == 503 and .code == "DEPENDENCY_UNAVAILABLE"' "$sc_work/bff-body.json" >/dev/null || return 1
+    sleep 1
+  done
+  mn56_sc_bff_api "$@"
+}
+
 # The direct Auth token covers auth.oauth.clients[0].user-scopes. The second
 # account edits through a BFF session, which covers bff.scopes.
 # shellcheck disable=SC2034 # The sourced BFF login helpers read the sc_* names.
@@ -175,9 +185,11 @@ mn56_profile_e2e() {
   mn56_sc_bff_login
   mn56_sc_bff_api PATCH me/profile 200 "${patch[@]}" '{"bio":"BFF edited"}' |
     jq -e --arg user "$other" '.userId == $user and .bio == "BFF edited"' >/dev/null
-  mn56_sc_bff_api GET me/profile 200 |
+  # The pinned BFF frees its per-session lock only after responding, so an immediate
+  # next request can get a 503 before it is processed. Retry only that 503.
+  profile_bff_retry GET me/profile 200 |
     jq -e --arg user "$other" '.userId == $user and .bio == "BFF edited"' >/dev/null
-  mn56_sc_bff_api POST auth/logout 200 >/dev/null
+  profile_bff_retry POST auth/logout 200 >/dev/null
   [[ $(profile_row "$account") == "$before" ]]
   echo 'PASS profile edit: owner PATCH and re-read by token and BFF; missing user.profile:write 403, another user 403/400 and unchanged'
 }

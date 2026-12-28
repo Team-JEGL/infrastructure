@@ -6,6 +6,7 @@ x-auth-trust: &auth-trust
     - "${RESOURCE_FIXTURES:?Generate the integration fixtures first}/web-bff/trust.jks:/auth-trust/trust.jks:ro"
 
 services:
+  user-service: *auth-trust
   challenge-service: *auth-trust
   reward-service: *auth-trust
   notification-service: *auth-trust
