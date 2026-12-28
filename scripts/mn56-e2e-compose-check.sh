@@ -120,5 +120,50 @@ restart_line='timeout 45 "${compose[@]}" up -d --no-deps "$service"'
 check 'Kafka recovery restarts through the shared start helper' bash -c \
   'grep -qx "  start kafka" scripts/backend-smoke-e2e.sh && grep -qF -- "$1" scripts/resource-stack.sh' _ "$restart_line"
 
+# Profile edits need user.profile:write both in Auth's web-bff user scopes and in
+# the scopes the BFF requests. No service client or other fixture mode gets it.
+mkdir "$work/jars"
+for service in "${apps[@]}" social-service content-service; do : >"$work/jars/$service.jar"; done
+fixtures() { # NAME MODE [SOCIAL_CONTENT_MODE]
+  local dir=$work/fixtures-$1 log=$work/fixtures-$1.log
+  mkdir -m 700 "$dir"
+  if timeout 90 bash scripts/resource-fixtures.sh "$work/jars" "$dir" "$2" >"$log" 2>&1 &&
+    { [[ -z ${3:-} ]] || timeout 30 bash scripts/mn56-social-content-fixtures.sh "$work/jars" "$dir" "$3" >>"$log" 2>&1; }; then
+    return
+  fi
+  tail -n 20 "$log" >&2
+  return 1
+}
+scopes() { # NAME SERVICE KEY
+  local line
+  line=$(grep -F -- "$3=" "$work/fixtures-$1/$2/application.properties") || return
+  tr ',' '\n' <<<"${line#*=}" | sort
+}
+profile_scopes() { [[ $(grep '^user\.' <<<"$1") == $'user.profile:read\nuser.profile:write' ]]; }
+declare -A fixture_pids=()
+for name in core user admin; do
+  fixtures "$name" mn56 "${name/core/}" &
+  fixture_pids[$name]=$!
+done
+for name in smoke measurement; do
+  fixtures "$name" "$name" &
+  fixture_pids[$name]=$!
+done
+for name in core user admin; do
+  check "[$name] MN56 fixtures generated" wait "${fixture_pids[$name]}"
+  auth_scopes=$(scopes "$name" auth-service 'auth.oauth.clients[0].user-scopes') || auth_scopes=
+  bff_scopes=$(scopes "$name" web-bff bff.scopes) || bff_scopes=
+  check "[$name] Auth grants web-bff profile read and write only" profile_scopes "$auth_scopes"
+  check "[$name] BFF requests profile read and write only" profile_scopes "$bff_scopes"
+  check "[$name] every BFF scope is registered in Auth" test -z "$(comm -23 <(echo "$bff_scopes") <(echo "$auth_scopes"))"
+  check "[$name] no other setting carries a profile scope" bash -c \
+    '[[ $(grep -rhF user.profile: "$1" --include=application.properties | wc -l) == 2 ]]' _ "$work/fixtures-$name"
+done
+for name in smoke measurement; do
+  check "[$name] fixtures generated" wait "${fixture_pids[$name]}"
+  check "[$name] fixtures carry no profile scope" bash -c \
+    '! grep -rqF user.profile: "$1" --include=application.properties' _ "$work/fixtures-$name"
+done
+
 if (( failures > 0 )); then printf '%s check(s) failed.\n' "$failures"; exit 1; fi
 echo 'All MN56 E2E compose checks passed.'

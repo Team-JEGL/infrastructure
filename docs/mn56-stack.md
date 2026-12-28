@@ -33,6 +33,7 @@ Auth는 `auth.account:register` 서비스 scope를 코드상 `web-bff` 클라이
 - `web-bff/signing.jwk`(테스트 전용, 매 state마다 새로 생성)의 공개 키만 `oauth-client/jwks.json`으로 내보냅니다.
 - 프로젝트 브리지 안의 `oauth-client-jwks` 컨테이너가 이 JWKS를 제공합니다. 호스트 포트는 게시하지 않습니다.
 - Auth의 `web-bff` 클라이언트에 `jwks-uri=http://oauth-client-jwks/jwks.json`과 `service-scopes=auth.account:register`를 지정합니다. `measurement`와 `smoke` 모드의 설정은 바뀌지 않습니다.
+- 본인 프로필 조회와 수정에 필요한 `user.profile:read`, `user.profile:write`는 Auth의 `web-bff` `user-scopes`와 BFF의 `bff.scopes`에만 넣습니다. 서비스 클라이언트에는 넣지 않습니다. 이 변경 전에 만든 state에는 `user.profile:write`가 없으므로 E2E를 실행하려면 새 state를 `init`합니다.
 - fixture는 `svc-auth-service` 전용 개인 JWK를 0600으로 생성하고 공개키만 내부 JWKS에 게시합니다. Auth는 자체 TLS 인증서를 trust store로 신뢰하고 `notification.email:send` 서비스 토큰을 발급받습니다.
 - `scripts/mn56-client-assertion.java`는 60초 유효한 client assertion을 만듭니다. 토큰 요청에는 `client_id=web-bff`가 필요합니다.
 

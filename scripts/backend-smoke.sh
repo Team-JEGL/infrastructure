@@ -89,6 +89,52 @@ location=$(awk 'tolower($1) == "location:" { sub(/\r$/, "", $2); print $2 }' "$h
   $location == *'code_challenge_method=S256'* && $location == *'state='* ]]
 echo 'BFF anonymous session and Auth OIDC/PKCE login redirect passed.'
 
+# The owner can edit their own profile. A token without user.profile:write and
+# edits aimed at another user are rejected and change nothing.
+profile_owner=01900000-0000-7000-8000-000000000004
+profile_other=01900000-0000-7000-8000-000000000005
+timeout 15 "${compose[@]}" exec -T --user postgres postgres \
+  psql -Xq -v ON_ERROR_STOP=1 -v owner="$profile_owner" -v other="$profile_other" -d user_db <<'SQL'
+INSERT INTO profile (user_id, locale, time_zone, level, total_experience, created_at, updated_at)
+VALUES (:'owner', 'en', 'UTC', 1, 0, now(), now()), (:'other', 'en', 'UTC', 1, 0, now(), now());
+SQL
+for name in writer reader; do
+  printf 'Authorization: Bearer %s\n' "$(cat "$RESOURCE_FIXTURES/profile-$name.token")" >"$RESOURCE_FIXTURES/profile-$name.header"
+done
+profile_api() {
+  local token=$1 method=$2 path=$3 expected=$4 code
+  shift 4
+  code=$(curl "${curl_args[@]}" -H "@$RESOURCE_FIXTURES/profile-$token.header" \
+    -X "$method" -o "$RESOURCE_FIXTURES/body.json" -w '%{http_code}' \
+    "http://${addresses[user-service]}:8080/api/v1/profiles/$path" "$@") || return
+  if [[ $code != "$expected" ]]; then
+    printf 'user-service %s profiles/%s with the %s token returned %s (expected %s)\n' \
+      "$method" "$path" "$token" "$code" "$expected" >&2
+    return 1
+  fi
+  cat "$RESOURCE_FIXTURES/body.json"
+}
+profile_rows() {
+  timeout 15 "${compose[@]}" exec -T --user postgres postgres psql -XqAt -v ON_ERROR_STOP=1 -d user_db \
+    -c "SELECT user_id, revision, coalesce(bio, '') FROM profile
+        WHERE user_id IN ('$profile_owner', '$profile_other') ORDER BY user_id"
+}
+merge_patch=(-H 'Content-Type: application/merge-patch+json' --data-binary)
+other_before=$(profile_rows | tail -n 1)
+profile_api writer PATCH me 200 "${merge_patch[@]}" '{"bio":"smoke edited"}' |
+  jq -e --arg user "$profile_owner" '.userId == $user and .bio == "smoke edited"' >/dev/null
+profile_api reader GET me 200 |
+  jq -e --arg user "$profile_owner" '.userId == $user and .bio == "smoke edited"' >/dev/null
+rows=$(profile_rows)
+profile_api reader PATCH me 403 "${merge_patch[@]}" '{"bio":"denied"}' |
+  jq -e '.code == "AUTH_INSUFFICIENT_SCOPE"' >/dev/null
+profile_api writer PATCH "$profile_other" 403 "${merge_patch[@]}" '{"bio":"denied"}' |
+  jq -e '.code == "AUTH_FORBIDDEN"' >/dev/null
+profile_api writer PATCH me 400 "${merge_patch[@]}" "{\"userId\":\"$profile_other\",\"bio\":\"denied\"}" |
+  jq -e '.code == "VALIDATION_FAILED"' >/dev/null
+[[ $(profile_rows) == "$rows" && $(tail -n 1 <<<"$rows") == "$other_before" ]]
+echo 'Own profile edit passed; edits without user.profile:write or for another user were rejected.'
+
 if [[ $e2e == true ]]; then
   e2e_run
   exit
