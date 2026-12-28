@@ -54,7 +54,7 @@ plan=$(jq -er '
       else ($v + $suffix | checked) end
     else fail("bad name " + tojson) end;
   .principals as $p |
-  .dltReplay as $r |
+  (if .dltReplay == false then {} else .dltReplay end) as $r |
   (if ($p | type) != "object" or ($p | length) == 0 then fail("no principals") else . end) |
   (if all($p[]; type == "string" and test("^User:[A-Za-z0-9._-]+$")) then . else fail("bad principal") end) |
   (if ([$p[]] | length) != ([$p[]] | unique | length) then fail("principals must be distinct") else . end) |
@@ -75,13 +75,16 @@ plan=$(jq -er '
       (if has("deadLetter") then (.deadLetter | resolve) as $d | ("Write", "Describe") | ["ACL", $who, "--topic", $d, .]
        else empty end))
   ] as $service_rows |
-  ($r.principal | principal) as $replayer |
-  [ $r.deadLetters[] as $dlt |
-    [.topics[] | select(any(.consumers[]; has("deadLetter") and (.deadLetter | resolve) == $dlt)) | .name | resolve] |
-    if length != 1 then fail("replay DLT must belong to exactly one topic: " + $dlt) else .[0] end |
-    ["REPLAY", $dlt, .], ["ACL", $replayer, "--topic", $dlt, "Read"], ["ACL", $replayer, "--topic", ., "Write"]
-  ] as $replay_rows |
-  ($service_rows + $replay_rows + [["ACL", $replayer, "--group", ($r.group | resolve), "Read"]]) as $rows |
+  (if .dltReplay == false then [] else
+    ($r.principal | principal) as $replayer |
+    [ $r.deadLetters[] as $dlt |
+      [.topics[] | select(any(.consumers[]; has("deadLetter") and (.deadLetter | resolve) == $dlt)) | .name | resolve] |
+      if length != 1 then fail("replay DLT must belong to exactly one topic: " + $dlt) else .[0] end |
+      ["REPLAY", $dlt, .], ["ACL", $replayer, "--topic", $dlt, "Read"], ["ACL", $replayer, "--topic", ., "Write"]
+    ] as $replay_rows |
+    $replay_rows + [["ACL", $replayer, "--group", ($r.group | resolve), "Read"]]
+  end) as $ops_rows |
+  ($service_rows + $ops_rows) as $rows |
   ($rows | unique[] | @tsv),
   ([.. | objects | select(has("env")) | .env | select(($ENV[.] // "") == "")] | unique[] | ["UNSET", .] | @tsv)
 ' "$acls_file")
