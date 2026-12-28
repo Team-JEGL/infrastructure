@@ -222,6 +222,7 @@ scripts/postgres-restore.sh --legacy-6db /secure/path/old-6db-backup -p platform
 ## MN56 이미지 생성 API
 
 [MN56 이미지 생성 API 호출 계약, 사용 가이드, 오류 코드, 한도·예산 확인 방법](config/mn56/image-api/README.md)을 참고합니다.
+그림을 AI가 검수하고 어긋난 손·얼굴만 다시 그리는 도구는 [art-review](config/mn56/art-review/README.md)를 참고합니다.
 
 ## 웹 공개 사전 검토
 

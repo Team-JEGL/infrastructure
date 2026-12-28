@@ -1,0 +1,101 @@
+"""One private page: what the AI said, before and after, and where a person should look first."""
+import html
+import io
+import json
+
+from PIL import Image
+
+import hands
+import parts as parts_
+import sheet
+
+STATUS = {"clean": "AI가 문제를 찾지 못함", "fixed": "고침", "person": "먼저 봐 주세요", "looked": "검수 전"}
+REASON = {"budget": "비용 상한에 닿음", "no_review": "AI 답을 쓸 수 없음", "too_many_parts": "손·얼굴이 많아 일부만 봄",
+          "empty_picture": "빈 그림", "part_broken": "아직 어긋난 부분이 있음", "part_unsure": "AI가 확신하지 못한 부분이 있음",
+          "whole_broken": "손·얼굴 밖에 문제가 있음", "whole_unsure": "그림 전체를 확신하지 못함"}
+STATE = {"ok": "괜찮음", "broken": "어긋남", "unsure": "모르겠음", "fixed": "고침", "not_reviewed": "검수 전"}
+STOP = {"low_score": "손인지 확실하지 않아 다시 그리지 않음", "too_small_picture": "그림이 768px보다 작아 다시 그릴 수 없음",
+        "too_large_part": "너무 커서 부분만 다시 그릴 수 없음"}
+ISSUE = {"extra_finger": "손가락이 더 있음", "missing_finger": "손가락이 모자람", "fused_fingers": "손가락이 붙음",
+         "bent_wrist": "손목이 꺾임", "wrong_thumb": "엄지 방향", "broken_grip": "잡은 모양이 이상함", "melted": "뭉개짐",
+         "uneven_eyes": "눈이 짝짝이", "melted_features": "이목구비가 뭉개짐", "extra_feature": "이목구비가 겹침",
+         "broken_mouth": "입이 이상함", "extra_limb": "팔다리가 더 있음", "missing_limb": "팔다리가 모자람",
+         "detached_part": "떨어진 부분", "floating_object": "떠 있는 물건", "garbled_text": "깨진 글자",
+         "broken_object": "물건이 이상함", "wrong_subject": "설명과 다른 그림", "other": "그 밖의 문제"}
+KIND = {"hand": "손", "face": "얼굴"}
+COUNT = dict(caught="맞게 찾음", missed="놓침", false_alarm="잘못 지적함", agreed_ok="맞게 넘어감", unsure="모르겠다고 함")
+e = html.escape
+
+
+def words(judgement):
+    if not judgement:
+        return ""
+    text = ", ".join(ISSUE[i] for i in judgement["issues"])
+    return e(" · ".join(x for x in (STATE[judgement["verdict"]], text, judgement.get("note", "")) if x))
+
+
+def figure(image, caption, size=900):
+    return (f'<figure><img src="{sheet.data_uri(image, "JPEG", size)}" alt="{e(caption)}">'
+            f"<figcaption>{e(caption)}</figcaption></figure>")
+
+
+def picture(result, folder):
+    def load(name):
+        path = folder / name
+        return Image.open(io.BytesIO(path.read_bytes())).convert("RGB") if path.exists() else None
+    original, final = load("original.png"), load("final.png")
+    person = json.loads((folder / "person.json").read_text()) if (folder / "person.json").exists() else {}
+    boxes = original.copy()
+    if result["parts"]:
+        boxes = hands.overlay_boxes(original, [dict(id=p["id"], box=p["box"], score=p["score"], target=p["stop"] is None)
+                                               for p in result["parts"].values()])
+    out = [f"<section><h2>{e(result['name'])} <small>{e(STATUS[result['status']])} · ${result['usd']:.4f}</small></h2>"]
+    if result["reasons"]:
+        out.append("<p>" + e(", ".join(REASON[r] for r in dict.fromkeys(result["reasons"]))) + "</p>")
+    if result["whole"]:
+        out.append(f"<p>그림 전체: {words(result['whole'])}</p>")
+    if not result["marked"]:
+        out.append("<p>이 파일에는 AI 그림 표시가 없습니다.</p>")
+    if not any(p["kind"] == "hand" for p in result["parts"].values()):
+        out.append("<p>손을 찾지 못했습니다. 손이 보이는 그림이면 직접 봐 주세요.</p>")
+    if "final" in person:
+        out.append(f"<p>사람 판정: {'사용' if person['final'] == 'accept' else '사용 안 함'}</p>")
+    out.append('<div class="grid">' + figure(boxes, "원본과 찾은 부분"))
+    if final and result["edited"]:
+        out.append(figure(final, "마지막 그림"))
+    out.append("</div><table><tr><th>부분</th><th>AI 첫 판정</th><th>지금</th><th>사람</th><th>확대</th></tr>")
+    for pid, p in result["parts"].items():
+        views = figure(parts_.view(original, p["box"]), "처음", 360)
+        for edit in (x for x in result["edits"] if x["part"] == pid):
+            candidate = load(f"candidate-{edit['step']}.png")
+            if candidate:
+                views += figure(parts_.view(candidate, p["box"]), f"다시 그림 {edit['step']} · "
+                                + ("씀" if edit["kept"] else "안 씀"), 360)
+        now = STATE[p["state"]] + (f" · {STOP[p['stop']]}" if p["stop"] else "")
+        out.append(f"<tr><td>{KIND[p['kind']]}<br><code>{e(pid)}</code></td><td>{words(p['before'])}</td>"
+                   f"<td>{e(now)}<br>{words(p['after'])}</td><td>{e(STATE.get(person.get(pid), '-'))}</td>"
+                   f'<td class="views">{views}</td></tr>')
+    return "".join(out) + "</table></section>"
+
+
+def render(rows, table):
+    order = {"person": 0, "looked": 1, "fixed": 2, "clean": 3}
+    rows = sorted(rows, key=lambda r: (order[r[0]["status"]], r[0]["name"]))
+    score = "".join(f"<li>{KIND[k]}: " + ", ".join(f"{COUNT[c]} {n}" for c, n in row.items()) + "</li>"
+                    for k, row in sorted(table.items()))
+    return f"""<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<meta name="robots" content="noindex,nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<title>그림 검수 시트</title><style>
+body{{font-family:system-ui,sans-serif;margin:16px;background:#111;color:#eee}}section{{border-top:1px solid #444;margin-top:24px}}
+small{{font-weight:400;color:#bbb}}.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),480px));gap:12px}}
+figure{{margin:0}}img{{width:100%;height:auto;border-radius:6px}}figcaption{{font-size:13px;color:#bbb}}
+table{{width:100%;border-collapse:collapse;margin-top:12px}}td,th{{border-top:1px solid #333;padding:8px;text-align:left;vertical-align:top}}
+.views{{display:flex;flex-wrap:wrap;gap:8px}}.views figure{{width:220px}}
+</style></head><body><h1>그림 검수 시트</h1>
+<p>비공개입니다. AI 판정은 틀릴 수 있습니다. "문제를 찾지 못함"도 마지막에는 사람이 봅니다.</p>
+<ul>{score or "<li>사람 판정이 아직 없어 AI 정확도를 알 수 없습니다.</li>"}</ul>
+{"".join(picture(r, folder) for r, folder in rows)}
+</body></html>
+"""

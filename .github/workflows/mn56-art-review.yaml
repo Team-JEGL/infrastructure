@@ -1,0 +1,38 @@
+name: MN56 art review offline tests
+
+on:
+  pull_request:
+    paths:
+      - 'config/mn56/art-review/**'
+      - 'config/mn56/hand-edit/**'
+      - '.github/workflows/mn56-art-review.yaml'
+  push:
+    branches: [main]
+    paths:
+      - 'config/mn56/art-review/**'
+      - 'config/mn56/hand-edit/**'
+      - '.github/workflows/mn56-art-review.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  art-review-offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: config/mn56/art-review
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Prepare pinned dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/art-review"
+          "$RUNNER_TEMP/art-review/bin/python" -m pip install --require-hashes --only-binary=:all: --no-deps -r ../hand-edit/requirements.txt
+      - name: Run the offline suite without network credentials
+        run: timeout 120 env -i PATH=/usr/bin:/bin "$RUNNER_TEMP/art-review/bin/python" -B -m unittest -v

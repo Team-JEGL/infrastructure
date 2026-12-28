@@ -1,0 +1,23 @@
+{
+  "batch": "example-1",
+  "reviewer": "google/gemini-3.7-flash",
+  "trigger": "the_lora_trigger",
+  "pictures": [
+    {
+      "name": "drawn-here",
+      "prompt": "text sent to the image API, English, no trigger word",
+      "image_size": "square_hd",
+      "subject": "what must be visible, for the reviewer",
+      "hands": "one thick stone hand with four fingers"
+    },
+    {
+      "name": "already-drawn",
+      "prompt": "the prompt the stored picture was generated with",
+      "image": "/path/outside/the/repository/illustration.png",
+      "image_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "seed": 123456789,
+      "generation": {"num_inference_steps": 28, "guidance_scale": 2.5, "acceleration": "regular"},
+      "loras": [{"version": "v0001", "scale": 1.0}, {"version": "v0002", "scale": 0.3}]
+    }
+  ]
+}

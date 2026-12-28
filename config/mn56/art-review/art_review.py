@@ -1,0 +1,587 @@
+"""art-review: draw one picture, let an AI look at it, redraw only the broken part, look again.
+
+Commands
+  look   --plan P --models DIR --out DIR     free: local detection and the sheet, nothing is sent
+  run    --plan P --models DIR --out DIR --max-usd X
+                                             draw (if needed) -> review -> redraw broken parts -> compare
+                                             one TTY confirmation for the whole batch; run again to resume
+  label  --out DIR NAME part=ok|broken ... final=accept|reject
+                                             what a person saw; the person's word is the final one
+  score  --out DIR                           how often the AI agreed with the person
+  sheet  --out DIR                           rebuild the sheet
+
+Exit codes: 0 done, 1 refused/failed, 2 pending (run again later), 3 a paid call has no known outcome (stop).
+"""
+import argparse
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import sys
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "hand-edit")]
+
+import fal_edit  # noqa: E402
+from fal_edit import Stop  # noqa: E402
+import hand_edit  # noqa: E402
+import draw  # noqa: E402
+import pngmeta  # noqa: E402
+import reviewer  # noqa: E402
+import sheet  # noqa: E402
+
+# Hard ceilings independent of the command line.
+MAX_PICTURES = 10
+MAX_BATCH_USD = 1.00
+MAX_PICTURE_USD = 0.20
+MAX_EDITS = 2                 # per picture
+DRAW_USD = 0.042              # one preset picture, rounded up to 2 MP at $0.021
+SIZES = ("square_hd", "square", "portrait_4_3", "portrait_16_9", "landscape_4_3", "landscape_16_9")
+NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+STORED = ("image_sha256", "seed", "generation", "loras")
+TOKEN_ENV = "/etc/ggyaal-illustrator/image-token.env"
+
+
+class Pending(Exception):
+    pass
+
+
+class Halt(Stop):
+    """A refusal that ends the whole batch, not only this picture."""
+
+
+class Unknown(Exception):
+    """A paid submission without a known outcome. Nothing more may be sent in this batch."""
+
+
+def ascii_text(value, limit, what, empty=False):
+    if type(value) is not str or len(value) > limit or not (value or empty) or not value.isascii() or (
+            value and not value.isprintable()):
+        raise Stop(f"plan: {what}")
+    return value
+
+
+def load_plan(path):
+    with open(path, "rb") as f:
+        data = f.read(262145)
+    if len(data) > 262144:
+        raise Stop("plan too large")
+    plan = json.loads(data)
+    if not isinstance(plan, dict) or set(plan) != {"batch", "reviewer", "trigger", "pictures"}:
+        raise Stop("plan: wrong fields")
+    if type(plan["batch"]) is not str or not NAME.fullmatch(plan["batch"]):
+        raise Stop("plan: batch")
+    if plan["reviewer"] not in reviewer.table():
+        raise Stop("plan: reviewer is not in reviewers.json")
+    pictures = plan["pictures"]
+    if not isinstance(pictures, list) or not 1 <= len(pictures) <= MAX_PICTURES:
+        raise Stop(f"plan: 1..{MAX_PICTURES} pictures")
+    names = set()
+    for item in pictures:
+        if not isinstance(item, dict) or not NAME.fullmatch(str(item.get("name"))) or item["name"] in names:
+            raise Stop("plan: picture name")
+        names.add(item["name"])
+        common = {"name", "prompt", "subject", "hands"}
+        stored = {"image", *STORED}
+        if not {"name", "prompt"} <= set(item) or not (
+                set(item) <= common | {"image_size"} or stored <= set(item) <= common | stored):
+            raise Stop(f"plan: {item['name']}: wrong fields")
+        ascii_text(item["prompt"], 600, f"{item['name']}: prompt")
+        item["subject"] = ascii_text(item.get("subject", ""), 300, f"{item['name']}: subject", empty=True)
+        item["hands"] = ascii_text(item.get("hands", reviewer.HANDS_DEFAULT), 120, f"{item['name']}: hands")
+        if "image" in item:
+            fal_edit.check_plan(edit_plan(plan, item, item))
+        else:
+            item.setdefault("image_size", "square_hd")
+            if item["image_size"] not in SIZES:
+                raise Stop(f"plan: {item['name']}: image_size")
+    if type(plan["trigger"]) is not str or not re.fullmatch(r"[a-z0-9_]{1,64}", plan["trigger"]):
+        raise Stop("plan: trigger")
+    return plan
+
+
+def edit_plan(plan, item, source, fix=None):
+    out = dict(image=str(source.get("image", "original.png")), prompt=item["prompt"], trigger=plan["trigger"],
+               **{k: source[k] for k in STORED})
+    return out if fix is None else dict(out, fix=fix)
+
+
+# --- money --------------------------------------------------------------------------------
+
+def spent(records):
+    """Dollars counted for one picture: the estimate, or the provider's own figure when higher."""
+    usd, actual = {}, {}
+    for r in records:
+        if r.get("event") == "intent":
+            usd[r["k"]] = r["usd_estimate"]
+        if r.get("event") == "result" and type(r.get("usd_actual")) is float:
+            actual[r["k"]] = r["usd_actual"]
+    return round(sum(max(v, actual.get(k, 0)) for k, v in usd.items()), 6)
+
+
+class Budget:
+    def __init__(self, out, names, limit):
+        # Positive range tests, so NaN, inf and negative caps are refused.
+        if not 0 < limit <= MAX_BATCH_USD:
+            raise Stop(f"--max-usd must be above 0 and at most ${MAX_BATCH_USD:.2f}")
+        self.ledgers = [fal_edit.Ledger(str(Path(out) / n)) for n in names]
+        self.limit = limit
+
+    def total(self):
+        return round(sum(spent(l.records()) for l in self.ledgers), 6)
+
+    def allows(self, ledger, usd):
+        return (0 < usd <= MAX_PICTURE_USD and spent(ledger.records()) + usd <= MAX_PICTURE_USD + 1e-9
+                and self.total() + usd <= self.limit + 1e-9)
+
+
+class NoBudget(Exception):
+    pass
+
+
+# --- one picture --------------------------------------------------------------------------
+
+class Picture:
+    """All steps of one picture. Every paid step has a name; a finished step is read back from
+    disk, a submitted one is only polled, so running again never pays twice."""
+
+    def __init__(self, out, plan, item, tools):
+        self.dir = hand_edit.private_folder(Path(out) / item["name"])
+        self.plan, self.item, self.tools = plan, item, tools
+        self.ledger = fal_edit.Ledger(str(self.dir))
+
+    def save(self, name, data):
+        return hand_edit.save(self.dir, name, data, overwrite=True)
+
+    def paid(self, step, usd, submit, keep, facts, reserve=0):
+        """The file of one paid result, or None if the provider refused or failed it. No retries.
+        reserve is money that must still be there afterwards, so an edit is never bought without its check."""
+        records = self.ledger.attempts().get(step, [])
+        last = records[-1]["event"] if records else None
+        if last == "result":
+            return self.dir / records[-1]["file"]
+        if last in ("unsent", "rejected", "failed"):
+            return None
+        if last in ("intent", "unknown"):
+            raise Unknown(step)
+        client = self.tools["client"]
+        if last is None:
+            if not self.tools["budget"].allows(self.ledger, usd + reserve):
+                raise NoBudget
+            self.ledger.add(k=step, event="intent", usd_estimate=usd, **facts)
+            outcome, value = submit()
+            if outcome == "unknown":
+                self.ledger.add(k=step, event="unknown")
+                raise Unknown(step)
+            if outcome != "submitted":
+                self.ledger.add(k=step, event=outcome, **({"status": value} if value else {}))
+                return None
+            self.ledger.add(k=step, event="submitted", **value)
+            ticket = value
+        else:
+            sub = [r for r in records if r["event"] == "submitted"][-1]
+            check = reviewer.ticket if step.startswith(("review", "compare")) else fal_edit.ticket
+            ticket = check(sub)
+        state, output = client.wait(ticket)
+        if state == "pending":
+            self.ledger.add(k=step, event="pending")
+            raise Pending
+        if state == "failed":
+            self.ledger.add(k=step, event="failed")
+            return None
+        name, data, extra = keep(output)
+        digest = self.save(name, data)          # the paid result is on disk before anything uses it
+        self.ledger.add(k=step, event="result", file=name, sha256=digest, **extra)
+        return self.dir / name
+
+    # source
+
+    def source(self):
+        """(png bytes, facts). Draws through the image API once when the plan has no image."""
+        facts_path, png_path = self.dir / "source.json", self.dir / "original.png"
+        if facts_path.exists():
+            facts = json.loads(facts_path.read_text())
+            png = png_path.read_bytes()
+            if hashlib.sha256(png).hexdigest() != facts["image_sha256"]:
+                raise Stop(f"{self.item['name']}: original.png changed since the first run")
+            if any(self.item[k] != facts[k] for k in STORED if k in self.item):
+                raise Stop(f"{self.item['name']}: the plan names another picture; use a new --out folder")
+            return png, facts
+        if "image" in self.item:
+            hand_edit.read_image(self.item["image"], self.item["image_sha256"])
+            png = Path(self.item["image"]).read_bytes()
+            if hashlib.sha256(png).hexdigest() != self.item["image_sha256"]:
+                raise Stop(f"{self.item['name']}: the picture changed while it was read")
+            facts = {k: self.item[k] for k in STORED}
+        else:
+            if not self.ledger.attempts().get("draw"):
+                if not self.tools["budget"].allows(self.ledger, DRAW_USD):
+                    raise NoBudget
+                self.ledger.add(k="draw", event="intent", usd_estimate=DRAW_USD)
+            try:
+                png, facts = draw.picture(self.tools["token"], self.plan["batch"], self.item,
+                                          **self.tools.get("draw", {}))
+            except TimeoutError:
+                raise Pending from None
+            self.ledger.add(k="draw", event="result", sha256=facts["image_sha256"], job=facts["job"])
+            facts["drawn"] = True
+        self.save("original.png", png)
+        self.save("source.json", json.dumps(facts, sort_keys=True).encode())
+        return png, facts
+
+    # paid questions
+
+    def ask(self, step, prompt, images, parse):
+        """The parsed answer, or None when the AI gave nothing usable. Never asked twice."""
+        price = reviewer.table()[self.plan["reviewer"]]
+        usd = reviewer.estimate(price, len(images))
+        uris = [sheet.data_uri(i, "JPEG") for i in images]
+
+        def keep(output):
+            actual = reviewer.cost(output)
+            return (step + ".json", json.dumps(output, ensure_ascii=False).encode(),
+                    {} if actual is None else {"usd_actual": actual})
+        path = self.paid(step, usd, lambda: self.tools["client"].submit_review(
+            reviewer.body(self.plan["reviewer"], prompt, uris)), keep,
+            dict(model=self.plan["reviewer"], images=len(images),
+                 prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest()))
+        if path is None:
+            return None
+        output = json.loads(path.read_bytes())
+        actual = reviewer.cost(output)
+        if actual is not None and actual > usd:
+            raise Halt(f"review cost ${actual:.4f}, above the ${usd:.4f} estimate; update reviewers.json first")
+        try:
+            return parse(output.get("output"))
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return None
+
+    # redraw
+
+    def redraw(self, step, k, image, facts, part, issues, arms):
+        """The composite, or None. Pixels outside the mask are checked to be unchanged."""
+        import hands
+        import parts
+        from PIL import Image
+        alpha, box, record = parts.region(image, part, arms)
+        size = (box[2] - box[0], box[3] - box[1])
+        plan = edit_plan(self.plan, self.item, facts, reviewer.fix_text(part["kind"], issues, self.item["hands"]))
+        fal_edit.check_plan(plan)
+        seed = fal_edit.edit_seed(facts["seed"], k)
+        client = self.tools["client"]
+        if self.tools.get("unit") is None and step not in self.ledger.attempts():
+            self.tools["unit"] = client.price()
+        usd = fal_edit.estimate(self.tools.get("unit") or 0, size)
+
+        def submit():
+            return client.submit(fal_edit.payload(plan, hand_edit.png_bytes(image.crop(box)), size, seed,
+                                                  fal_edit.lora_list(plan["loras"], self.tools["r2"])))
+
+        def keep(output):
+            data, _ = client.download(output)
+            return step + ".png", data, {"safe": output.get("has_nsfw_concepts") == [False]}
+        path = self.paid(step, usd, submit, keep,
+                         dict(part=part["id"], seed=seed, size=list(size), mask_sha256=record["sha256"]),
+                         reserve=reviewer.estimate(reviewer.table()[self.plan["reviewer"]], 2))
+        if path is None or not self.ledger.attempts()[step][-1].get("safe"):
+            return None
+        edited = Image.open(io.BytesIO(path.read_bytes()))
+        edited.load()
+        for attempt in (1, 2):                  # local and free; MN56 has shown single-bit memory errors
+            try:
+                return hands.composite(image, edited, alpha, box)
+            except ValueError:
+                if attempt == 2:
+                    raise Halt(f"{self.item['name']}: pixels outside the mask changed twice; check this computer's memory")
+
+    # the whole flow
+
+    def process(self):
+        """The result record, also saved as result.json, with final.png beside it."""
+        import parts
+        png, facts = self.source()
+        from PIL import Image
+        image = Image.open(io.BytesIO(png))
+        image.load()
+        image = image.convert("RGB")
+        result = dict(name=self.item["name"], size=list(image.size), marked=pngmeta.marked(png), parts={},
+                      whole=None, edits=[], reasons=[], edited=False)
+        found, left_out, arms = [], [], []
+        if parts.flat(image):
+            result["reasons"].append("empty_picture")
+        else:
+            found, left_out, arms = parts.find(self.tools["models"], image)
+            if left_out:
+                result["reasons"].append("too_many_parts")
+            result["parts"] = {p["id"]: dict(p, before=None, after=None, state="not_reviewed") for p in found}
+            if self.tools.get("client"):
+                image = self.review_and_fix(image, facts, found, arms, result)
+        result["status"] = self.status(result) if self.tools.get("client") else "looked"
+        result["usd"] = spent(self.ledger.records())
+        if result["status"] != "looked":
+            final = png
+            if result["edited"]:
+                final = hand_edit.png_bytes(image)
+                summary = {k: result[k] for k in ("status", "reasons")}
+                summary["edits"] = [e["part"] for e in result["edits"] if e["kept"]]
+                final = pngmeta.carry(png, final, summary)
+            self.save("final.png", final)
+            result["final_sha256"] = hashlib.sha256(final).hexdigest()
+        self.save("result.json", json.dumps(result, ensure_ascii=False, sort_keys=True).encode())
+        return result
+
+    def review_and_fix(self, image, facts, found, arms, result):
+        import parts
+        whole = image.copy()
+        whole.thumbnail((parts.WHOLE_SIDE, parts.WHOLE_SIDE))
+        try:
+            answer = self.ask("review", reviewer.review_prompt(found, self.item["subject"], self.item["hands"]),
+                              [whole] + [parts.view(image, p["box"]) for p in found],
+                              lambda text: reviewer.parse_review(text, found))
+        except NoBudget:
+            result["reasons"].append("budget")
+            return image
+        if answer is None:
+            result["reasons"].append("no_review")
+            return image
+        result["whole"] = answer["whole"]
+        for part in found:
+            verdict = answer["parts"][part["id"]]
+            result["parts"][part["id"]].update(before=verdict, state=verdict["verdict"])
+        k = 0
+        for part in sorted(found, key=lambda p: (p["kind"] != "face", p["id"])):
+            entry = result["parts"][part["id"]]
+            if entry["state"] != "broken" or part["stop"]:
+                continue
+            issues = entry["before"]["issues"]
+            while entry["state"] == "broken" and k < MAX_EDITS:
+                k += 1
+                try:
+                    candidate = self.redraw(f"edit-{k}", k, image, facts, part, issues, arms)
+                except NoBudget:
+                    result["reasons"].append("budget")
+                    return image
+                if candidate is None:
+                    result["edits"].append(dict(part=part["id"], step=k, kept=False, why="edit_failed", verdict=None))
+                    continue
+                self.save(f"candidate-{k}.png", hand_edit.png_bytes(candidate))
+                verdict = self.compare(k, part, image, candidate)
+                kept = bool(verdict and verdict["same_style"] and verdict["better"] == "after"
+                            and verdict["after"]["verdict"] != "broken")
+                result["edits"].append(dict(part=part["id"], step=k, kept=kept,
+                                            why=None if kept else "not_better" if verdict else "no_review",
+                                            verdict=verdict))
+                if kept:
+                    image, result["edited"] = candidate, True
+                    entry.update(after=verdict["after"],
+                                 state="fixed" if verdict["after"]["verdict"] == "ok" else "unsure")
+        return image
+
+    def compare(self, k, part, before, after):
+        """Both versions under neutral letters; which one comes first depends on the step only."""
+        import parts
+        letter = "AB"[hashlib.sha256(f"{self.item['name']}:{k}".encode()).digest()[0] & 1]
+        pair = [parts.view(after, part["box"]), parts.view(before, part["box"])]
+        return self.ask(f"compare-{k}", reviewer.compare_prompt(part["kind"], self.item["subject"], self.item["hands"]),
+                        pair if letter == "A" else pair[::-1],
+                        lambda text: reviewer.parse_compare(text, part["kind"], letter))
+
+    @staticmethod
+    def status(result):
+        """clean / fixed: the AI found nothing left. person: someone must look at the named reasons.
+        Every picture still ends with a person's yes; this only says where to look first."""
+        states = {p["state"] for p in result["parts"].values()}
+        if result["whole"] and result["whole"]["verdict"] != "ok":
+            result["reasons"].append("whole_" + result["whole"]["verdict"])
+        for state in ("broken", "unsure"):
+            if state in states:
+                result["reasons"].append("part_" + state)
+        if result["reasons"]:
+            return "person"
+        return "fixed" if result["edited"] else "clean"
+
+
+# --- commands -----------------------------------------------------------------------------
+
+def results(out):
+    return [json.loads(p.read_text()) for p in sorted(Path(out).glob("*/result.json"))]
+
+
+def cmd_look(args, models=None):
+    import hands
+    plan = load_plan(args.plan)
+    out = hand_edit.private_folder(args.out)
+    with hand_edit.folder_lock(out):
+        tools = dict(models=models or hands.Models(args.models))
+        for item in plan["pictures"]:
+            if "image" not in item and not (out / item["name"] / "source.json").exists():
+                print(f"SKIP {item['name']}: not drawn yet")
+                continue
+            picture = Picture(out, plan, item, tools)
+            if "review" in picture.ledger.attempts():
+                print(f"SKIP {item['name']}: already reviewed")
+                continue
+            r = picture.process()
+            print(f"PASS look {r['name']} parts={len(r['parts'])} "
+                  f"not redrawable={sum(bool(p['stop']) for p in r['parts'].values())} marked={r['marked']}")
+        build_sheet(out)
+    return 0
+
+
+def confirm_text(plan, budget, out):
+    todo = [p for p in plan["pictures"] if "image" not in p and not (Path(out) / p["name"] / "source.json").exists()]
+    return (f"batch {plan['batch']}: {len(plan['pictures'])} picture(s), {len(todo)} to draw, reviewer {plan['reviewer']}\n"
+            f"counted so far ${budget.total():.4f}; this batch stops at an estimated ${budget.limit:.2f} "
+            f"(${MAX_PICTURE_USD:.2f} and {MAX_EDITS} redraws per picture)")
+
+
+def tty_confirm(message):
+    import secrets
+    code = secrets.token_hex(4)
+    with open("/dev/tty", "r+", encoding="utf-8") as tty:
+        tty.write(message + f"\nType {code} to allow these paid calls: ")
+        tty.flush()
+        return tty.readline().strip() == code
+
+
+def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=None, drawing=None):
+    import hands
+    plan = load_plan(args.plan)
+    out = hand_edit.private_folder(args.out)
+    with hand_edit.folder_lock(out):
+        budget = Budget(out, [p["name"] for p in plan["pictures"]], args.max_usd)
+        tools = dict(models=models or hands.Models(args.models), budget=budget, draw=drawing or {},
+                     r2=fal_edit.r2_credentials(args.r2_env))
+        if any("image" not in p for p in plan["pictures"]):
+            tools["token"] = fal_edit.read_env(args.token_env, ("IMAGE_TOKEN",))["IMAGE_TOKEN"]
+        tools["client"] = client_factory(fal_edit.edit_key(args.edit_env))
+        for ledger in budget.ledgers:
+            open_ = [k for k, rs in ledger.attempts().items() if k != "draw" and rs[-1]["event"] in ("intent", "unknown")]
+            if open_:
+                print(f"STOP {Path(ledger.path).parent.name} {open_[0]}: outcome unknown. Check fal billing by hand.")
+                return 3
+        message = confirm_text(plan, budget, out)
+        print(message)
+        if not confirm(message):
+            print("STOP not confirmed; nothing submitted.")
+            return 1
+        code = 0
+        try:
+            for item in plan["pictures"]:
+                try:
+                    r = Picture(out, plan, item, tools).process()
+                    print(f"{'LOOK' if r['status'] == 'person' else 'PASS'} {r['name']} {r['status']} "
+                          f"{','.join(r['reasons']) or '-'} ${r['usd']:.4f}")
+                except NoBudget:
+                    print(f"STOP {item['name']}: budget reached before drawing")
+                    code = code or 1
+                except Halt:
+                    raise
+                except Stop as exc:
+                    print(f"STOP {item['name']}: {exc}")
+                    code = code or 1
+                except Pending:
+                    print(f"PENDING {item['name']}: run again later (nothing is paid twice)")
+                    code = 2
+        except Unknown as exc:
+            print(f"STOP {item['name']} {exc}: outcome unknown. Check fal billing by hand; nothing more is sent.")
+            code = 3
+        finally:
+            build_sheet(out)
+        print(f"counted ${budget.total():.4f} of ${budget.limit:.2f}")
+        return code
+
+
+def cmd_label(args):
+    out = hand_edit.private_folder(args.out)
+    folder = out / args.name
+    if not NAME.fullmatch(args.name) or not (folder / "result.json").exists():
+        raise Stop("no such picture")
+    known = json.loads((folder / "result.json").read_text())["parts"]
+    path = folder / "person.json"
+    seen = json.loads(path.read_text()) if path.exists() else {}
+    for pair in args.pairs:
+        key, _, value = pair.partition("=")
+        if (key == "final" and value in ("accept", "reject")) or (key in known and value in ("ok", "broken")):
+            seen[key] = value
+        else:
+            raise Stop(f"label: {pair!r} is not part=ok|broken or final=accept|reject")
+    hand_edit.save(folder, "person.json", json.dumps(seen, sort_keys=True).encode(), overwrite=True)
+    build_sheet(out)
+    print(f"PASS label {args.name} {len(seen)}")
+    return 0
+
+
+def scores(out):
+    """Per kind: the first AI verdict on the original picture against the person's label."""
+    table = {}
+    for r in results(out):
+        path = Path(out) / r["name"] / "person.json"
+        person = json.loads(path.read_text()) if path.exists() else {}
+        for pid, part in r["parts"].items():
+            if pid not in person or not part["before"]:
+                continue
+            row = table.setdefault(part["kind"], dict(caught=0, missed=0, false_alarm=0, agreed_ok=0, unsure=0))
+            ai, truth = part["before"]["verdict"], person[pid]
+            row["unsure" if ai == "unsure" else {("broken", "broken"): "caught", ("ok", "broken"): "missed",
+                ("broken", "ok"): "false_alarm", ("ok", "ok"): "agreed_ok"}[ai, truth]] += 1
+    return table
+
+
+def cmd_score(args):
+    table = scores(hand_edit.private_folder(args.out))
+    if not table:
+        print("no labels yet")
+    for kind, row in sorted(table.items()):
+        print(kind, " ".join(f"{k}={v}" for k, v in row.items()))
+    return 0
+
+
+def build_sheet(out):
+    import review_sheet
+    rows = [(r, Path(out) / r["name"]) for r in results(out)]
+    hand_edit.save(out, "sheet.html", review_sheet.render(rows, scores(out)).encode(), overwrite=True)
+
+
+def cmd_sheet(args):
+    build_sheet(hand_edit.private_folder(args.out))
+    print("PASS sheet")
+    return 0
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="art-review", description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="command", required=True)
+    for name in ("look", "run", "label", "score", "sheet"):
+        s = sub.add_parser(name)
+        s.add_argument("--out", required=True)
+        if name in ("look", "run"):
+            s.add_argument("--plan", required=True)
+            s.add_argument("--models", required=True)
+        if name == "run":
+            s.add_argument("--max-usd", type=float, required=True)
+            s.add_argument("--edit-env", default=fal_edit.EDIT_ENV)
+            s.add_argument("--r2-env", default=fal_edit.R2_ENV)
+            s.add_argument("--token-env", default=TOKEN_ENV)
+        if name == "label":
+            s.add_argument("name")
+            s.add_argument("pairs", nargs="+")
+    return p
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        return dict(look=cmd_look, run=cmd_run, label=cmd_label, score=cmd_score, sheet=cmd_sheet)[args.command](args)
+    except Stop as exc:
+        print(f"STOP {exc}")
+        return 1
+    except Exception as exc:
+        # No message or traceback: provider text, prompts and URLs never reach the terminal.
+        print(f"FAIL {type(exc).__name__}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
