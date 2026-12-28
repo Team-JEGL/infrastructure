@@ -744,7 +744,8 @@ edge() { # PORT PATH [CURL ARGS]: request as the tunnel sends it, for the visito
 edge_status() { # EXPECTED PATH [CURL ARGS]
   local expected=$1 path=$2 status
   shift 2
-  status=$(edge 8080 "$path" -o /dev/null -w '%{http_code}' "$@") || true
+  status=$(edge 8080 "$path" -o /dev/null -w '%{http_code}' "$@") ||
+    { local code=$?; echo "edge $path: curl exit $code" >&2; return "$code"; }
   expect_status "$expected" "$status" "edge $path"
 }
 site_is() { [[ $(edge 8080 /) == "$1" ]]; }
@@ -761,12 +762,28 @@ from() { # host|SERVICE COMMAND...: runs in that network namespace
 }
 # shellcheck disable=SC2016 # Expanded by the inner shell.
 connects() { from "$1" timeout 5 bash -c ': <"/dev/tcp/$0/$1"' "$2" "$3" 2>/dev/null; } # WHERE ADDRESS PORT
-bff_answers() { # WHERE [CURL ARGS]: prints the HTTP status, 000 when the handshake was refused
+bff_call() { # WHERE [CURL ARGS]: sets the curl exit code and the HTTP status separately
   local where=$1
   shift
-  from "$where" curl "${curl_args[@]}" --resolve "web-bff.internal:29081:$(edge_address web-bff)" -H 'Host: ggyaal.com' \
-    -o /dev/null -w '%{http_code}' "$@" https://web-bff.internal:29081/api/v1/session 2>/dev/null || true
+  bff_exit=0
+  bff_status=$(from "$where" curl "${curl_args[@]}" --resolve "web-bff.internal:29081:$(edge_address web-bff)" \
+    -H 'Host: ggyaal.com' -o /dev/null -w '%{http_code}' "$@" https://web-bff.internal:29081/api/v1/session \
+    2>"$work/bff.error") || bff_exit=$?
 }
+bff_accepts() { # WHERE [CURL ARGS]
+  bff_call "$@"
+  [[ $bff_exit == 0 && $bff_status == 200 ]] || { bff_report "$1" 'did not accept'; return 1; }
+}
+# Only an alert about the client certificate counts. Every other failure means nothing was tested.
+bff_refuses() { # WHERE [CURL ARGS]
+  bff_call "$@"
+  if [[ ! $bff_exit =~ ^(35|55|56)$ || $bff_status != 000 ]] ||
+    ! grep -Eiq 'alert (certificate required|bad certificate|certificate unknown|unknown ca)' "$work/bff.error"; then
+    bff_report "$1" 'did not refuse the certificate of'
+    return 1
+  fi
+}
+bff_report() { echo "web-bff $2 $1: curl exit $bff_exit, HTTP $bff_status, $(cut -c1-200 "$work/bff.error")" >&2; }
 
 check_isolation() {
   local where address listener
@@ -782,6 +799,8 @@ check_isolation() {
   done
   wait "$listener" || true # It ends by its time limit.
   connects cloudflared 127.0.0.1 8080
+  # A failure to enter a namespace must not look like a blocked connection.
+  for where in web-bff client-jwks user-service; do from "$where" true; done
   for address in 127.0.0.1 "${addresses[@]}"; do
     for where in host web-bff client-jwks user-service; do
       if connects "$where" "$address" 8080; then
@@ -791,17 +810,46 @@ check_isolation() {
     done
   done
 }
+# Failures that never reach a certificate decision must not pass as a refusal.
+not_a_refusal() { # CURL_EXIT HOST:PORT [CURL ARGS]
+  local expected=$1 target=$2
+  shift 2
+  if bff_refuses host --connect-to "web-bff.internal:29081:$target" "$@" 2>"$work/control"; then
+    echo "Counted as a refusal: $target" >&2
+    return 1
+  fi
+  [[ $bff_exit == "$expected" ]] || { cat "$work/control" >&2; return 1; }
+}
+check_refusal_controls() {
+  local servers port code=0
+  # One server accepts connections and stays silent, the other answers without TLS.
+  timeout 30 python3 -c '
+import http.server, socket, threading
+silent = socket.create_server(("127.0.0.1", 29097))
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1", 29098), http.server.SimpleHTTPRequestHandler).serve_forever).start()
+' >/dev/null 2>&1 &
+  servers=$!
+  for port in 29097 29098; do e2e_wait "control server $port" connects host 127.0.0.1 "$port"; done
+  not_a_refusal 28 127.0.0.1:29097 --max-time 2
+  not_a_refusal 35 127.0.0.1:29098
+  not_a_refusal 7 127.0.0.1:29099
+  not_a_refusal 6 missing.invalid:29081
+  kill "$servers" || true
+  wait "$servers" || true
+  # A valid certificate is not a refusal either.
+  if bff_refuses host "${edge_client[@]}" 2>/dev/null; then return 1; fi
+  # The status check passes the curl failure on, even when the expected status is 000.
+  edge_status 000 / --connect-to '::127.0.0.1:29099' 2>/dev/null || code=$?
+  [[ $code == 7 ]]
+}
 check_client_certificates() {
-  local where status
+  local where name
   for where in host cloudflared; do
-    status=$(bff_answers "$where" "${edge_client[@]}")
-    expect_status 200 "$status" "BFF with the nginx certificate from $where"
-    status=$(bff_answers "$where")
-    expect_status 000 "$status" "BFF without a certificate from $where"
+    bff_accepts "$where" "${edge_client[@]}"
+    bff_refuses "$where"
     # The same subject from another CA, and a server certificate from the internal CA.
     for name in rogue user; do
-      status=$(bff_answers "$where" --cert "$src/$name.crt" --key "$src/$name.key")
-      expect_status 000 "$status" "BFF with the $name certificate from $where"
+      bff_refuses "$where" --cert "$src/$name.crt" --key "$src/$name.key"
     done
   done
   if in_tunnel test -e /etc/nginx/web-bff-client.key; then return 1; fi
@@ -918,16 +966,18 @@ check_cloudflared() {
   [[ $error == *'connection refused'* ]]
 }
 
+recreate_bff() { timeout 200 "${compose[@]}" up -d --no-deps --wait --wait-timeout 190 --force-recreate web-bff; }
 # shellcheck disable=SC2024 # This user owns the sources, only the targets need sudo.
 install_edge_client() { # SOURCE
   local kind
   for kind in crt key; do sudo tee "$LAUNCH_SECRET_DIR/edge-client.$kind" <"$src/$1.$kind" >/dev/null; done
 }
 
+# shellcheck disable=SC2024 # As above.
 run_edge() {
   # Three verification attempts per address are enough to tell the sources apart.
   export LAUNCH_TEST_VERIFICATION_LIMIT=3
-  local one id
+  local one id code
   local -a ids
   one=$(printf '1%.0s' {1..40})
   check_cloudflared
@@ -948,6 +998,8 @@ run_edge() {
   step 'PASS a plain start leaves the tunnel out, the site answers 503 until a release is approved'
   check_isolation
   step 'PASS neither the host nor another network reaches nginx'
+  check_refusal_controls
+  step 'PASS timeouts, closed ports, unknown names and plain HTTP do not count as a refused certificate'
   check_client_certificates
   step 'PASS web-bff refuses callers without a certificate or with one from another CA'
   anonymous_session probe
@@ -961,17 +1013,25 @@ run_edge() {
   if logged nginx '8[.]8[.]8[.]8|1[.]1[.]1[.]1|synthetic-query'; then return 1; fi
   step 'PASS the access log has request classes but no addresses or queries'
 
-  timeout 200 "${compose[@]}" up -d --no-deps --wait --wait-timeout 190 --force-recreate web-bff
+  # The CA rotation in docs/launch-edge.md: trust both, then only one.
+  cat "$src/bff-client-ca.crt" "$src/rogue-ca.crt" | sudo tee "$LAUNCH_SECRET_DIR/bff-client-ca.crt" >/dev/null
+  sudo bash scripts/launch-secrets-check.sh "$LAUNCH_SECRET_DIR"
+  recreate_bff
   edge_status 200 /api/v1/session
-  step 'PASS nginx reconnects to a recreated web-bff without a reload'
+  bff_accepts host --cert "$src/rogue.crt" --key "$src/rogue.key"
+  step 'PASS nginx reconnects to a recreated web-bff without a reload, which trusts two client CAs'
+  sudo tee "$LAUNCH_SECRET_DIR/bff-client-ca.crt" <"$src/bff-client-ca.crt" >/dev/null
+  recreate_bff
+  edge_status 200 /api/v1/session
+  bff_refuses host --cert "$src/rogue.crt" --key "$src/rogue.key"
+  step 'PASS web-bff refuses the removed client CA'
 
   # A restarted owner gets a new namespace. The tunnel keeps the old one and must not work.
   timeout 60 docker restart "$(container nginx)" >/dev/null
   e2e_wait 'nginx healthy again' all_healthy "$(container nginx)"
-  if edge 8080 / -o /dev/null; then
-    echo 'The tunnel survived a restart of nginx alone. Update docs/launch-edge.md.' >&2
-    return 1
-  fi
+  code=0
+  edge 8080 / -o /dev/null || code=$?
+  [[ $code == 7 ]] || { echo "Tunnel after a restart of nginx alone: curl exit $code, expected 7" >&2; return 1; }
   id=$(container nginx)
   up_edge
   [[ $(container nginx) != "$id" ]]

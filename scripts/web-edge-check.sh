@@ -455,6 +455,27 @@ expect / NEXT
 # A page opened before the switch still loads the assets under /srv/web/previous.
 expect /assets/app.js JS
 reject ggyaal.com /assets/missing.js
+# nginx follows `current`, which every request above used, but no link inside a release.
+mkdir -p /srv/web/candidate/assets /srv/outside
+echo OUTSIDE >/srv/outside/leak.js
+cp /srv/outside/leak.js /srv/web/candidate/assets/plain.js
+expect /assets/plain.js OUTSIDE
+for release in candidate previous; do
+    ln -s /srv/outside/leak.js "/srv/web/$release/assets/leak.js"
+    ln -s /srv/outside "/srv/web/$release/assets/dir"
+    reject ggyaal.com /assets/leak.js
+    reject ggyaal.com /assets/dir/leak.js
+    rm "/srv/web/$release/assets/leak.js" "/srv/web/$release/assets/dir"
+done
+ln -s /srv/outside/leak.js /srv/web/candidate/leak.js
+expect /leak.js NEXT
+rm /srv/web/candidate/leak.js /srv/web/candidate/.edge-ready
+ln -s /srv/outside/leak.js /srv/web/candidate/.edge-ready
+reject ggyaal.com / 503
+rm /srv/web/candidate/.edge-ready
+touch /srv/web/candidate/.edge-ready
+expect / NEXT
+echo 'Links inside a release are not served'
 ln -s previous /srv/web/swap
 mv -Tf /srv/web/swap /srv/web/current
 expect / SPA

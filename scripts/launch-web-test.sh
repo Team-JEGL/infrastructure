@@ -73,6 +73,18 @@ interrupted add "$work/three" "$three"
 shim cp '*' '/bin/cp "$@"; echo damaged >>"${@: -1}/index.html"; exit 0'
 interrupted add "$work/three" "$three"
 grep -Fq 'copy differs' "$work/out"
+# The build gains a link, or a file becomes one, after the first inspection.
+# shellcheck disable=SC2016
+shim cp '*' 'ln -s /etc/passwd "${@: -2:1}/assets/link"; /bin/cp "$@"; exit $?'
+interrupted add "$work/three" "$three"
+grep -Fq 'Link or special file' "$work/out"
+rm "$work/three/assets/link"
+# shellcheck disable=SC2016
+shim cp '*' 'ln -sf /etc/passwd "${@: -2:1}/assets/three.js"; /bin/cp "$@"; exit $?'
+interrupted add "$work/three" "$three"
+grep -Fq 'Link or special file' "$work/out"
+rm "$work/three/assets/three.js"
+build three
 # shellcheck disable=SC2016
 shim cp '*' '/bin/cp "$@"; kill -KILL "$PPID"; exit 0'
 interrupted add "$work/three" "$three"
@@ -91,6 +103,37 @@ interrupted switch "$three"
 refuse 'No earlier release' rollback
 web switch "$three"
 serving three
+web rollback
+serving two
+
+# Links added after approval. `three` is the approved earlier release here.
+site=$LAUNCH_WEB_DIR
+for link in assets/link link .edge-ready; do
+  rm -f "$site/releases/$three/$link"
+  ln -s /etc/passwd "$site/releases/$three/$link"
+  for attempt in "switch $three" rollback "approve $three"; do
+    # shellcheck disable=SC2086 # Command and argument.
+    refuse 'Link or special file' $attempt
+    serving two
+  done
+  rm "$site/releases/$three/$link"
+done
+touch "$site/releases/$three/.edge-ready"
+mkfifo "$site/releases/$three/pipe"
+refuse 'Link or special file' switch "$three"
+rm "$site/releases/$three/pipe"
+# The release, its manifest and the directories above them must not be links either.
+for path in "releases/$three" "manifests/$three" releases manifests; do
+  mv "$site/$path" "$work/moved"
+  ln -s "$work/moved" "$site/$path"
+  if web switch "$three"; then echo "Accepted a linked $path" >&2; exit 1; fi
+  grep -Eq 'not a (directory|regular file|link)' "$work/out"
+  serving two
+  rm "$site/$path"
+  mv "$work/moved" "$site/$path"
+done
+# The same release works once the links are gone.
+web switch "$three"
 web rollback
 serving two
 

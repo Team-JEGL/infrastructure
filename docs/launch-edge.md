@@ -35,11 +35,48 @@ web-bff는 전용 CA(`bff-client-ca.crt`)가 서명한 클라이언트 인증서
 세 인증서 모두 확장 키 용도를 clientAuth로 제한한다. PKCS12 암호는 `changeit`으로 고정이며
 키는 파일 권한으로 보호한다. `launch-secrets-check.sh`가 CA 분리, 용도, 키 쌍, 키 중복을 확인한다.
 
-**남은 한계** — BFF는 인증서가 유효한지만 보고 누구의 것인지 구분하지 않는다. 그래서 Auth의
+**남은 한계** — 첫 공개 뒤에 처리하기로 했다. BFF는 인증서가 유효한지만 보고 누구의 것인지 구분하지 않는다. 그래서 Auth의
 인증서로도 브라우저 경로에 연결할 수 있다. Auth의 주소는 신뢰 프록시가 아니므로 접속자 주소를
 위조할 수는 없다. 경로별로 막으려면 web-bff에서 인증서 주체를 읽어 nginx는
 `backchannel-logout`을 뺀 경로만, Auth는 `backchannel-logout`만, 상태 검사는 `session`만
 허용해야 한다.
+
+### 만료 점검
+
+클라이언트 인증서가 만료되면 웹 API가 502가 되고 BFF 상태 검사와 백채널 로그아웃이 실패한다.
+매일 아래를 root로 실행한다. 30일 안에 만료되거나 읽을 수 없는 파일이 있으면 0이 아닌 값으로 끝난다.
+
+```bash
+status=0
+check() { openssl x509 -noout -enddate -checkend 2592000 || status=1; }
+for file in bff-client-ca.crt edge-client.crt ca.crt web-bff.crt; do
+  echo "$file"; check <"$LAUNCH_SECRET_DIR/$file"
+done
+for file in auth-client.p12 web-bff-probe.p12; do
+  echo "$file"; check < <(openssl pkcs12 -in "$LAUNCH_SECRET_DIR/$file" -passin pass:changeit -clcerts -nokeys)
+done
+(exit "$status")
+```
+
+`bff-client-ca.crt`에 CA가 둘 들어 있는 교체 중에는 첫 번째만 확인한다.
+
+### 교체
+
+같은 CA로 인증서만 바꿀 때는 3번만 한다. 파일을 바꿀 때마다 `launch-secrets-check.sh`를 먼저 통과시킨다.
+서비스를 재생성하는 동안 API가 잠시 끊긴다. `app` 배열은 서비스 문서의 것을 쓴다.
+
+1. 새 CA와 새 클라이언트 인증서 세 개를 만들고, 현재 파일 다섯 개(CA, nginx의 인증서와 키, PKCS12 두 개)를
+   안전한 곳에 보관한다.
+2. **병행 신뢰** — `bff-client-ca.crt`에 구 CA와 새 CA를 이어 붙이고 BFF를 재생성한다.
+   `"${app[@]}" up -d --no-deps --wait --force-recreate web-bff`
+3. **인증서 교체** — `edge-client.*`, `auth-client.p12`, `web-bff-probe.p12`를 새것으로 바꾸고 차례로
+   재생성한다. `auth-service`와 `web-bff`는 2번 명령에서 이름만 바꿔 하나씩, nginx와 터널은
+   [기동과 재생성](#기동과-재생성)의 명령으로 함께 한다. 로그인, 세션, 로그아웃을 확인한다.
+4. **구 CA 제거** — `bff-client-ca.crt`에 새 CA만 남기고 BFF를 재생성한다. 3번을 확인하기 전에는 하지 않는다.
+
+**되돌리기** — 4번 전에는 보관한 인증서와 키를 되돌리고 3번처럼 재생성한다. 4번 뒤에는 두 CA를
+이어 붙인 파일로 BFF부터 재생성한 다음 같은 순서로 되돌린다. 구 CA의 키가 유출돼 교체하는
+경우에는 되돌리지 않고, 병행 신뢰 없이 한 번에 바꾼다.
 
 ## 접속자 주소
 
@@ -97,6 +134,8 @@ bash scripts/launch-web.sh close               # 웹과 API 모두 503
 - 전환 직전에 멈췄다면 `previous`가 현재 버전을 가리킬 수 있다. 이때 `rollback`은 거부되므로
   `switch`에 SHA를 직접 지정한다.
 - 전환과 복귀 전에 파일을 다시 대조한다. 없어지거나 손상된 파일이 있으면 거부한다.
+- 릴리스 안의 링크와 특수 파일은 추가, 승인, 전환, 복귀 때 거부한다. nginx도 `current`와 `previous`
+  자체만 따라가고 그 아래의 링크는 제공하지 않는다.
 - 전환 전에 열린 화면도 동작하도록 `/assets/`는 직전 버전에서도 찾는다.
 - 이전 버전은 자동으로 지우지 않는다. 지울 때 `current`와 `previous`가 가리키는 것은 남긴다.
 
@@ -116,7 +155,7 @@ bash scripts/launch-web.sh close               # 웹과 API 모두 503
 |항목|확인하는 것|
 |---|---|
 |격리|호스트와 다른 네트워크에서 8080 거부. 전체 주소로 수신하는 대조 포트는 감지됨|
-|mTLS|인증서 없음, 다른 CA, 내부 서버 인증서 거부. nginx의 인증서가 틀리면 502|
+|mTLS|인증서 없음, 다른 CA, 내부 서버 인증서 거부. 시간 초과나 접속 실패는 거부로 세지 않음. 두 CA 병행 신뢰와 제거. nginx의 인증서가 틀리면 502|
 |접속자 주소|시험용 두 번째 nginx로 인증 경로를 열고, 위조 헤더를 넣어도 같은 출처로 집계되는지 확인|
 |경로|이미지, 가입, 인증, 백채널 로그아웃 404|
 |릴리스|전환, 복귀, 손상된 버전 거부, 닫기|
