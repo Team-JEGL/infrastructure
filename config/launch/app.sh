@@ -2,7 +2,7 @@
 # Container entry point and health probe for the first-release JVM services.
 set -eu
 trust=/tmp/trust.p12
-# Client certificate for web-bff. Only Auth and the web-bff probe have one. The file mode protects
+# Client certificate for Auth and web-bff, which refuse callers without one. The file mode protects
 # the key, the password is fixed.
 client=
 if [ -f /run/secrets/client.p12 ]; then

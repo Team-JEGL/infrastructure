@@ -24,7 +24,7 @@ while IFS=$'\t' read -r file owner group mode _ content; do
   fi
 done <"$root/config/launch/secrets.tsv"
 
-# web-bff accepts every certificate of this CA, so it must not have signed anything else.
+# web-bff and Auth accept every certificate of this CA, so it must not have signed anything else.
 clients=$dir/bff-client-ca.crt
 certificate() { # FILE: its client certificate
   if [[ $1 == *.p12 ]]; then openssl pkcs12 -in "$dir/$1" -passin pass:changeit -clcerts -nokeys 2>/dev/null; else cat -- "$dir/$1"; fi
@@ -33,7 +33,7 @@ private_key() { # FILE: the matching key
   if [[ $1 == *.p12 ]]; then openssl pkcs12 -in "$dir/$1" -passin pass:changeit -nocerts -nodes 2>/dev/null; else cat -- "$dir/${1%.crt}.key"; fi
 }
 declare -A holders=()
-for file in edge-client.crt auth-client.p12 web-bff-probe.p12; do
+for file in edge-client.crt auth-client.p12 web-bff-probe.p12 user-client.p12 notification-client.p12; do
   [[ -s $dir/$file ]] || continue
   certificate "$file" | openssl verify -CAfile "$clients" -no-CApath -purpose sslclient >/dev/null 2>&1 ||
     problem "$file" 'not a valid client certificate under bff-client-ca.crt'

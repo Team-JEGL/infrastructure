@@ -51,17 +51,18 @@ static_check() {
     need(([.services[$new[]].user] | unique | length) == ($new | length); "services must not share a user") |
     need((.networks | with_entries(select(.key | IN("launch-mail", "launch-kafka", "edge-out") | not)) | all(.[]; .internal)); "internal networks") |
     need(.services["web-bff"].environment.BFF_TRUSTED_PROXIES == .services.nginx.networks["edge-bff"].ipv4_address; "trusted proxy") |
-    need(.services.nginx.extra_hosts == ["web-bff.internal=" + .services["web-bff"].networks["edge-bff"].ipv4_address]; "BFF address") |
+    need((.services.nginx.extra_hosts | sort) == ["auth-service.internal=" + .services["auth-service"].networks["edge-auth"].ipv4_address,
+      "web-bff.internal=" + .services["web-bff"].networks["edge-bff"].ipv4_address]; "BFF and Auth addresses") |
     need((.services | map_values(.network_mode // empty)) == {"cloudflared": "service:nginx"}; "network namespace") |
     need(all(.services[].volumes[]?; (.source // "" | test("docker[.]sock") | not)); "Docker socket") |
     need(all(.services.nginx.volumes[]; .read_only); "nginx mounts") |
     need((.services | map_values((.networks // {}) | keys)) == {
       "postgres":["launch-data"], "redis":["launch-redis"], "client-jwks":["launch-keys"],
       "mail-relay":["launch-mail","relay-link"],
-      "auth-service":["auth-bff","auth-mail","auth-user","launch-data","launch-kafka","launch-keys"],
+      "auth-service":["auth-bff","auth-mail","auth-user","edge-auth","launch-data","launch-kafka","launch-keys"],
       "notification-service":["auth-mail","launch-data","launch-kafka","relay-link"],
       "user-service":["auth-user","launch-data","launch-kafka","user-bff"],
-      "nginx":["edge-bff","edge-out"], "cloudflared":[],
+      "nginx":["edge-auth","edge-bff","edge-out"], "cloudflared":[],
       "web-bff":["auth-bff","edge-bff","launch-redis","user-bff"]
     }; "unexpected service network membership")
   ' <<<"$config" >/dev/null
@@ -75,7 +76,11 @@ static_check() {
   image=$(sed -n 's/^image=nginx@//p' scripts/web-edge-check.sh)
   [[ -n $image && $(jq -r .services.nginx.image <<<"$config") == *"@$image" ]] ||
     { echo 'nginx differs from the image in scripts/web-edge-check.sh' >&2; exit 1; }
-  grep -Fxq 'server.ssl.client-auth=need' config/launch/apps/web-bff.properties
+  for variable in web-bff auth-service; do
+    grep -Fxq 'server.ssl.client-auth=need' "config/launch/apps/$variable.properties"
+  done
+  # Auth must not take the host or the scheme of a redirect from a header.
+  grep -Fxq 'server.forward-headers-strategy=none' config/launch/apps/auth-service.properties
 
   local kafka
   kafka=$(docker compose --env-file /dev/null -f compose.production.yaml -f compose.launch-kafka.yaml config --format json)
@@ -170,7 +175,7 @@ declare -a sc_bff_curl
 issuer=https://auth.ggyaal.com
 redirect=https://ggyaal.com/api/v1/auth/callback
 sc_bff=https://web-bff.internal:29081
-# web-bff accepts only clients of its own CA. These checks use the certificate of nginx.
+# web-bff and Auth accept only clients of their own CA. These checks use the certificate of nginx.
 edge_client=(--cert "$src/edge-client.crt" --key "$src/edge-client.key")
 curl_args=(--noproxy '*' --silent --show-error --max-time 20 --cacert "$src/ca.crt")
 # Addresses can change when containers restart. nginx will send the same Host header.
@@ -178,7 +183,7 @@ refresh_addresses() {
   auth_address=$(address auth-service)
   sc_bff_curl=(curl "${curl_args[@]}" "${edge_client[@]}" --resolve "web-bff.internal:29081:$(address web-bff)" -H 'Host: ggyaal.com')
 }
-auth_call() { curl "${curl_args[@]}" --resolve "auth.ggyaal.com:443:$auth_address" "$@"; }
+auth_call() { curl "${curl_args[@]}" "${edge_client[@]}" --resolve "auth.ggyaal.com:443:$auth_address" "$@"; }
 
 expect_status() { # EXPECTED ACTUAL DESCRIPTION
   [[ $1 == "$2" ]] || { echo "$3: HTTP $2, expected $1" >&2; return 1; }
@@ -435,7 +440,7 @@ probe_tls() { # NAME [HOST]: verifies the chain, and the name when HOST is given
   local -a options=()
   read -r _ port _ <<<"${tls[$name]}"
   if [[ $name == postgres ]]; then options+=(-starttls postgres); fi
-  if [[ $name == web-bff ]]; then options+=(-cert "$src/edge-client.crt" -key "$src/edge-client.key"); fi
+  if [[ $name =~ ^(web-bff|auth-service)$ ]]; then options+=(-cert "$src/edge-client.crt" -key "$src/edge-client.key"); fi
   if [[ -n $host ]]; then options+=(-verify_hostname "$host"); fi
   timeout 10 openssl s_client -connect "$(address "$name"):$port" -CAfile "$src/ca.crt" -verify_return_error \
     "${options[@]}" </dev/null >"$work/tls.log" 2>&1
@@ -738,7 +743,7 @@ in_tunnel() { "${compose[@]}" exec -T cloudflared "$@"; }
 edge() { # PORT PATH [CURL ARGS]: request as the tunnel sends it, for the visitor in $visitor
   local port=$1 path=$2
   shift 2
-  in_tunnel curl --silent --path-as-is --max-time 25 --noproxy '*' -H 'Host: ggyaal.com' -H 'X-Forwarded-Proto: https' \
+  in_tunnel curl --silent --path-as-is --max-time 25 --noproxy '*' -H "Host: ${edge_host:-ggyaal.com}" -H 'X-Forwarded-Proto: https' \
     -H 'CF-Ray: check' -H "CF-Connecting-IP: ${visitor:-8.8.8.8}" "$@" "http://127.0.0.1:$port$path"
 }
 edge_status() { # EXPECTED PATH [CURL ARGS]
@@ -751,9 +756,9 @@ edge_status() { # EXPECTED PATH [CURL ARGS]
 site_is() { [[ $(edge 8080 /) == "$1" ]]; }
 up_edge() { timeout 120 "${compose[@]}" up -d --wait --wait-timeout 110 --force-recreate nginx cloudflared; }
 pid_of() { docker inspect -f '{{.State.Pid}}' "$(container "$1")"; }
-edge_address() { # NAME
-  docker inspect "$(container "$1")" |
-    jq -er '.[0].NetworkSettings.Networks | to_entries[] | select(.key | endswith("_edge-bff")) | .value.IPAddress'
+edge_address() { # NAME [NETWORK]
+  docker inspect "$(container "$1")" | jq -er --arg network "_${2:-edge-bff}" \
+    '.[0].NetworkSettings.Networks | to_entries[] | select(.key | endswith($network)) | .value.IPAddress'
 }
 from() { # host|SERVICE COMMAND...: runs in that network namespace
   local where=$1
@@ -763,11 +768,18 @@ from() { # host|SERVICE COMMAND...: runs in that network namespace
 # shellcheck disable=SC2016 # Expanded by the inner shell.
 connects() { from "$1" timeout 5 bash -c ': <"/dev/tcp/$0/$1"' "$2" "$3" 2>/dev/null; } # WHERE ADDRESS PORT
 bff_call() { # WHERE [CURL ARGS]: sets the curl exit code and the HTTP status separately
-  local where=$1
+  local where=$1 address url=https://web-bff.internal:29081/api/v1/session host=ggyaal.com
   shift
+  bff_name=web-bff.internal:29081
+  if [[ ${mtls_server:-web-bff} == auth-service ]]; then
+    url=https://auth.ggyaal.com/oauth2/jwks host=auth.ggyaal.com bff_name=auth.ggyaal.com:443
+    address=$(edge_address auth-service edge-auth)
+  else
+    address=$(edge_address web-bff)
+  fi
   bff_exit=0
-  bff_status=$(from "$where" curl "${curl_args[@]}" --resolve "web-bff.internal:29081:$(edge_address web-bff)" \
-    -H 'Host: ggyaal.com' -o /dev/null -w '%{http_code}' "$@" https://web-bff.internal:29081/api/v1/session \
+  bff_status=$(from "$where" curl "${curl_args[@]}" --resolve "$bff_name:$address" \
+    -H "Host: $host" -o /dev/null -w '%{http_code}' "$@" "$url" \
     2>"$work/bff.error") || bff_exit=$?
 }
 bff_accepts() { # WHERE [CURL ARGS]
@@ -783,14 +795,14 @@ bff_refuses() { # WHERE [CURL ARGS]
     return 1
   fi
 }
-bff_report() { echo "web-bff $2 $1: curl exit $bff_exit, HTTP $bff_status, $(cut -c1-200 "$work/bff.error")" >&2; }
+bff_report() { echo "$bff_name $2 $1: curl exit $bff_exit, HTTP $bff_status, $(cut -c1-200 "$work/bff.error")" >&2; }
 
 check_isolation() {
   local where address listener
   local -a addresses
   mapfile -t addresses < <(docker inspect -f '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' \
     "$(container nginx)" | awk NF)
-  [[ ${#addresses[@]} == 2 ]]
+  [[ ${#addresses[@]} == 3 ]]
   # The probe must notice a listener that is not limited to the loopback.
   sudo nsenter -t "$(pid_of nginx)" -n timeout 12 python3 -m http.server 8082 --bind 0.0.0.0 --directory "$LAUNCH_WEB_DIR" >/dev/null 2>&1 &
   listener=$!
@@ -842,7 +854,7 @@ threading.Thread(target=http.server.HTTPServer(("127.0.0.1", 29098), http.server
   edge_status 000 / --connect-to '::127.0.0.1:29099' 2>/dev/null || code=$?
   [[ $code == 7 ]]
 }
-check_client_certificates() {
+check_client_certificates() { # For web-bff, or for the service in $mtls_server
   local where name
   for where in host cloudflared; do
     bff_accepts "$where" "${edge_client[@]}"
@@ -860,11 +872,15 @@ check_client_certificates() {
 # path differ. The closed verification route is the one that shows which address web-bff counts.
 start_open_edge() {
   # shellcheck disable=SC2016 # Expanded in the container.
+  # The issuer copy also takes the name that it expects from Auth out of a test header.
   "${compose[@]}" exec -T nginx sh -ec '
+    sed -e "s/127[.]0[.]0[.]1:8080/127.0.0.1:8081/" -e "s#/var/log/nginx/web-edge.log#/tmp/open.log#" \
+      -e "s#proxy_ssl_name auth.ggyaal.com;#proxy_ssl_name \$http_x_test_name;#" /launch/auth.conf >/tmp/open-auth.conf
+    grep -q "http_x_test_name" /tmp/open-auth.conf
     sed -e "s/127[.]0[.]0[.]1:8080/127.0.0.1:8081/" -e "s#/var/log/nginx/web-edge.log#/tmp/open.log#" \
       -e "s#me/profile)#me/profile|email-verifications)#" /launch/ggyaal.conf >/tmp/open-site.conf
     grep -q "|email-verifications)" /tmp/open-site.conf
-    sed -e "s#/launch/ggyaal.conf#/tmp/open-site.conf#" -e "s#/tmp/nginx.pid#/tmp/open.pid#" \
+    sed -e "s#/launch/ggyaal.conf#/tmp/open-site.conf#" -e "s#/launch/auth.conf#/tmp/open-auth.conf#" -e "s#/tmp/nginx.pid#/tmp/open.pid#" \
       -e "s#/dev/stderr#/tmp/open-error.log#" /launch/edge.conf >/tmp/open.conf
     nginx -c /tmp/open.conf'
 }
@@ -916,6 +932,258 @@ check_closed_routes() {
   done
 }
 
+# The issuer as a browser reaches it. Every answer is checked: who gave it, where it redirects,
+# its cookie and its security headers. A failed connection ends the check with the curl exit code.
+auth_edge() { # EXPECTED nginx|auth TARGET [CURL ARGS]: keeps the cookie in op_cookie, sets redirected
+  local expected=$1 by=$2 target=$3 status origin=nginx cookie name code=0
+  local -a cookies=()
+  shift 3
+  if [[ -n ${op_cookie:-} ]]; then cookies=(-H "Cookie: $op_cookie"); fi
+  edge_host=auth.ggyaal.com edge 8080 / --request-target "$target" -D - "${cookies[@]}" "$@" >"$work/answer" || code=$?
+  [[ $code == 0 ]] || { echo "auth $target: curl exit $code" >&2; return "$code"; }
+  sed '/^\r*$/q' "$work/answer" | tr -d '\r' >"$work/answer.headers"
+  status=$(awk 'NR == 1 { print $2 }' "$work/answer.headers")
+  [[ $status =~ ^($expected)$ ]] || { echo "auth $target: HTTP $status, expected $expected" >&2; return 1; }
+  # Only Auth sets this header, so an answer of nginx cannot pass for one of Auth.
+  if grep -iq '^x-frame-options: deny$' "$work/answer.headers"; then origin=auth; fi
+  [[ $origin == "$by" ]] || { echo "auth $target: HTTP $status came from $origin, expected $by" >&2; return 1; }
+  redirected=$(sed -n 's/^location: *//Ip' "$work/answer.headers")
+  if [[ -n $redirected ]]; then
+    [[ $redirected =~ ^(https://(auth[.])?ggyaal[.]com)?/([^/]|$) ]] || { echo "auth $target redirects elsewhere" >&2; return 1; }
+    if [[ $redirected == /* ]]; then redirected=$issuer$redirected; fi
+    { grep -oE '(code|state)=[^&]{16,}' <<<"$redirected" || true; } | cut -d= -f2- >>"$work/private"
+  fi
+  cookie=$(sed -n 's/^set-cookie: *//Ip' "$work/answer.headers")
+  if [[ -n $cookie ]]; then
+    [[ $cookie =~ ^JSESSIONID=[0-9A-F]{32}\; && $cookie != *$'\n'* && ! ${cookie,,} =~ domain= ]]
+    for name in Path=/ Secure HttpOnly SameSite=Lax; do
+      [[ "$cookie;" == *"; $name;"* ]] || { echo "Session cookie without $name" >&2; return 1; }
+    done
+    op_cookie=${cookie%%;*}
+    echo "${op_cookie#*=}" >>"$work/private"
+  fi
+  # nginx answers a malformed request before it selects a site.
+  if [[ $status == 400 && $by == nginx ]]; then return; fi
+  for name in 'cache-control: no-store' 'x-content-type-options: nosniff' 'referrer-policy: strict-origin' \
+    "content-security-policy: default-src 'none'; style-src 'self'; form-action 'self' https://ggyaal.com; base-uri 'none'; frame-ancestors 'none'"; do
+    [[ $(grep -i "^${name%%:*}:" "$work/answer.headers" | tr '[:upper:]' '[:lower:]') == "$name" ]] ||
+      { echo "auth $target: unexpected ${name%%:*}" >&2; return 1; }
+  done
+}
+open_login() { # A new browser on the login page
+  op_cookie=
+  auth_edge 200 auth /login
+  csrf=$(sed -n 's/.*name="_csrf"[^>]*value="\([^"]*\)".*/\1/p' "$work/answer")
+  [[ -n $csrf && -n $op_cookie ]]
+  echo "$csrf" >>"$work/private"
+}
+submit_login() { # EXPECTED EMAIL PASSWORD_FILE [CSRF]
+  jq -jn --arg user "$2" --rawfile password "$3" --arg csrf "${4-$csrf}" \
+    '"username=\($user | @uri)&password=\($password | @uri)" + if $csrf == "" then "" else "&_csrf=\($csrf | @uri)" end' >"$work/form"
+  auth_edge "$1" auth /login --data-binary @- <"$work/form"
+}
+logins() { e2e_sql auth_db -c 'SELECT count(*) FROM op_login'; }
+authorize_target() { # STATE [REDIRECT_URI]
+  jq -jn --arg state "$1" --arg uri "${2:-$redirect}" '"/oauth2/authorize?response_type=code&client_id=web-bff" +
+    "&redirect_uri=\($uri | @uri)&scope=\("openid user.profile:read" | @uri)&state=\($state)" +
+    "&code_challenge=\("a" * 43)&code_challenge_method=S256"'
+}
+auth_accounts() { # One registered account, and copies with the same password
+  anonymous_session accounts
+  register accounts login@example.test 202 >/dev/null
+  e2e_wait 'verification mail' mail_token login@example.test >"$work/token"
+  e2e_sql auth_db -c "UPDATE account SET activated_at = now() WHERE email = 'login@example.test'"
+  e2e_sql auth_db -c "INSERT INTO account(id, email, password_hash, activated_at, administrator)
+    SELECT gen_random_uuid(), name || '@example.test', password_hash, now(), name = 'admin'
+    FROM account, (VALUES ('locked'), ('admin')) AS copies(name) WHERE email = 'login@example.test'"
+  sql_is auth_db 'SELECT count(*) FROM account WHERE activated_at IS NOT NULL' 3
+  openssl rand -hex 24 | tr -d '\n' >"$work/wrong.password"
+  { cat "$work/password"; echo; cat "$work/wrong.password"; echo; } >>"$work/private"
+}
+check_auth_login() {
+  local site before op_cookie='' csrf='' redirected=''
+  # From the site through the login and back, as a browser does it.
+  edge 8080 '/api/v1/auth/login?returnTo=%2F' -D - -o /dev/null | tr -d '\r' >"$work/site"
+  site=$(grep -io '__Host-session=[^;]*' "$work/site")
+  redirected=$(sed -n 's/^location: *//Ip' "$work/site")
+  [[ $redirected == "$issuer/oauth2/authorize?"* ]]
+  auth_edge 302 auth "${redirected#"$issuer"}" -H 'Accept: text/html'
+  [[ $redirected == "$issuer/login" ]]
+  auth_edge 200 auth /login
+  csrf=$(sed -n 's/.*name="_csrf"[^>]*value="\([^"]*\)".*/\1/p' "$work/answer")
+  # The page loads nothing but the one open file.
+  [[ $(grep -oE '(href|src|action)="[^"]*"' "$work/answer" | sort) == $'action="/login"\nhref="/default-ui.css"' ]]
+  auth_edge 200 auth /default-ui.css
+  grep -iq '^content-type: text/css' "$work/answer.headers"
+  submit_login 302 login@example.test "$work/password"
+  [[ $redirected == "$issuer/oauth2/authorize?"* ]]
+  auth_edge 302 auth "${redirected#"$issuer"}" -H 'Accept: text/html'
+  [[ $redirected == "$redirect?"*code=* ]]
+  edge 8080 "${redirected#https://ggyaal.com}" -H "Cookie: $site" -D - -o /dev/null | tr -d '\r' >"$work/site"
+  grep -Eiq '^location: (https://ggyaal[.]com)?/$' "$work/site"
+  site=$(grep -io '__Host-session=[^;]*' "$work/site" || echo "$site")
+  echo "${site#*=}" >>"$work/private"
+  edge 8080 /api/v1/session -H "Cookie: $site" | jq -e .authenticated >/dev/null
+  step 'PASS login from the site through nginx and Auth and back'
+
+  before=$(logins)
+  open_login
+  submit_login 302 login@example.test "$work/wrong.password"
+  [[ $redirected == "$issuer/login?error" ]]
+  auth_edge 200 auth '/login?error'
+  grep -Fq 'Invalid credentials' "$work/answer"
+  submit_login 302 nobody@example.test "$work/password"
+  [[ $redirected == "$issuer/login?error" ]]
+
+  # No token, a wrong token, and the right token without its session.
+  submit_login 403 login@example.test "$work/password" ''
+  submit_login 403 login@example.test "$work/password" wrong
+  op_cookie=
+  submit_login 403 login@example.test "$work/password"
+  [[ $(logins) == "$before" ]]
+  open_login
+  submit_login 302 login@example.test "$work/password"
+  [[ $redirected != *error* && $(logins) == $((before + 1)) ]]
+  step 'PASS wrong passwords and missing or foreign CSRF tokens are refused'
+}
+check_auth_lock() {
+  local visitor=1.1.1.1 before op_cookie='' csrf='' redirected=''
+  before=$(logins)
+  open_login
+  for _ in 1 2 3 4 5; do
+    sql_is auth_db "SELECT count(*) FROM account WHERE email = 'locked@example.test' AND locked_until IS NOT NULL" 0
+    submit_login 302 locked@example.test "$work/wrong.password"
+    [[ $redirected == "$issuer/login?error" ]]
+  done
+  sql_is auth_db "SELECT locked_until > now() FROM account WHERE email = 'locked@example.test'" t
+  submit_login 302 locked@example.test "$work/password"
+  [[ $redirected == "$issuer/login?error" && $(logins) == "$before" ]]
+  # Only the lock stood in the way.
+  e2e_sql auth_db -c "UPDATE account SET locked_until = now() - interval '1 second' WHERE email = 'locked@example.test'"
+  submit_login 302 locked@example.test "$work/password"
+  [[ $redirected != *error* && $(logins) == $((before + 1)) ]]
+  step 'PASS five wrong passwords lock the account, also for the right one'
+}
+check_auth_administrator() {
+  local visitor=1.0.0.1 before status op_cookie='' csrf='' redirected=''
+  before=$(logins)
+  open_login
+  submit_login 302 admin@example.test "$work/password"
+  [[ $redirected == "$issuer/login/mfa" ]]
+  auth_edge 404 nginx /login/mfa
+  auth_edge 404 nginx /login/mfa --data 'action=verify&code=000000'
+  # Auth itself has the page, so the 404 comes from nginx.
+  status=$(auth_call -H "Cookie: $op_cookie" -o /dev/null -w '%{http_code}' "$issuer/login/mfa")
+  expect_status 503 "$status" 'second factor without a configured key'
+  # The password alone gives no login: Auth asks again instead of issuing a code.
+  auth_edge 302 auth "$(authorize_target synthetic-administrator-state)" -H 'Accept: text/html'
+  [[ $redirected == "$issuer/login" && $(logins) == "$before" ]]
+  step 'PASS an administrator password gives no login and no code, the second factor stays closed'
+}
+check_auth_routes() {
+  local path method status op_cookie='' redirected=''
+  # Auth answers these itself, so the 404 below come from nginx.
+  for path in /oauth2/jwks /.well-known/openid-configuration; do
+    status=$(auth_call -o /dev/null -w '%{http_code}' "$issuer$path")
+    expect_status 200 "$status" "Auth $path"
+  done
+  for path in / /login/mfa /oauth2/token /oauth2/revoke /oauth2/introspect /oauth2/jwks /oauth2/register \
+    /oauth2/device_authorization /oauth2/device_verification /oauth2/par /userinfo /connect/logout /connect/register /logout /error \
+    /.well-known/openid-configuration /.well-known/oauth-authorization-server /actuator /actuator/health \
+    /api/v1/accounts /api/v1/email-verifications /api/v1/sessions /api/v1/internal/ai-accounts \
+    /login/webauthn.js /favicon.ico /index.html /.edge-ready; do
+    for method in GET POST; do auth_edge 404 nginx "$path" -X "$method"; done
+  done
+  for method in PUT PATCH DELETE OPTIONS TRACE; do
+    # nginx refuses TRACE itself.
+    for path in /login /oauth2/authorize /default-ui.css; do auth_edge '404|405' nginx "$path" -X "$method"; done
+  done
+  for path in /login /oauth2/authorize /default-ui.css; do auth_edge 404 nginx "$path" --head; done
+  for path in /oauth2/authorize /default-ui.css; do auth_edge 404 nginx "$path" -X POST; done
+  for path in /LOGIN /Login /login/ //login /./login /x/../login /login/. /login/../login /%6cogin /%6Cogin /login%2f /login%20 \
+    /login%00 /login%0a /login%3ferror '/login;x' '/login;x=/../../oauth2/token' '/login#x' '/login\..\oauth2\token' \
+    /login/%6dfa /login%2fmfa /login//mfa /login/../oauth2/token /login/..%2foauth2%2ftoken '/login/..;/oauth2/token' \
+    /login%252fmfa /OAuth2/authorize /oauth2//authorize /oauth2/./authorize /oauth2/authorize/ /oauth2/%61uthorize \
+    /oauth2%2fauthorize '/oauth2/authorize;a=b' /oauth2/authorize/../token /oauth2/authorize%2f..%2ftoken \
+    /default-ui.css/../oauth2/token /DEFAULT-UI.CSS /default-uiXcss https://auth.ggyaal.com/oauth2/token; do
+    auth_edge '400|404' nginx "$path"
+  done
+  # Headers cannot name another host, scheme or path, and foreign redirect targets are refused.
+  auth_edge 302 auth "$(authorize_target synthetic-forwarded-state)" -H 'Accept: text/html' -H 'X-Forwarded-Host: evil.example' \
+    -H 'X-Forwarded-Port: 8443' -H 'Forwarded: host=evil.example;proto=http' -H 'X-Original-URL: /oauth2/token' -H 'X-Rewrite-URL: /oauth2/token'
+  [[ $redirected == "$issuer/login" ]]
+  auth_edge 400 auth "$(authorize_target synthetic-foreign-state https://evil.example/)" -H 'Accept: text/html'
+  [[ -z $redirected ]]
+  auth_edge 403 nginx /login -H 'CF-Connecting-IP: 1.1.1.1'
+  head -c 9000 /dev/zero | tr '\0' a >"$work/large"
+  auth_edge 413 nginx /login --data-binary @- <"$work/large"
+  auth_edge 413 nginx /login --data-binary @- -H 'Transfer-Encoding: chunked' <"$work/large"
+  # The certificate of Auth must carry its name.
+  [[ $(edge_host=auth.ggyaal.com edge 8081 /login -H 'X-Test-Name: auth.ggyaal.com' -o /dev/null -w '%{http_code}') == 200 ]]
+  [[ $(edge_host=auth.ggyaal.com edge 8081 /login -H 'X-Test-Name: wrong.internal' -o /dev/null -w '%{http_code}') == 502 ]]
+  step 'PASS only the login paths and methods are open, whatever the spelling or the headers'
+}
+limited() { # VISITOR COUNT ACCEPTED [CURL ARGS]: prints how many of COUNT requests got 429
+  local visitor=$1 count=$2 accepted=$3
+  shift 3
+  edge_host=auth.ggyaal.com edge 8080 "/login?n=[1-$count]" -o /dev/null -w '%{http_code} %header{retry-after}\n' "$@" >"$work/codes"
+  # Anything else, such as a failed connection, is neither accepted nor limited.
+  [[ $(grep -Ecx "$accepted |429 60" "$work/codes") == "$count" ]] || { sort "$work/codes" | uniq -c >&2; return 1; }
+  grep -c '^429' "$work/codes" || true
+}
+limited_between() { # MINIMUM MAXIMUM LIMITED_ARGS...: one attempt returns every 6 s, so allow a little
+  local minimum=$1 maximum=$2 count
+  shift 2
+  count=$(limited "$@")
+  (( count >= minimum && count <= maximum )) || { echo "$1: $count of $2 limited, expected $minimum to $maximum" >&2; return 1; }
+}
+check_auth_limits() {
+  # Without a token Auth refuses with 403 before it looks at a password.
+  local -a post=(403 -X POST)
+  limited_between 6 9 9.9.9.10 40 "${post[@]}"
+  limited_between 8 10 9.9.9.10 10 "${post[@]}" -H 'X-Forwarded-For: 1.1.1.1' -H 'X-Real-IP: 1.1.1.1' -H 'Forwarded: for=1.1.1.1' \
+    -H 'True-Client-IP: 1.1.1.1' -H 'CF_Connecting_IP: 1.1.1.1' -H 'Cookie: JSESSIONID=synthetic-cookie-marker'
+  limited_between 8 10 ::ffff:9.9.9.10 10 "${post[@]}"
+  limited_between 0 0 9.9.9.11 10 "${post[@]}" -H 'X-Forwarded-For: 9.9.9.10'
+  # The login page itself stays available.
+  limited_between 0 0 9.9.9.10 5 200
+  # An IPv6 visitor is a /64.
+  limited_between 6 9 2001:4860:4860:1::1 40 "${post[@]}"
+  limited_between 8 10 2001:4860:4860:1:ffff:ffff:ffff:ffff 10 "${post[@]}"
+  limited_between 0 0 2001:4860:4860:2::1 10 "${post[@]}"
+  # Pages have their own, wider limit.
+  limited_between 15 39 9.9.9.12 140 200
+  step 'PASS login attempts are limited per visitor, forged headers do not help'
+}
+check_auth_privacy() {
+  local status=0
+  # The markers of the requests above, and every real code, state, cookie, token and password.
+  printf '%s\n' synthetic-administrator-state synthetic-forwarded-state synthetic-foreign-state synthetic-cookie-marker \
+    login@example.test locked@example.test admin@example.test nobody@example.test >>"$work/private"
+  if grep -qx '' "$work/private"; then echo 'Empty value in the privacy list' >&2; return 1; fi
+  "${compose[@]}" logs --no-color nginx auth-service >"$work/output" 2>&1
+  grep -Eq 'nginx.* auth-[a-z]+ [a-z]+$' "$work/output"
+  grep -q 'auth-service' "$work/output"
+  grep -Fq -f "$work/private" "$work/output" || status=$?
+  [[ $status == 1 ]] || { echo 'A code, state, cookie, address or password appears in a log' >&2; return 1; }
+}
+check_auth() {
+  auth_accounts
+  check_auth_login
+  check_auth_lock
+  check_auth_administrator
+  check_auth_routes
+  check_auth_limits
+  e2e_wait 'login in the access log' logged nginx ' 302 302 [0-9.]+ [0-9.]+ POST auth-login ok$'
+  logged nginx ' 429 - - [0-9.]+ POST auth-login ok$'
+  logged nginx ' 404 - - [0-9.]+ GET auth-other ok$'
+  # No closed path was passed on.
+  if logged nginx ' [0-9]+ [0-9]+ [0-9.]+ [0-9.]+ [A-Za-z]+ auth-other '; then return 1; fi
+  if logged nginx '9[.]9[.]9[.]|1[.]0[.]0[.]1|4860'; then return 1; fi
+  check_auth_privacy
+  step 'PASS logs hold no query, cookie, password, account or address of a login'
+}
+
 site_release() { # NAME REVISION
   mkdir -p "$work/dist-$1/assets"
   echo "$1" >"$work/dist-$1/index.html"
@@ -941,6 +1209,7 @@ check_releases() { # Release one is live.
   bash scripts/launch-web.sh close
   edge_status 503 /
   edge_status 503 /api/v1/session
+  auth_edge 503 nginx /login
   bash scripts/launch-web.sh rollback
   site_is one
   edge_status 200 /api/v1/session
@@ -977,7 +1246,7 @@ install_edge_client() { # SOURCE
 run_edge() {
   # Three verification attempts per address are enough to tell the sources apart.
   export LAUNCH_TEST_VERIFICATION_LIMIT=3
-  local one id code
+  local one id code op_cookie='' redirected=''
   local -a ids
   one=$(printf '1%.0s' {1..40})
   check_cloudflared
@@ -989,6 +1258,7 @@ run_edge() {
   check_containers
   edge_status 503 /
   edge_status 503 /api/v1/session
+  auth_edge 503 nginx /login
   site_release one "$one"
   edge_status 503 /
   bash scripts/launch-web.sh approve "$one"
@@ -1001,12 +1271,14 @@ run_edge() {
   check_refusal_controls
   step 'PASS timeouts, closed ports, unknown names and plain HTTP do not count as a refused certificate'
   check_client_certificates
-  step 'PASS web-bff refuses callers without a certificate or with one from another CA'
+  mtls_server=auth-service check_client_certificates
+  step 'PASS web-bff and Auth refuse callers without a certificate or with one from another CA'
   anonymous_session probe
   check_closed_routes
   step 'PASS profile images, registration and verification stay closed'
   check_visitor_address
   step 'PASS forged address headers do not change the source that web-bff counts'
+  check_auth
   check_releases
   step 'PASS release switch, rollback, damaged release and closed site'
   e2e_wait 'access log' logged nginx '200 200 [0-9.]+ [0-9.]+ GET api ok$'
@@ -1046,13 +1318,14 @@ run_edge() {
   up_edge
   site_is one
   edge_status 502 /api/v1/session
+  auth_edge 502 nginx "$(authorize_target synthetic-administrator-state)"
+  check_auth_privacy
   install_edge_client edge-client
   up_edge
   edge_status 200 /api/v1/session
+  auth_edge 200 auth /login
   step 'PASS nginx with a foreign certificate gets 502 and recovers with the right one'
 
-  : >"$work/token" # This mode sends no mail and creates no account.
-  openssl rand -hex 24 | tr -d '\n' >"$work/password"
   check_no_leaks
   step 'PASS no secret value in container metadata or logs'
 
@@ -1066,6 +1339,7 @@ run_edge() {
   up_edge
   site_is one
   edge_status 200 /api/v1/session
+  auth_edge 200 auth /login
   step 'PASS nginx and the tunnel recover after a Docker restart'
 }
 
