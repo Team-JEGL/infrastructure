@@ -8,7 +8,7 @@ services:
       - "127.0.0.1:${KAFKA_HOST_PORT:-9092}:9092"
   kafka-ui:
     ports:
-      - "127.0.0.1:${KAFKA_UI_PORT:-8080}:8080"
+      - "127.0.0.1:19080:8080"
 networks:
   default:
     name: "${KAFKA_NETWORK_NAME:-phase01-kafka-local}"

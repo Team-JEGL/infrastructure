@@ -7,10 +7,12 @@ internal="internal-$project"
 external="external-$project"
 kcat_image=edenhill/kcat:1.7.1@sha256:8f16a5fed099931ce1122420b7473efe467ff9841d53680b99db25dd1723d711
 export KAFKA_HOST_PORT=${KAFKA_HOST_PORT:-19092}
-export KAFKA_UI_PORT=${KAFKA_UI_PORT:-18080}
+readonly KAFKA_UI_PORT=19080
+[[ $KAFKA_HOST_PORT =~ ^[1-9][0-9]{0,4}$ && $KAFKA_HOST_PORT != 8080 ]] || exit 2
 export KAFKA_NETWORK_NAME="$project-kafka"
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
+bash scripts/web-port-check.sh
 compose=(docker compose --env-file .env.example -p "$project" -f compose.yaml -f compose.local.yaml)
 kcat() {
   local network=$1 bootstrap=$2
