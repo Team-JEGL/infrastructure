@@ -1,0 +1,268 @@
+# First-release applications. Always combine with compose.launch-data.yaml:
+#   docker compose --env-file RELEASE.env --env-file OPS.env -p ggyaal-launch \
+#     -f compose.launch-data.yaml -f compose.launch.yaml ...
+# Kafka runs as its own project (compose.production.yaml + compose.launch-kafka.yaml).
+# See docs/launch-services.md. No service publishes a host port.
+x-app: &app
+  image: eclipse-temurin:25-jre-noble@sha256:04c0a4b8142d7076cdf29a1620086935887ecb45568a24fb881234863a94ef7a
+  entrypoint: [/bin/sh, /launch/app.sh]
+  restart: unless-stopped
+  read_only: true
+  tmpfs: ["/tmp:size=64m,mode=1777"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 512
+  cpus: 2
+  stop_grace_period: 30s
+  logging: &logging
+    driver: local
+    options: {max-size: "10m", max-file: "5"}
+x-healthcheck: &healthcheck
+  interval: 30s
+  timeout: 10s
+  retries: 3
+  start_period: 180s
+  start_interval: 3s
+x-volumes:
+  - &app-script ./config/launch/app.sh:/launch/app.sh:ro
+  - &app-config ./config/launch/apps:/launch/config:ro
+  - &app-health "${LAUNCH_RELEASE_DIR:?Set LAUNCH_RELEASE_DIR}/LaunchHealth.class:/launch/health/LaunchHealth.class:ro"
+
+services:
+  # Auth reads client public keys over HTTP(S) only, and no service publishes them.
+  client-jwks:
+    image: nginx:alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
+    entrypoint: [nginx, -c, /launch/client-jwks.conf, -g, "daemon off;"]
+    restart: unless-stopped
+    user: "10005:10005"
+    read_only: true
+    tmpfs: ["/tmp:size=8m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    cpus: 0.5
+    mem_limit: 32m
+    memswap_limit: 32m
+    logging: *logging
+    volumes: ["./config/launch/client-jwks.conf:/launch/client-jwks.conf:ro"]
+    secrets:
+      - ca.crt
+      - {source: client-jwks.crt, target: tls.crt}
+      - {source: client-jwks.key, target: tls.key}
+      - web-bff.jwks.json
+      - svc-auth-service.jwks.json
+    networks:
+      launch-keys: {aliases: [client-jwks.internal]}
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, curl, --fail, --silent, --max-time, "5", --output, /dev/null, --cacert, /run/secrets/ca.crt, "https://client-jwks.internal:8443/web-bff.json"]
+
+  mail-relay:
+    image: nginx:alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
+    entrypoint: [sh, /launch/mail-relay.sh]
+    restart: unless-stopped
+    user: "10007:10007"
+    read_only: true
+    tmpfs: ["/tmp:size=8m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    cpus: 0.5
+    mem_limit: 32m
+    memswap_limit: 32m
+    logging: *logging
+    volumes: ["./config/launch/mail-relay.sh:/launch/mail-relay.sh:ro", "./config/launch/mail-relay.conf:/launch/mail-relay.conf:ro"]
+    networks:
+      relay-link: {ipv4_address: "${LAUNCH_RELAY_PREFIX:-172.29.254}.2"}
+      launch-mail:
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, nginx, -t, -c, /tmp/nginx.conf]
+
+  auth-service:
+    <<: *app
+    user: "10001:10001"
+    mem_limit: 768m
+    memswap_limit: 768m
+    labels: {org.opencontainers.image.revision: "${LAUNCH_AUTH_REVISION:?Load the release env file}"}
+    environment:
+      APP_SHA256: "${LAUNCH_AUTH_SHA256:?Load the release env file}"
+      SPRING_CONFIG_IMPORT: "file:/launch/config/common.properties,file:/launch/config/kafka.properties,file:/launch/config/auth-service.properties,configtree:/run/secrets/config/"
+    volumes:
+      - *app-script
+      - *app-config
+      - *app-health
+      - "${LAUNCH_RELEASE_DIR}/auth-service.jar:/launch/app.jar:ro"
+    secrets:
+      - ca.crt
+      - {source: auth.crt, target: tls.crt}
+      - {source: auth.key, target: tls.key}
+      - auth-signing.jwk
+      - auth-notification.jwk
+      - {source: auth.password, target: config/spring.datasource.password}
+      - {source: auth.jaas, target: config/spring.kafka.properties.sasl.jaas.config}
+      - {source: auth-outbox.secret, target: config/auth.account.verification-outbox-key}
+    networks:
+      launch-data:
+      launch-kafka:
+      # The issuer resolves here inside the stack, never through the public proxy.
+      launch-keys:
+      auth-bff: {aliases: [auth.ggyaal.com]}
+      auth-user: {aliases: [auth.ggyaal.com]}
+      auth-mail: {aliases: [auth.ggyaal.com]}
+    depends_on:
+      postgres: {condition: service_healthy}
+      client-jwks: {condition: service_healthy}
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, sh, /launch/app.sh, health, "https://auth.ggyaal.com/.well-known/openid-configuration", "200"]
+
+  notification-service:
+    <<: *app
+    user: "10003:10003"
+    extra_hosts: ["api.resend.com=${LAUNCH_RELAY_PREFIX:-172.29.254}.2"]
+    mem_limit: 640m
+    memswap_limit: 640m
+    labels: {org.opencontainers.image.revision: "${LAUNCH_NOTIFICATION_REVISION:?Load the release env file}"}
+    env_file: [config/launch/kafka.env]
+    environment:
+      APP_SHA256: "${LAUNCH_NOTIFICATION_SHA256:?Load the release env file}"
+      # The mail provider has a public certificate. Only this service also trusts public CAs.
+      APP_PUBLIC_CA: "true"
+      NOTIFICATION_FROM: "${LAUNCH_MAIL_FROM:?Set the verified sender address}"
+      SPRING_CONFIG_IMPORT: "file:/launch/config/common.properties,file:/launch/config/kafka.properties,file:/launch/config/notification-service.properties,configtree:/run/secrets/config/"
+    volumes:
+      - *app-script
+      - *app-config
+      - *app-health
+      - "${LAUNCH_RELEASE_DIR}/notification-service.jar:/launch/app.jar:ro"
+    secrets:
+      - ca.crt
+      - {source: notification.crt, target: tls.crt}
+      - {source: notification.key, target: tls.key}
+      - {source: notification.password, target: config/spring.datasource.password}
+      - {source: notification.jaas, target: config/spring.kafka.properties.sasl.jaas.config}
+      - {source: notification-payload.secret, target: config/notification.payload-key}
+      - {source: resend.secret, target: config/notification.resend.api-key}
+    networks:
+      launch-data:
+      launch-kafka:
+      relay-link:
+      auth-mail: {aliases: [notification-service.internal]}
+    depends_on:
+      postgres: {condition: service_healthy}
+      mail-relay: {condition: service_healthy}
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, sh, /launch/app.sh, health, "https://notification-service.internal:8443/api/v1/notifications", "401"]
+
+  user-service:
+    <<: *app
+    user: "10002:10002"
+    mem_limit: 512m
+    memswap_limit: 512m
+    labels: {org.opencontainers.image.revision: "${LAUNCH_USER_REVISION:?Load the release env file}"}
+    env_file: [config/launch/kafka.env]
+    environment:
+      APP_SHA256: "${LAUNCH_USER_SHA256:?Load the release env file}"
+      SPRING_CONFIG_IMPORT: "file:/launch/config/common.properties,file:/launch/config/kafka.properties,file:/launch/config/user-service.properties,configtree:/run/secrets/config/"
+    volumes:
+      - *app-script
+      - *app-config
+      - *app-health
+      - "${LAUNCH_RELEASE_DIR}/user-service.jar:/launch/app.jar:ro"
+    secrets:
+      - ca.crt
+      - {source: user.crt, target: tls.crt}
+      - {source: user.key, target: tls.key}
+      - {source: user.password, target: config/spring.datasource.password}
+      - {source: user.jaas, target: config/spring.kafka.properties.sasl.jaas.config}
+      - {source: user-cursor.secret, target: config/user.profile.search.cursor-secret}
+    networks:
+      launch-data:
+      launch-kafka:
+      auth-user:
+      user-bff: {aliases: [user-service.internal]}
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, sh, /launch/app.sh, health, "https://user-service.internal:8443/api/v1/profiles/me", "401"]
+
+  web-bff:
+    <<: *app
+    user: "10004:10004"
+    mem_limit: 512m
+    memswap_limit: 512m
+    labels: {org.opencontainers.image.revision: "${LAUNCH_BFF_REVISION:?Load the release env file}"}
+    environment:
+      APP_SHA256: "${LAUNCH_BFF_SHA256:?Load the release env file}"
+      SPRING_CONFIG_IMPORT: "file:/launch/config/common.properties,file:/launch/config/web-bff.properties,configtree:/run/secrets/config/"
+    volumes:
+      - *app-script
+      - *app-config
+      - *app-health
+      - "${LAUNCH_RELEASE_DIR}/web-bff.jar:/launch/app.jar:ro"
+    secrets:
+      - ca.crt
+      - {source: web-bff.crt, target: tls.crt}
+      - {source: web-bff.key, target: tls.key}
+      - web-bff-signing.jwk
+      - {source: web-bff.password, target: config/spring.data.redis.password}
+    networks:
+      launch-redis:
+      user-bff:
+      auth-bff: {aliases: [web-bff.internal]}
+    depends_on:
+      redis: {condition: service_healthy}
+      auth-service: {condition: service_healthy}
+      notification-service: {condition: service_healthy}
+      user-service: {condition: service_healthy}
+    healthcheck:
+      <<: *healthcheck
+      # Writes one short-lived anonymous session, so a Redis, TLS or ACL failure turns this unhealthy.
+      test: [CMD, sh, /launch/app.sh, health, "https://web-bff.internal:29081/api/v1/session", "200"]
+
+networks:
+  launch-keys: {internal: true}
+  auth-bff: {internal: true}
+  auth-user: {internal: true}
+  auth-mail: {internal: true}
+  user-bff: {internal: true}
+  relay-link:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${LAUNCH_RELAY_PREFIX:-172.29.254}.0/29"
+          ip_range: "${LAUNCH_RELAY_PREFIX:-172.29.254}.4/30"
+  # Outbound HTTPS to the mail provider. Attach mail-relay only.
+  launch-mail:
+  launch-kafka:
+    external: true
+    name: "${LAUNCH_KAFKA_NETWORK:-ggyaal-launch-kafka}"
+
+# Owners and modes: config/launch/secrets.tsv
+secrets:
+  auth.crt: {file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/auth.crt"}
+  auth.key: {file: "${LAUNCH_SECRET_DIR}/auth.key"}
+  auth.jaas: {file: "${LAUNCH_SECRET_DIR}/auth.jaas"}
+  auth-signing.jwk: {file: "${LAUNCH_SECRET_DIR}/auth-signing.jwk"}
+  auth-notification.jwk: {file: "${LAUNCH_SECRET_DIR}/auth-notification.jwk"}
+  auth-outbox.secret: {file: "${LAUNCH_SECRET_DIR}/auth-outbox.secret"}
+  user.crt: {file: "${LAUNCH_SECRET_DIR}/user.crt"}
+  user.key: {file: "${LAUNCH_SECRET_DIR}/user.key"}
+  user.jaas: {file: "${LAUNCH_SECRET_DIR}/user.jaas"}
+  user-cursor.secret: {file: "${LAUNCH_SECRET_DIR}/user-cursor.secret"}
+  notification.crt: {file: "${LAUNCH_SECRET_DIR}/notification.crt"}
+  notification.key: {file: "${LAUNCH_SECRET_DIR}/notification.key"}
+  notification.jaas: {file: "${LAUNCH_SECRET_DIR}/notification.jaas"}
+  notification-payload.secret: {file: "${LAUNCH_SECRET_DIR}/notification-payload.secret"}
+  resend.secret: {file: "${LAUNCH_SECRET_DIR}/resend.secret"}
+  web-bff.crt: {file: "${LAUNCH_SECRET_DIR}/web-bff.crt"}
+  web-bff.key: {file: "${LAUNCH_SECRET_DIR}/web-bff.key"}
+  web-bff.password: {file: "${LAUNCH_SECRET_DIR}/web-bff.password"}
+  web-bff-signing.jwk: {file: "${LAUNCH_SECRET_DIR}/web-bff-signing.jwk"}
+  client-jwks.crt: {file: "${LAUNCH_SECRET_DIR}/client-jwks.crt"}
+  client-jwks.key: {file: "${LAUNCH_SECRET_DIR}/client-jwks.key"}
+  web-bff.jwks.json: {file: "${LAUNCH_SECRET_DIR}/web-bff.jwks.json"}
+  svc-auth-service.jwks.json: {file: "${LAUNCH_SECRET_DIR}/svc-auth-service.jwks.json"}

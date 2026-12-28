@@ -39,7 +39,7 @@ services:
               --aclfile, /run/secrets/redis.acl]
     secrets: [redis.acl, redis.key, redis.crt, ca.crt]
     volumes: [launch-redis:/data]
-    networks: [launch-data]
+    networks: [launch-redis]
     healthcheck:
       test: [CMD-SHELL, 'redis-cli -h redis --tls --cacert /run/secrets/ca.crt --raw ping | grep -Fqx "NOAUTH Authentication required."']
       interval: 3s
@@ -51,6 +51,8 @@ volumes:
   launch-redis:
 
 networks:
+  launch-redis:
+    internal: true
   launch-data:
     internal: true
 

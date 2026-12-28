@@ -1,0 +1,10 @@
+# Apply after compose.production.yaml. Gives the first release its own Kafka network without
+# outbound access. compose.launch.yaml joins the same network by name.
+networks:
+  default:
+    name: "${LAUNCH_KAFKA_NETWORK:-ggyaal-launch-kafka}"
+    internal: true
+services:
+  kafka:
+    volumes:
+      - "${LAUNCH_MONITOR_DIR:?Set LAUNCH_MONITOR_DIR}:/opt/launch:ro"
