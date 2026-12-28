@@ -184,7 +184,9 @@ Kafka 토픽과 그룹은 현재 kafka.env와 kafka-acls.json 기준이며 인�
 실행 파일은 별도 PR에서 GitHub Release에 보관한다. 지금 생성한 SHA-256은 해당 빌드의
 기동 무결성을 확인한다. 독립 재빌드의 동일성이나 출처까지 증명하지 않는다.
 
-위 기동 예시의 배열과 브로커 내부 관리자 설정 경로를 사용한다.
+위 기동 예시의 배열과 브로커 내부 관리자 설정 경로를 사용해 **1분마다** 실행한다.
+한 번의 점검 누락을 견디도록 DLT_WINDOW_SECONDS는 점검 간격의 2배인 120초 이상으로 둔다.
+기본값은 300초다. 빈 값, 잘못된 정수, 최소 창 미만은 종료값 2로 알린다.
 
 ```bash
 bash scripts/launch-monitor.sh "$("${app[@]}" ps -q postgres)" "$("${kafka[@]}" ps -q kafka)" "$ADMIN_CONFIG"
@@ -194,7 +196,19 @@ bash scripts/launch-monitor.sh "$("${app[@]}" ps -q postgres)" "$("${kafka[@]}" 
 기본 기준은 대기 100건 초과 또는 120초 초과이며 MAX_PENDING, MAX_AGE_SECONDS로 조정한다.
 영구 실패 메일과 DLT는 전체 수와 경과 시간을 표시하되 최근 300초(DLT_WINDOW_SECONDS)
 안에 한 건 이상 발생한 경우에만 경보한다. 영구 실패는 FAILED 행의 updated_at,
-DLT는 레코드 타임스탬프 기준이다. 재시도 중인 메일에는 대기 건수와 경과 시간 기준을 적용한다. Kafka 건수는 오프셋 차이며
+DLT는 레코드 타임스탬프 기준이다. 실패 사유가 있는 READY만 재시도로 집계해 건수와 생성 후 경과 시간을 검사한다.
+
+SENDING은 마지막 updated_at 이후 MAX_AGE_SECONDS를 초과한 순간부터
+DLT_WINDOW_SECONDS 동안만 경보한다(기본 120초 초과, 420초 이하).
+정상 발송 중에는 기다리고, 수락 여부가 불명확해 SENDING에 남는 ACCEPTANCE_UNKNOWN도
+같은 창에서 감지한다. sending_unknown은 SENDING 중 ACCEPTANCE_UNKNOWN이거나
+마지막 갱신 후 MAX_AGE_SECONDS를 초과한 건을 센다. 실패 사유가 없는 정체 건도
+포함한다. 이 집계는 경보 창이 끝난 뒤에도 중복 발송 위험을
+조사할 수 있게 하되 같은 갱신에 대해 무기한 경보하지 않는다. 점검 중단이 창보다 길면
+복구 시 누적 건수도 확인한다. delivery_inbox 조회에는 state, failure_reason,
+created_at, updated_at만 사용한다.
+
+Kafka 건수는 오프셋 차이며
 경과 시간은 각 파티션의 첫 미처리 레코드 중 가장 오래된 시각을 사용한다.
 이벤트 시각과 브로커 도착 시각이 다를 수 있다. User는 이벤트 time, Auth는 생성·발생 시각,
 알림은 생성 시각을 사용한다. 실패한 발송과 재시도 중인 발송을 포함한다.
