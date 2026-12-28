@@ -52,6 +52,17 @@ User:user-service --topic user.profile.events Describe
 User:user-service --topic user.profile.events Write
 EXPECTED
 echo "PASS production Community disabled and exact default profile grants verified"
+# Everything activity-service holds, and everyone who may touch its topic or group. No DLT, no Create.
+awk -F'\t' '$1 == "ACL" && ($2 == "User:activity-service" || $4 == "activity.record.events" ||
+  $4 == "activity-content-reference") {print $2, $3, $4, $5}' <<<"$default_plan" | sort >"$work/activity"
+diff -u - "$work/activity" <<'EXPECTED'
+User:activity-service --group activity-content-reference Read
+User:activity-service --topic activity.record.events Describe
+User:activity-service --topic activity.record.events Write
+User:activity-service --topic content.catalog.events Describe
+User:activity-service --topic content.catalog.events Read
+EXPECTED
+echo "PASS exact activity-service grants verified"
 ACL_CALLS="$work/calls" PATH="$work/mock:$PATH" bash scripts/kafka-acls.sh --apply \
   --container none --bootstrap none:0 --command-config none >/dev/null
 if grep -q 'community' "$work/calls" || grep -q 'community' <<<"$default_plan"; then
@@ -425,9 +436,6 @@ done
 # The checks above left records in the title DLT; send them back so the replay case starts empty.
 replay --execute >/dev/null
 
-echo "CASE DLT replay with scripts/kafka-dlt-replay.sh"
-award=$(uuid)
-record="$award"$'\t'"{\"type\":\"title.award.granted.v1\",\"subject\":\"title-award/$award\",\"data\":{\"awardId\":\"$award\"}}"
 other="$(uuid)"$'\t''{"type":"denied"}'
 expect_write() { # allow|deny USER TOPIC RECORD
   local want=$1 user=$2 t=$3 before after output
@@ -442,98 +450,153 @@ expect_write() { # allow|deny USER TOPIC RECORD
     fail "$user $want write $t (offsets $before -> $after): $(grep -m1 -o '[A-Za-z]*Exception[^ ]*' <<<"$output" || true)"
   fi
 }
-expect_write allow reward-service "$topic" "$record"
-expect_write allow user-service "$dlt" "$record"
-before=$(total "$topic")
-if dry=$(replay) && grep -q "keys=$award" <<<"$dry" && grep -q 'pending=1 ' <<<"$dry" &&
-  (( $(total "$topic") == before )); then
-  pass 'dry run lists the dead letter and sends nothing'
-else
-  fail "dry run: $dry"
-fi
-if out=$(replay --execute) && grep -q 'records=1 ' <<<"$out" && (( $(total "$topic") == before + 1 )); then
-  pass "replay sent 1 record to $topic"
-else
-  fail "replay: ${out:-}"
-fi
-# The replayed copy keeps key and value: two identical records on the same partition.
-copies=$(kafka admin kafka-console-consumer.sh --topic "$topic" --from-beginning --max-messages "$(total "$topic")" \
-  --timeout-ms 20000 --formatter-property print.key=true --formatter-property key.separator=$'\t' \
-  --formatter-property print.partition=true 2>/dev/null | grep -F -- "$record" || true)
-if (( $(grep -c . <<<"$copies") == 2 )) && (( $(cut -f1 <<<"$copies" | sort -u | wc -l) == 1 )); then
-  pass 'replayed record has the original key, value and partition'
-else
-  fail 'replayed record differs from the original'
-fi
-if out=$(replay --execute) && grep -q 'records=0 ' <<<"$out" && (( $(total "$topic") == before + 1 )); then
-  pass 'second replay sends nothing (offsets committed)'
-else
-  fail "second replay: ${out:-}"
-fi
-expect_write deny ops-dlt-replay "$dlt" "$other"
-before=$(total "$topic")
-if ! bash scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
-  --command-config /tmp/notification-service.properties --dlt "$dlt" --execute >/dev/null 2>&1 &&
-  (( $(total "$topic") == before )); then
-  pass 'replay by another service principal fails and sends nothing'
-else
-  fail 'replay by another service principal was not refused'
-fi
 
-echo 'CASE replay send failures leave the DLT offsets uncommitted'
-pending() { # number of records the replay group still has to send
-  replay | sed -nE 's/^DRY-RUN .* pending=([0-9]+) .*/\1/p'
+# The two groups of checks below run at the same time, one command each. They share no topic and no
+# consumer group, so neither can move an offset the other compares:
+#   DLT replay: title.award.events, its User DLT, group ops-dlt-replay
+#   activity:   activity.record.events, content.catalog.events, challenge.participation.events,
+#               groups activity-content-reference and social-service-profile
+# Each runs in its own subshell with its own failure count and returns non-zero on any failure.
+dlt_replay_checks() {
+  failures=0
+  echo "CASE DLT replay with scripts/kafka-dlt-replay.sh"
+  award=$(uuid)
+  record="$award"$'\t'"{\"type\":\"title.award.granted.v1\",\"subject\":\"title-award/$award\",\"data\":{\"awardId\":\"$award\"}}"
+  expect_write allow reward-service "$topic" "$record"
+  expect_write allow user-service "$dlt" "$record"
+  before=$(total "$topic")
+  if dry=$(replay) && grep -q "keys=$award" <<<"$dry" && grep -q 'pending=1 ' <<<"$dry" &&
+    (( $(total "$topic") == before )); then
+    pass 'dry run lists the dead letter and sends nothing'
+  else
+    fail "dry run: $dry"
+  fi
+  if out=$(replay --execute) && grep -q 'records=1 ' <<<"$out" && (( $(total "$topic") == before + 1 )); then
+    pass "replay sent 1 record to $topic"
+  else
+    fail "replay: ${out:-}"
+  fi
+  # The replayed copy keeps key and value: two identical records on the same partition.
+  copies=$(kafka admin kafka-console-consumer.sh --topic "$topic" --from-beginning --max-messages "$(total "$topic")" \
+    --timeout-ms 20000 --formatter-property print.key=true --formatter-property key.separator=$'\t' \
+    --formatter-property print.partition=true 2>/dev/null | grep -F -- "$record" || true)
+  if (( $(grep -c . <<<"$copies") == 2 )) && (( $(cut -f1 <<<"$copies" | sort -u | wc -l) == 1 )); then
+    pass 'replayed record has the original key, value and partition'
+  else
+    fail 'replayed record differs from the original'
+  fi
+  if out=$(replay --execute) && grep -q 'records=0 ' <<<"$out" && (( $(total "$topic") == before + 1 )); then
+    pass 'second replay sends nothing (offsets committed)'
+  else
+    fail "second replay: ${out:-}"
+  fi
+  expect_write deny ops-dlt-replay "$dlt" "$other"
+  before=$(total "$topic")
+  if ! bash scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
+    --command-config /tmp/notification-service.properties --dlt "$dlt" --execute >/dev/null 2>&1 &&
+    (( $(total "$topic") == before )); then
+    pass 'replay by another service principal fails and sends nothing'
+  else
+    fail 'replay by another service principal was not refused'
+  fi
+
+  echo 'CASE replay send failures leave the DLT offsets uncommitted'
+  pending() { # number of records the replay group still has to send
+    replay | sed -nE 's/^DRY-RUN .* pending=([0-9]+) .*/\1/p'
+  }
+  second=$(uuid)
+  second_record="$second"$'\t'"{\"type\":\"title.award.granted.v1\",\"data\":{\"awardId\":\"$second\"}}"
+  expect_write allow user-service "$dlt" "$second_record"
+  # A docker shim that makes only the producer's docker exec fail, silently and with status 1.
+  mkdir "$work/shim"
+  # shellcheck disable=SC2016 # The shim body is literal.
+  printf '#!/usr/bin/env bash\nfor a; do [[ $a == */kafka-console-producer.sh ]] && { cat >/dev/null; exit 1; }; done\nexec %q "$@"\n' \
+    "$(command -v docker)" >"$work/shim/docker"
+  chmod 700 "$work/shim/docker"
+  before=$(total "$topic")
+  if ! PATH="$work/shim:$PATH" replay --execute >/dev/null 2>&1 &&
+    (( $(total "$topic") == before )) && [[ $(pending) == 1 ]]; then
+    pass 'producer exit status 1 without output fails the replay and keeps the record pending'
+  else
+    fail 'producer exit status was ignored'
+  fi
+  # A principal that may read the DLT but not write the source topic: the send itself is refused.
+  for acl in "--topic $dlt" "--group ops-dlt-replay"; do
+    # shellcheck disable=SC2086 # acl holds a flag and a name.
+    kafka admin kafka-acls.sh --add --allow-principal User:replay-no-write --operation Read $acl >/dev/null
+  done
+  if ! bash scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
+    --command-config /tmp/replay-no-write.properties --dlt "$dlt" --execute >/dev/null 2>&1 &&
+    (( $(total "$topic") == before )) && [[ $(pending) == 1 ]]; then
+    pass 'refused send fails the replay and keeps the record pending'
+  else
+    fail 'refused send was not reported as a failure'
+  fi
+  if out=$(replay --execute) && grep -q 'records=1 ' <<<"$out" && (( $(total "$topic") == before + 1 )) &&
+    [[ $(pending) == 0 ]]; then
+    pass 'the pending record is sent once the cause is fixed'
+  else
+    fail "retry after failure: ${out:-}"
+  fi
+
+  echo 'CASE null values are refused'
+  marker="MARKER-$(uuid)"
+  printf '%s\t%s\n' "$(uuid)" "$marker" |
+    kafka user-service kafka-console-producer.sh --topic "$dlt" \
+      --reader-property parse.key=true --reader-property key.separator=$'\t' \
+      --reader-property "null.marker=$marker" --producer-property acks=all >/dev/null 2>&1
+  null_check=$(kafka admin kafka-console-consumer.sh --topic "$dlt" --from-beginning --max-messages "$(total "$dlt")" \
+    --timeout-ms 20000 --formatter-property print.value=true --formatter-property null.literal=IS-NULL 2>/dev/null || true)
+  before=$(total "$topic")
+  if grep -qx 'IS-NULL' <<<"$null_check" &&
+    ! replay >/dev/null 2>&1 && ! replay --execute >/dev/null 2>&1 && (( $(total "$topic") == before )); then
+    pass 'a DLT record with a null value stops the replay before anything is sent'
+  else
+    fail 'null value was not refused'
+  fi
+  (( failures == 0 ))
 }
-second=$(uuid)
-second_record="$second"$'\t'"{\"type\":\"title.award.granted.v1\",\"data\":{\"awardId\":\"$second\"}}"
-expect_write allow user-service "$dlt" "$second_record"
-# A docker shim that makes only the producer's docker exec fail, silently and with status 1.
-mkdir "$work/shim"
-# shellcheck disable=SC2016 # The shim body is literal.
-printf '#!/usr/bin/env bash\nfor a; do [[ $a == */kafka-console-producer.sh ]] && { cat >/dev/null; exit 1; }; done\nexec %q "$@"\n' \
-  "$(command -v docker)" >"$work/shim/docker"
-chmod 700 "$work/shim/docker"
-before=$(total "$topic")
-if ! PATH="$work/shim:$PATH" replay --execute >/dev/null 2>&1 &&
-  (( $(total "$topic") == before )) && [[ $(pending) == 1 ]]; then
-  pass 'producer exit status 1 without output fails the replay and keeps the record pending'
-else
-  fail 'producer exit status was ignored'
-fi
-# A principal that may read the DLT but not write the source topic: the send itself is refused.
-for acl in "--topic $dlt" "--group ops-dlt-replay"; do
-  # shellcheck disable=SC2086 # acl holds a flag and a name.
-  kafka admin kafka-acls.sh --add --allow-principal User:replay-no-write --operation Read $acl >/dev/null
+activity_checks() {
+  failures=0
+  echo 'CASE activity-service holds only its three grants'
+  activity_record="$(uuid)"$'\t''{"type":"activity.record.created.v1"}'
+  catalog_record="$(uuid)"$'\t''{"type":"content.catalog.item-registered.v2"}'
+  expect_write allow activity-service activity.record.events "$activity_record"
+  expect_write deny activity-service content.catalog.events "$other"
+  expect_write deny activity-service challenge.participation.events "$other"
+  expect_write deny challenge-service activity.record.events "$other"
+  # A fresh record, so the group has one to read whatever offset the earlier read committed.
+  expect_write allow content-service content.catalog.events "$catalog_record"
+  printf '%s\n' "$catalog_record" >>"$work/records/content.catalog.events"
+  read_out=$(consume activity-service content.catalog.events activity-content-reference)
+  if grep -Fxq -f "$work/records/content.catalog.events" <<<"$read_out"; then
+    pass 'activity-service may read content.catalog.events as activity-content-reference'
+  else
+    fail "activity-service read: $(grep -m1 -o '[A-Za-z]*Exception[^ ]*' <<<"$read_out" || echo 'no record')"
+  fi
+  # The topic is readable, so the refusal comes from the group of another service.
+  read_out=$(consume activity-service content.catalog.events social-service-profile)
+  if grep -q 'GroupAuthorizationException' <<<"$read_out" &&
+    ! grep -Fxq -f "$work/records/content.catalog.events" <<<"$read_out"; then
+    pass 'activity-service is denied the group social-service-profile'
+  else
+    fail 'activity-service was not refused the group social-service-profile'
+  fi
+  (( failures == 0 ))
+}
+declare -A check_pids=()
+for checks in dlt_replay_checks activity_checks; do
+  "$checks" >"$work/$checks.log" 2>&1 &
+  check_pids[$checks]=$!
 done
-if ! bash scripts/kafka-dlt-replay.sh --container "$name" --bootstrap localhost:9092 \
-  --command-config /tmp/replay-no-write.properties --dlt "$dlt" --execute >/dev/null 2>&1 &&
-  (( $(total "$topic") == before )) && [[ $(pending) == 1 ]]; then
-  pass 'refused send fails the replay and keeps the record pending'
-else
-  fail 'refused send was not reported as a failure'
-fi
-if out=$(replay --execute) && grep -q 'records=1 ' <<<"$out" && (( $(total "$topic") == before + 1 )) &&
-  [[ $(pending) == 0 ]]; then
-  pass 'the pending record is sent once the cause is fixed'
-else
-  fail "retry after failure: ${out:-}"
-fi
-
-echo 'CASE null values are refused'
-marker="MARKER-$(uuid)"
-printf '%s\t%s\n' "$(uuid)" "$marker" |
-  kafka user-service kafka-console-producer.sh --topic "$dlt" \
-    --reader-property parse.key=true --reader-property key.separator=$'\t' \
-    --reader-property "null.marker=$marker" --producer-property acks=all >/dev/null 2>&1
-null_check=$(kafka admin kafka-console-consumer.sh --topic "$dlt" --from-beginning --max-messages "$(total "$dlt")" \
-  --timeout-ms 20000 --formatter-property print.value=true --formatter-property null.literal=IS-NULL 2>/dev/null || true)
-before=$(total "$topic")
-if grep -qx 'IS-NULL' <<<"$null_check" &&
-  ! replay >/dev/null 2>&1 && ! replay --execute >/dev/null 2>&1 && (( $(total "$topic") == before )); then
-  pass 'a DLT record with a null value stops the replay before anything is sent'
-else
-  fail 'null value was not refused'
-fi
+# Wait for both before the ACL verification and rollback below, whatever the first one returns.
+for checks in dlt_replay_checks activity_checks; do
+  status=0
+  wait "${check_pids[$checks]}" || status=$?
+  printf 'LOG %s\n' "$checks"
+  cat "$work/$checks.log"
+  if (( status == 0 )); then pass "$checks finished"; else fail "$checks exited with status $status"; fi
+done
 
 echo 'CASE verify reports undeclared ACLs; remove (rollback) takes every declared ACL away'
 if ! out=$(acls --verify 2>&1) && grep -q '^EXTRA .*User:replay-no-write' <<<"$out" && ! grep -q '^MISSING' <<<"$out"; then

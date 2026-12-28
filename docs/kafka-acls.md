@@ -13,7 +13,7 @@
 
 **Community 네 행은 격리 검사 전용입니다.** 기본 선언에는 Community 주체·발행·소비·그룹 권한이 없습니다. 기본 적용은 기존 Social의 프로필 읽기와 그룹 권한을 유지합니다. 기존 Community 권한이 있다면 적용만으로 사라지지 않습니다. 기본 검증에서 `EXTRA`로 탐지하면 전환을 중단하고 권한 출처와 영향을 조사합니다. 승인 없이 제거하거나 예외 처리하지 않습니다. C2 코드 기준은 `topic-contracts.json`의 Community `7436e10`, Social `dc44715`입니다.
 
-[토픽 선언](../config/kafka/topic-contracts.json)과 각 서비스 저장소 `origin/main`의 코드·설정을 읽어 정리했습니다. 기준 커밋은 `acls.json`의 `sourceRevisions`입니다(auth `559dbc1`, challenge `4b76fab`, reward `754bdcc`, user `1fa8a97`, notification `06be1fb`, social `2fc0ca4`, content `0b0a344`, ai-agent `f4c8b81`). 근거를 찾지 못한 칸은 "확인 필요"로 둡니다.
+[토픽 선언](../config/kafka/topic-contracts.json)과 각 서비스 저장소 `origin/main`의 코드·설정을 읽어 정리했습니다. 기준 커밋은 `acls.json`의 `sourceRevisions`입니다(auth `559dbc1`, challenge `4b76fab`, reward `754bdcc`, user `1fa8a97`, notification `06be1fb`, social `2fc0ca4`, content `0b0a344`, ai-agent `f4c8b81`, activity `a93e5b8`). 근거를 찾지 못한 칸은 "확인 필요"로 둡니다.
 
 | 토픽 | 생산자 | 소비자 | 소비 그룹 | DLT | 근거 |
 | --- | --- | --- | --- | --- | --- |
@@ -33,9 +33,10 @@
 | `community.membership.events` | community-service | 없음 | — | 없음 | 격리 전용 · `CommunityEvents.kt` |
 | `community.policy.events` | community-service | 없음 | — | 없음 | 격리 전용 · `CommunityEvents.kt` |
 | `social.relationship.events` | social-service | 확인 필요 (확인한 저장소에 소비자 없음) | 확인 필요 | 확인 필요 | social `RelationshipOutboxRelay.kt` |
-| `content.catalog.events` | content-service | 확인 필요 (확인한 저장소에 소비자 없음) | 확인 필요 | 확인 필요 | content `ContentEvents.kt`(`topicOf`), `OutboxAdapters.kt` |
+| `content.catalog.events` | content-service | activity-service | `activity-content-reference` | 없음 (DLT 발행 코드 없음) | content `ContentEvents.kt`(`topicOf`), `OutboxAdapters.kt`; activity `ReferenceConsumers.kt` |
 | `content.preference.events` | content-service | 확인 필요 (확인한 저장소에 소비자 없음) | 확인 필요 | 확인 필요 | content `ContentEvents.kt`(`topicOf`), `OutboxAdapters.kt` |
 | `ai.agent.events` | ai-agent-service | 없음 (등록된 소비자 없음) | — | — | ai-agent `AgentEvents.kt`(`AGENT_TOPIC`), `AgentOutboxRelay.kt` |
+| `activity.record.events` | activity-service | 없음 (등록된 소비자 없음) | — | — | activity `RecordEvents.kt`(`RECORD_TOPIC`), `RecordRelay.kt` |
 
 [C2 운영 토픽 준비](topic-contracts.md#c2-운영-토픽-준비)를 먼저 확인합니다.
 
@@ -46,6 +47,8 @@ ACL에 넣지 않은 토픽은 다음과 같습니다.
 - `phase01.smoke.events`: `scripts/smoke.sh`가 인가기 없는 로컬 브로커에서만 씁니다.
 
 `ai.agent.events`는 DL-P01에서 토픽 선언(`plannedTopics`, `draft`)과 ACL(생산자 `User:ai-agent-service`의 Write·Describe)을 함께 추가했습니다. ai-agent-service의 발행은 아직 기본으로 꺼져 있습니다(`AI_AGENT_KAFKA_ENABLED=false`). 봉투는 platform-common CloudEvent 봉투 1.6.0(common-contracts 1.7.0)이 `/ai-agent-service`와 `ai.*`를 허용합니다. 소비자가 없으므로 소비 그룹·DLT·재처리 대상은 없으며, 소비자가 생기면 그 서비스 PR에서 소비자·DLT ACL과 재처리 대상을 같이 추가합니다. MN56·운영 브로커에 토픽을 만들고 ACL을 적용하는 일은 별도 사용자 승인 뒤에 합니다.
+
+activity-service의 권한은 `content.catalog.events` Read, 그룹 `activity-content-reference` Read, `activity.record.events` Write와 두 토픽의 Describe가 전부입니다. Describe는 [권한 규칙](#권한-규칙)이 생산자와 소비자 모두에게 함께 펼치는 권한입니다. Kafka에서는 Read나 Write를 허용하면 같은 리소스의 Describe도 허용되므로 실제 접근 범위는 넓어지지 않습니다. 그룹은 `application.yml`의 `group-id`가 아니라 리스너 ID입니다. DLT, 토픽 생성, 클러스터 권한은 없습니다. 감상 기록은 ggyaal.com 첫 공개 범위가 아니므로 첫 공개용 ACL에는 넣지 않습니다. 토픽 생성과 ACL 적용은 별도 사용자 승인 뒤에 합니다.
 
 `badge.award.events`의 배지 회수 이벤트 `badge.award.revoked.v1`(D-V41-59, common-contracts 1.7.0)과 `title.award.events`의 칭호 회수 이벤트 `title.award.revoked.v1`(D-V41-59, common-contracts 1.6.0·1.7.0)은 각각 지급과 같은 공유 토픽·키(`awardId`)·생산자(`User:reward-service`)·소비자(`User:user-service`)·기존 소비 그룹(`user-service-badge`, `user-service-title`)·DLT·재처리 대상을 사용합니다. 따라서 회수 이벤트 선언에 따른 새 ACL 추가는 없습니다. `USER_BADGE_AWARD_CONSUMER_GROUP`, `USER_BADGE_AWARD_DEAD_LETTER_TOPIC`, `USER_TITLE_AWARD_CONSUMER_GROUP`, `USER_TITLE_AWARD_DEAD_LETTER_TOPIC`으로 기본 이름을 바꾸면 `acls.json`도 같은 이름으로 바꿔야 합니다. MN56·운영 브로커 적용은 별도 사용자 승인 뒤에 합니다.
 
@@ -155,6 +158,7 @@ KRaft 브로커는 인가기(`authorizer.class.name`)가 설정되어 있어야 
 - `--apply` 뒤 `--verify`가 `VERIFIED`인지 확인합니다.
 - 쓰기: 토픽마다 쓰기 권한이 있는 모든 주체의 쓰기가 성공하고, 권한 없는 주체(가능하면 그 토픽의 소비자)는 `TopicAuthorizationException`으로 거부되며, 토픽마다 허용된 쓰기 수만큼만 레코드가 쌓였는지 확인합니다.
 - 읽기: 소비자마다 자기 그룹으로 읽히고, 다른 주체는 같은 그룹으로 읽지 못하며, 소비자도 선언에 없는 그룹으로는 읽지 못하는지 확인합니다.
+- activity-service: 선언된 권한이 위 다섯 ACL과 정확히 같은지 비교합니다. 허용된 쓰기·읽기와 함께 다른 토픽 쓰기, 다른 서비스 그룹 읽기, 다른 서비스의 `activity.record.events` 쓰기가 거부되는지 확인합니다. 토픽과 그룹이 겹치지 않는 DLT 재처리 검사와 동시에 실행하고, 둘 다 끝난 뒤 롤백을 검사합니다.
 - 재처리: 다섯 DLT 모두 `ops-dlt-replay`로 dry run이 되는지, `title.award.events` DLT로 실제 재처리·중복 방지·실패 처리가 맞는지 확인합니다.
 - 롤백: 선언에 없는 ACL이 있으면 `--verify`가 실패하고, `--remove`가 선언한 ACL만 지우며 그 뒤 쓰기가 거부되는지 확인합니다.
 
@@ -165,6 +169,6 @@ KRaft 브로커는 인가기(`authorizer.class.name`)가 설정되어 있어야 
 - 환경별 이름 네 개(`NOTIFICATION_DELIVERY_TOPIC`, `NOTIFICATION_DLT_TOPIC`, `NOTIFICATION_CONSUMER_GROUP`, `USER_PROFILE_DEAD_LETTER_TOPIC`)의 운영 값. 저장소에는 MN56 격리 스택용 값만 있습니다.
 - 운영 브로커가 지금 인가기를 켠 상태인지. `compose.production.yaml`은 `false`를 선언하지만 배포 상태는 확인하지 않았습니다(토픽 선언의 `brokerInventory: unverified`).
 - 운영 SASL 메커니즘, 사용자 등록 방식, `super.users`, 헬스체크(`health.properties`)와 Kafka UI 같은 운영 도구가 쓰는 주체. 저장소에 선언이 없습니다. 관리자가 아닌 주체를 쓰는 도구가 있으면 ACL을 추가해야 합니다.
-- `social.relationship.events`, `content.catalog.events`, `content.preference.events`의 소비자. 확인한 서비스 저장소에는 소비자가 없습니다. 소비자가 생기면 그룹·DLT와 함께 ACL을 추가합니다.
+- `social.relationship.events`, `content.preference.events`의 소비자. 확인한 서비스 저장소에는 소비자가 없습니다. 소비자가 생기면 그룹·DLT와 함께 ACL을 추가합니다.
 - `ai.agent.events`를 켤 시점과 그때의 토픽 선언·ACL.
 - `USER_PROFILE_DEAD_LETTER_TOPIC`을 재처리 대상으로 넣을지(운영 이름 확정 필요).

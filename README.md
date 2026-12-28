@@ -166,7 +166,9 @@ PostgreSQL 19.0 볼륨은 `/var/lib/postgresql`에 마운트하고, 데이터는
 
 ### PostgreSQL 백업과 복구
 
-Bash에서 저장소 루트를 기준으로 실행합니다. 백업과 복구 스크립트는 `scripts/postgres-databases.sh`를 공유해 초기 DB 6개와 [DB 선언 목록](config/postgres/provision-databases.txt)의 모든 프로비저닝 DB(총 16개)를 단일 기준으로 다룹니다.
+**첫 공개용 3개 DB**(`auth_db`, `user_db`, `notification_db`)는 [암호화 백업·복구 절차](docs/postgres-offsite.md)를 따릅니다. 매일 서울 시각 03시에 한 번 백업하며 목표는 RPO 24시간, RTO 4시간입니다. systemd 예시는 자동으로 활성화되지 않습니다. 실제 R2 검증과 복구 훈련은 [공개 전 필수 작업](docs/launch-data.md)입니다.
+
+**기본 16개 DB 디렉터리 백업**은 저장소 루트에서 Bash로 실행합니다. 백업과 복구 스크립트는 `scripts/postgres-databases.sh`를 공유해 초기 DB 6개와 [DB 선언 목록](config/postgres/provision-databases.txt)의 모든 프로비저닝 DB(총 16개)를 단일 기준으로 다룹니다.
 
 신규 백업(`format_version=2`)은 접근 제한된 새 디렉터리에 각 DB의 custom archive(`<db>.dump`), 백업 버전과 백업 당시 전체 DB 목록을 담은 `BACKUP_MANIFEST`, 그리고 `BACKUP_MANIFEST`와 모든 `.dump` 파일을 함께 검증하는 `SHA256SUMS`를 작성합니다. 선언된 DB 중 프로비저닝되지 않은 DB가 있으면 백업 스크립트는 조용히 건너뛰지 않고 디렉터리를 생성하기 전에 누락된 DB 목록을 출력한 뒤 실패합니다(`scripts/postgres-provision.sh`를 먼저 실행). 각 DB는 독립 스냅샷이므로 여러 DB의 동일 시점이 필요할 때는 쓰기를 먼저 중지합니다. 글로벌 역할과 비밀번호는 신규 인스턴스에서 비밀 파일과 초기화·프로비저닝 스크립트로 제공하고, Redis AOF는 이 PostgreSQL 백업에 포함되지 않습니다.
 
@@ -203,9 +205,11 @@ scripts/postgres-restore.sh --legacy-6db /secure/path/old-6db-backup -p platform
 5. 신규 `scripts/postgres-backup.sh`로 16개 DB 백업을 1회 실행해 `BACKUP_MANIFEST`와 `SHA256SUMS`를 확인하고, 별도 임시 볼륨에서 `postgres-provision.sh` → `postgres-restore.sh` 복구 리허설로 검증합니다.
 6. 검증이 끝나면 예약 백업을 재개합니다. 전환 전 6-DB 백업은 보존 기간 동안 유지하며 필요 시 `--legacy-6db`로 복구합니다. 향후 `config/postgres/provision-databases.txt`에 새 DB를 추가할 때도 예약 백업 실행 전에 `postgres-provision.sh`를 먼저 적용합니다.
 
-백업 주기·보존 기간·RPO/RTO는 미확정이며 예약 작업을 구성하지 않습니다.
+기본 16개 DB의 예약 작업과 보존 기간은 환경별로 설정합니다.
 
-`bash scripts/postgres-backup-check.sh`는 Docker 없이 DB 목록 단일 기준 일치, 미프로비저닝 DB 실패, 덤프·체크섬 행 동시 누락 및 메타데이터 누락 회귀, 비어 있지 않은 대상 보호, 부분 실패 보고, `--legacy-6db` 호환 경로를 오프라인으로 검증합니다. `bash scripts/data-smoke.sh`는 Linux Docker 호스트에서 각 PostgreSQL 서비스 계정의 접속 허용·거부, Redis 인증, 컨테이너 재생성 후 데이터, 미프로비저닝·비어 있지 않은 대상 복구 거부, 전체 16개 DB 백업·복구 후 내용·DB/스키마/테이블/시퀀스 소유자·ACL·시퀀스 `last_value`·후속 `INSERT` 비교 및 `--legacy-6db` 복구 호환성을 일회용 격리 프로젝트에서 검증합니다. CI는 추가로 Compose 환경별 포트·볼륨·이미지 설정과 ShellCheck를 검사합니다.
+로컬에서 `bash scripts/postgres-backup-check.sh`는 Docker 없이 DB 목록 단일 기준 일치, 미프로비저닝 DB 실패, 덤프·체크섬 행 동시 누락 및 메타데이터 누락 회귀, 비어 있지 않은 대상 보호, 부분 실패 보고, `--legacy-6db` 호환 경로를 오프라인으로 검증합니다. GitHub Actions에서는 같은 스크립트가 Docker의 PostgreSQL과 모의 S3를 사용해 첫 공개용 3개 DB의 암호화 백업, 빈 환경 복구와 실패 처리도 검사합니다.
+
+`bash scripts/data-smoke.sh`는 Linux Docker 호스트에서 각 PostgreSQL 서비스 계정의 접속 허용·거부, Redis 인증, 컨테이너 재생성 후 데이터, 미프로비저닝·비어 있지 않은 대상 복구 거부, 전체 16개 DB 백업·복구 후 내용·DB/스키마/테이블/시퀀스 소유자·ACL·시퀀스 `last_value`·후속 `INSERT` 비교 및 `--legacy-6db` 복구 호환성을 일회용 격리 프로젝트에서 검증합니다. CI는 추가로 Compose 환경별 포트·볼륨·이미지 설정과 ShellCheck를 검사합니다.
 
 ## 기존 백엔드 통합 스모크
 

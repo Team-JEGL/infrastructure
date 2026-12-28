@@ -2,13 +2,18 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 [--legacy-6db] BACKUP_DIRECTORY [docker compose options...]" >&2
+  echo "Usage: $0 [--legacy-6db | --launch-3db] BACKUP_DIRECTORY [docker compose options...]" >&2
   exit 2
 }
 
+inventory=default
 allow_legacy_6db=false
 while (( $# > 0 )); do
   case $1 in
+    --launch-3db)
+      inventory=launch
+      shift
+      ;;
     --legacy-6db)
       allow_legacy_6db=true
       shift
@@ -26,7 +31,7 @@ while (( $# > 0 )); do
   esac
 done
 
-if (( $# == 0 )); then
+if [[ $inventory == launch && $allow_legacy_6db == true ]] || (( $# == 0 )); then
   usage
 fi
 
@@ -35,7 +40,11 @@ shift
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=scripts/postgres-databases.sh
 source "$script_dir/postgres-databases.sh"
-postgres_load_databases
+postgres_load_backup_inventory "$inventory"
+required_databases=("${POSTGRES_LEGACY_DATABASES[@]}")
+if [[ $inventory == launch ]]; then
+  required_databases=("${POSTGRES_DATABASES[@]}")
+fi
 
 if [[ ! -d $backup_dir ]]; then
   echo "Backup directory does not exist: $backup_dir" >&2
@@ -175,7 +184,7 @@ else
   fi
 
   missing_legacy_dbs=()
-  for database in "${POSTGRES_LEGACY_DATABASES[@]}"; do
+  for database in "${required_databases[@]}"; do
     if [[ ! -v seen_manifest_db[$database] ]]; then
       missing_legacy_dbs+=("$database")
     fi

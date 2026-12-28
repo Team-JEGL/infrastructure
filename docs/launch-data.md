@@ -5,9 +5,9 @@ compose.production.yaml의 SASL_SSL 브로커와 전용 네트워크를 그대�
 앱만 필요한 네트워크에 연결한다. 기존 개발 볼륨 재사용과 초기화 실패 후
 자동 복구는 지원하지 않는다. 초기화 표식이 없으면 원인을 확인한다.
 
-**공개 전 필수 후속 작업** — 기존 백업·복구 스크립트는 최소 6개 DB를 전제하므로
-이 구성에서는 백업과 복구가 불가능하다. 별도 작업에서 3개 DB 백업과 빈 환경
-복구 시험을 완료하기 전에는 공개하지 않는다.
+3개 DB의 암호화 백업과 빈 환경 복구는 [PostgreSQL 백업·복구 절차](postgres-offsite.md)를 따른다.
+CI에서는 모의 S3로만 검증했다. 실제 R2 버킷 잠금과 키 권한을 확인하고 실패 알림 수신 및
+이 구성으로 전환하는 복구 훈련을 마치기 전에는 공개하지 않는다.
 
 LAUNCH_SECRET_DIR은 저장소 밖의 접근 제한된 디렉터리다. postgres.password,
 auth.password, user.password, notification.password에는 서로 다른 한 줄 값을 둔다.

@@ -1,0 +1,6 @@
+[Unit]
+Description=PostgreSQL backup failure hook (replace ExecStart before deployment)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/echo PostgreSQL backup retry limit reached

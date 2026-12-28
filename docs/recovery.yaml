@@ -1,0 +1,19 @@
+# New, isolated Compose project only. Reuse the project name at cutover.
+services:
+  postgres:
+    image: postgres:19.0@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+    network_mode: none
+    environment:
+      POSTGRES_INITDB_ARGS: --auth-local=peer --auth-host=scram-sha-256
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres.password
+    secrets: [postgres.password]
+    volumes: [launch-pg:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+volumes:
+  launch-pg:
+secrets:
+  postgres.password:
+    file: "${LAUNCH_SECRET_DIR:?Set LAUNCH_SECRET_DIR}/postgres.password"
