@@ -125,7 +125,7 @@ judged fail 'no failure' refused 'TopicAuth' says 0 TopicAuthorizationException
 # Every job runs although each one starts a client, and a job that dies is noticed.
 seq 1 18 >"$work/jobs"
 mock 0 "$record"
-# shellcheck disable=SC2329 # Called by run_parallel.
+# shellcheck disable=SC2317,SC2329 # Called by run_parallel.
 job() { echo "job $1"; consume u t g; }
 judged pass 'job list of 18 finishes' run_parallel "$work/jobs" list
 check 'jobs run of 18' 18 "$(cat "$work"/out/* | grep -c '^job ')"
