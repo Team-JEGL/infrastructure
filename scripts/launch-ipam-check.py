@@ -5,7 +5,7 @@ import sys
 
 config = json.load(sys.stdin)
 for service, definition in config["services"].items():
-    for name, endpoint in definition["networks"].items():
+    for name, endpoint in (definition.get("networks") or {}).items():
         address = (endpoint or {}).get("ipv4_address")
         if not address:
             continue

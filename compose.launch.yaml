@@ -2,7 +2,7 @@
 #   docker compose --env-file RELEASE.env --env-file OPS.env -p ggyaal-launch \
 #     -f compose.launch-data.yaml -f compose.launch.yaml ...
 # Kafka runs as its own project (compose.production.yaml + compose.launch-kafka.yaml).
-# See docs/launch-services.md. No service publishes a host port.
+# See docs/launch-services.md and docs/launch-edge.md. No service publishes a host port.
 x-app: &app
   image: eclipse-temurin:25-jre-noble@sha256:04c0a4b8142d7076cdf29a1620086935887ecb45568a24fb881234863a94ef7a
   entrypoint: [/bin/sh, /launch/app.sh]
@@ -102,6 +102,7 @@ services:
       - {source: auth.password, target: config/spring.datasource.password}
       - {source: auth.jaas, target: config/spring.kafka.properties.sasl.jaas.config}
       - {source: auth-outbox.secret, target: config/auth.account.verification-outbox-key}
+      - {source: auth-client.p12, target: client.p12}
     networks:
       launch-data:
       launch-kafka:
@@ -197,6 +198,8 @@ services:
     labels: {org.opencontainers.image.revision: "${LAUNCH_BFF_REVISION:?Load the release env file}"}
     environment:
       APP_SHA256: "${LAUNCH_BFF_SHA256:?Load the release env file}"
+      # Exactly the nginx address. Never a range: other peers must not name the visitor.
+      BFF_TRUSTED_PROXIES: "${LAUNCH_EDGE_PREFIX:-172.29.253}.2"
       SPRING_CONFIG_IMPORT: "file:/launch/config/common.properties,file:/launch/config/web-bff.properties,configtree:/run/secrets/config/"
     volumes:
       - *app-script
@@ -209,10 +212,13 @@ services:
       - {source: web-bff.key, target: tls.key}
       - web-bff-signing.jwk
       - {source: web-bff.password, target: config/spring.data.redis.password}
+      - bff-client-ca.crt
+      - {source: web-bff-probe.p12, target: client.p12}
     networks:
       launch-redis:
       user-bff:
       auth-bff: {aliases: [web-bff.internal]}
+      edge-bff: {ipv4_address: "${LAUNCH_EDGE_PREFIX:-172.29.253}.3"}
     depends_on:
       redis: {condition: service_healthy}
       auth-service: {condition: service_healthy}
@@ -222,6 +228,67 @@ services:
       <<: *healthcheck
       # Writes one short-lived anonymous session, so a Redis, TLS or ACL failure turns this unhealthy.
       test: [CMD, sh, /launch/app.sh, health, "https://web-bff.internal:29081/api/v1/session", "200"]
+
+  # Owns the network namespace that cloudflared joins. Listens on its loopback only, so neither the
+  # host nor another container can connect. The image is the one that web-edge-check.sh tests.
+  nginx:
+    image: nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    # The container log driver rotates the access log.
+    entrypoint: [sh, -c, "ln -sf /dev/stdout /var/log/nginx/web-edge.log && exec nginx -c /launch/edge.conf -g 'daemon off;'"]
+    restart: unless-stopped
+    user: "10008:10008"
+    read_only: true
+    tmpfs: ["/tmp:size=32m,mode=1777", "/var/log/nginx:size=1m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    cpus: 1
+    mem_limit: 128m
+    memswap_limit: 128m
+    logging: *logging
+    # A fixed address keeps the BFF reachable after it is recreated, without a reload.
+    extra_hosts: ["web-bff.internal=${LAUNCH_EDGE_PREFIX:-172.29.253}.3"]
+    volumes:
+      - ./config/launch/edge.conf:/launch/edge.conf:ro
+      - ./config/web/ggyaal.conf:/launch/ggyaal.conf:ro
+      # Mount the parent, so the container follows the `current` link when it changes.
+      - "${LAUNCH_WEB_DIR:?Set LAUNCH_WEB_DIR}:/srv/web:ro"
+    secrets:
+      - {source: ca.crt, target: /etc/nginx/web-bff-ca.pem}
+      - {source: edge-client.crt, target: /etc/nginx/web-bff-client.crt}
+      - {source: edge-client.key, target: /etc/nginx/web-bff-client.key}
+    networks:
+      edge-bff: {ipv4_address: "${LAUNCH_EDGE_PREFIX:-172.29.253}.2"}
+      edge-out:
+    healthcheck:
+      <<: *healthcheck
+      # Any answer will do. The unknown host gets 404 and leaves no log line.
+      test: [CMD, curl, --silent, --max-time, "5", --output, /dev/null, "http://127.0.0.1:8080/"]
+
+  # Behind a profile, so a plain `up` never connects the tunnel. Always recreate it with nginx:
+  #   up -d --wait --force-recreate nginx cloudflared
+  cloudflared:
+    profiles: [tunnel]
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    # Lower levels can write request URLs, which carry verification tokens, when nginx is down.
+    command: [tunnel, --no-autoupdate, --loglevel, fatal, --metrics, "127.0.0.1:20241", run, --token-file, /run/secrets/tunnel.token]
+    restart: unless-stopped
+    user: "10009:10009"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    cpus: 1
+    mem_limit: 256m
+    memswap_limit: 256m
+    logging: *logging
+    network_mode: "service:nginx"
+    secrets: [tunnel.token]
+    depends_on:
+      nginx: {condition: service_healthy, restart: true}
+    healthcheck:
+      <<: *healthcheck
+      test: [CMD, cloudflared, tunnel, --metrics, "127.0.0.1:20241", ready]
 
 networks:
   launch-keys: {internal: true}
@@ -235,6 +302,14 @@ networks:
       config:
         - subnet: "${LAUNCH_RELAY_PREFIX:-172.29.254}.0/29"
           ip_range: "${LAUNCH_RELAY_PREFIX:-172.29.254}.4/30"
+  edge-bff:
+    internal: true
+    ipam:
+      config:
+        - subnet: "${LAUNCH_EDGE_PREFIX:-172.29.253}.0/29"
+          ip_range: "${LAUNCH_EDGE_PREFIX:-172.29.253}.4/30"
+  # Outbound access for the tunnel. Attach nginx only.
+  edge-out:
   # Outbound HTTPS to the mail provider. Attach mail-relay only.
   launch-mail:
   launch-kafka:
@@ -266,3 +341,9 @@ secrets:
   client-jwks.key: {file: "${LAUNCH_SECRET_DIR}/client-jwks.key"}
   web-bff.jwks.json: {file: "${LAUNCH_SECRET_DIR}/web-bff.jwks.json"}
   svc-auth-service.jwks.json: {file: "${LAUNCH_SECRET_DIR}/svc-auth-service.jwks.json"}
+  auth-client.p12: {file: "${LAUNCH_SECRET_DIR}/auth-client.p12"}
+  bff-client-ca.crt: {file: "${LAUNCH_SECRET_DIR}/bff-client-ca.crt"}
+  web-bff-probe.p12: {file: "${LAUNCH_SECRET_DIR}/web-bff-probe.p12"}
+  edge-client.crt: {file: "${LAUNCH_SECRET_DIR}/edge-client.crt"}
+  edge-client.key: {file: "${LAUNCH_SECRET_DIR}/edge-client.key"}
+  tunnel.token: {file: "${LAUNCH_SECRET_DIR}/tunnel.token"}
