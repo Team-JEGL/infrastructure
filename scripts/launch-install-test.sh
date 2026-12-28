@@ -2,6 +2,7 @@
 # Exercises scripts/launch-install.sh against a local HTTPS stand-in for GitHub. No containers, no network.
 # A curl shim sends every host to the stand-in, so the script under test has no test switch.
 set -Eeuo pipefail
+umask 022
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 work=$(mktemp -d)
 server=
@@ -39,7 +40,7 @@ cat >"$work/bin/javac" <<'SHIM'
 #!/bin/bash
 while (($# > 1)); do [[ $1 != -d ]] || dir=$2; shift; done
 name=${1##*/}
-echo compiled >"$dir/${name%.java}.class"
+sha256sum <"$1" >"$dir/${name%.java}.class"
 SHIM
 chmod +x "$work"/bin/*
 export PATH="$work/bin:$PATH"
@@ -187,7 +188,6 @@ refuse 'already exists' install "$work/store" "$work/release-1"
 pin 1.1.0
 run install "$work/store" "$work/release-2"
 grep -Fxq LAUNCH_BFF_VERSION=1.1.0 "$work/release-2/release.env"
-run verify "$work/release-1"
 cp "$work/pins-1.0.0" "$pins"
 : >"$work/requests"
 run install "$work/store" "$work/release-3"
@@ -195,22 +195,137 @@ run install "$work/store" "$work/release-3"
 [[ $(grep -c 'already stored, verified' "$work/out") == 4 ]]
 diff -r "$work/release-1" "$work/release-3"
 
-# A damaged probe or an incomplete release.env would only show when the containers start.
-for file in LaunchHealth.class LaunchLag.class; do
-  cp -R "$work/release-3" "$work/damaged"
-  chmod u+w "$work/damaged/$file"
-  echo damaged >>"$work/damaged/$file"
-  refuse "$file differs from release.env" verify "$work/damaged"
-  rm -f "$work/damaged/$file"
-  refuse "Could not read $work/damaged/$file" verify "$work/damaged"
-  rm -rf "$work/damaged"
+# `verify` trusts the pins in the repository, never what the directory says about itself.
+git=(git -C "$work/repo" -c user.name=test -c user.email=test@example.test -c commit.gpgsign=false)
+"${git[@]}" init -q
+"${git[@]}" add scripts config
+"${git[@]}" commit -qm 1.0.0
+old=$("${git[@]}" rev-parse HEAD)
+pin 1.1.0
+"${git[@]}" commit -qam 1.1.0
+run verify "$work/release-2"
+run verify "$work/release-1" "$old"
+grep -Fq 'web-bff v1.0.0' "$work/out"
+refuse 'SHA-256 differs from the pin' verify "$work/release-1"
+refuse 'SHA-256 differs from the pin' verify "$work/release-2" "$old"
+refuse 'full 40-character' verify "$work/release-1" HEAD~1
+# A commit that was never merged is no reference.
+stray=$("${git[@]}" commit-tree -m stray "$old^{tree}")
+refuse 'not part of the history' verify "$work/release-1" "$stray"
+damaged() { # MESSAGE COMMAND...: changes a copy of release-1, whose path is $copy
+  local message=$1
+  shift
+  cp -R "$work/release-1" "$copy"
+  chmod -R u+w "$copy"
+  "$@"
+  refuse "$message" verify "$copy" "$old"
+  chmod -R u+w "$copy"
+  rm -rf -- "$copy"
+}
+copy=$work/damaged
+forge() { # The JAR and the digest next to it agree with each other.
+  local digest
+  echo changed >>"$copy/web-bff.jar"
+  digest=$(sha256sum <"$copy/web-bff.jar")
+  sed -i "s/^LAUNCH_BFF_SHA256=.*/LAUNCH_BFF_SHA256=${digest%% *}/" "$copy/release.env"
+}
+link() { mv "$copy/$1" "$work/linked"; ln -s "$work/linked" "$copy/$1"; }
+append() { echo changed >>"$copy/$1"; }
+damaged 'web-bff.jar: SHA-256 differs from the pin' forge
+damaged 'differs from' append LaunchHealth.class
+damaged 'differs from' append LaunchLag.class
+damaged 'differs from' append release.env
+damaged 'differs from' append extra
+damaged 'differs from' rm "$copy/LaunchLag.class"
+damaged 'differs from' sed -i /^LAUNCH_AUTH_REVISION=/d "$copy/release.env"
+damaged 'web-bff.jar is a link or special file' link web-bff.jar
+damaged 'release.env is a link or special file' link release.env
+damaged 'web-bff.jar is a link or special file, belongs to another user or is writable by others' chmod 0666 "$copy/web-bff.jar"
+damaged 'is writable by others' chmod 0777 "$copy"
+ln -s "$work/release-1" "$work/current"
+refuse 'symbolic link in the path' verify "$work/current" "$old"
+
+# Nobody else may be able to change or redirect the store or the parent of the release.
+cp "$work/pins-1.0.0" "$pins"
+echo keep >"$work/victim"
+mkdir "$work/linked-lock"
+ln -s "$work/victim" "$work/linked-lock/.lock"
+refuse '.lock is a link or special file' install "$work/linked-lock" "$work/failed"
+[[ $(cat "$work/victim") == keep ]]
+echo keep >"$work/store/.lock"
+mkdir "$work/open"
+for mode in 0777 0775 1777; do
+  chmod "$mode" "$work/open"
+  refuse "$work/open is writable by others" install "$work/open" "$work/failed"
+  refuse "$work/open is writable by others" install "$work/store" "$work/open/failed"
 done
-for field in LAUNCH_AUTH_REVISION LAUNCH_BFF_VERSION LAUNCH_USER_SHA256; do
-  cp -R "$work/release-3" "$work/damaged"
-  sed -i "/^$field=/d" "$work/damaged/release.env"
-  refuse 'release.env has no valid' verify "$work/damaged"
-  rm -rf "$work/damaged"
-done
+chmod 0777 "$work/open"
+refuse "$work/open is writable by others" install "$work/open/store" "$work/failed"
+ln -s "$work/store" "$work/store-link"
+refuse 'symbolic link in the path' install "$work/store-link" "$work/failed"
+ln -s "$work" "$work/parent-link"
+refuse 'symbolic link in the path' install "$work/store" "$work/parent-link/failed"
+ln -s "$work/nowhere" "$work/dangling"
+refuse 'symbolic link in the path' install "$work/store" "$work/dangling"
+chmod 0666 "$work/store/web-bff/v1.0.0/web-bff.jar"
+refuse 'is writable by others' install "$work/store" "$work/failed"
+chmod 0444 "$work/store/web-bff/v1.0.0/web-bff.jar"
+[[ ! -e $work/failed && ! -e $work/nowhere ]]
+# Changing an owner needs root, which only the CI runner gives without a password.
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  mkdir "$work/foreign"
+  sudo -n chown nobody "$work/foreign"
+  refuse "$work/foreign belongs to another user" install "$work/foreign" "$work/failed"
+  refuse "$work/foreign belongs to another user" install "$work/store" "$work/foreign/failed"
+  damaged 'web-bff.jar is a link or special file, belongs to another user' sudo -n chown nobody "$copy/web-bff.jar"
+else
+  echo 'Skipped outside CI: files of another user' >&2
+fi
+
+# The next installation removes what a killed one left, and leaves the content of the lock file alone.
+mkdir "$work/store/.incoming.killed" "$work/.launch-release.killed"
+run install "$work/store" "$work/release-4"
+[[ ! -e $work/store/.incoming.killed && ! -e $work/.launch-release.killed && $(cat "$work/store/.lock") == keep ]]
+
+# The documented commands, taken from the document and run in one shell: start 1.1.0, then return.
+block() { # HEADING: its first shell block
+  awk -v heading="$1" '$0 == heading { found = 1 } found && /^```$/ && inside { exit } inside { print } found && /^```sh$/ { inside = 1 }' \
+    docs/launch-services.md
+}
+{
+  # shellcheck disable=SC2016 # Expanded by the generated script.
+  echo 'set -euo pipefail; cd "$1/repo"; RELEASE=$1/release-2 PREVIOUS=$1/release-1 COMMIT=$2 LAUNCH_MONITOR_DIR=$1/monitor ADMIN_CONFIG=admin'
+  block '## 기동 순서'
+  # shellcheck disable=SC2016
+  echo 'echo ROLLBACK >>"$1/docker"'
+  block '### 되돌리기'
+} >"$work/documented.sh"
+# shellcheck disable=SC2016
+grep -Fq 'verify "$PREVIOUS"' "$work/documented.sh"
+# Records the release that each app command would use, from the two files that it reads.
+cat >"$work/bin/docker" <<SHIM
+#!/bin/bash
+files=()
+while ((\$#)) && [[ \$1 != up && \$1 != ps ]]; do [[ \$1 != --env-file ]] || files+=("\$2"); shift; done
+[[ \$1 == up ]] || { echo kafka-id; exit; }
+echo "\$(sed -n 's/^LAUNCH_BFF_VERSION=//p' "\${files[@]}") \$(sed -n 's/^LAUNCH_RELEASE_DIR=.*[/]//p' "\${files[@]}") \${*: 2}" >>"$work/docker"
+SHIM
+chmod +x "$work/bin/docker"
+echo 'exit 0' >"$work/repo/scripts/launch-kafka.sh"
+printf 'LAUNCH_MAIL_FROM=no-reply@example.test\nLAUNCH_RELEASE_DIR=%s\n' "$work/release-2" >"$work/repo/OPS.env"
+: >"$work/repo/KAFKA.env"
+bash "$work/documented.sh" "$work" "$old" >"$work/out" 2>&1
+diff "$work/docker" - <<'CALLS'
+ release-2 -d --wait
+1.1.0 release-2 -d --wait postgres redis client-jwks
+1.1.0 release-2 -d --wait auth-service notification-service user-service
+1.1.0 release-2 -d --wait web-bff
+1.1.0 release-2 -d --wait nginx
+ROLLBACK
+1.0.0 release-1 -d --wait auth-service notification-service user-service
+1.0.0 release-1 -d --wait web-bff
+CALLS
+: >"$work/requests"
 
 # Damage and changed pins are reported, never repaired silently.
 sed "s/^web-bff $commit/web-bff $other/" "$work/pins-1.0.0" >"$pins"
@@ -233,5 +348,5 @@ cp "$work"/www/*/v1.0.0/*.jar "$work/built/"
 if env -u GITHUB_ACTIONS bash "$work/repo/scripts/launch-release.sh" "$work/built" >"$work/out" 2>&1; then exit 1; fi
 grep -Fq 'GitHub Actions only' "$work/out"
 GITHUB_ACTIONS=true bash "$work/repo/scripts/launch-release.sh" "$work/built" >"$work/out" 2>&1
-refuse 'was not installed from published releases' verify "$work/built"
+refuse 'differs from this checkout' verify "$work/built"
 echo 'Release installation checks passed'

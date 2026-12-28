@@ -39,7 +39,11 @@ bash scripts/launch-install.sh install "$STORE" "$RELEASE"
 - `.sha256`, `release.json`, 실제 JAR이 모두 고정한 버전, 커밋, 해시와 같아야 저장한다.
 - 보관한 파일이 고정 값과 다르면 다시 받지 않고 실패한다. 디스크나 메모리 손상일 수 있으므로 원인을 확인한 뒤
   해당 `서비스/v버전` 디렉터리를 지우고 다시 실행한다.
-- JDK 21 이상, curl 8.4 이상, jq, unzip이 필요하다.
+- `STORE`, `RELEASE`와 모든 상위 디렉터리는 root나 실행 계정의 소유여야 하고, 그룹과 다른 사용자가 쓸 수 없어야 한다.
+  경로와 내용에 심볼릭 링크가 있으면 거부한다. `/tmp`처럼 sticky 비트가 있는 디렉터리는 상위로만 허용한다. 설치와 검증은 같은 계정으로 실행한다.
+- 강제 종료로 남은 `STORE/.incoming.*`과 `RELEASE` 옆의 `.launch-release.*`는 다음 `install`이 잠금을 얻은 뒤 지운다.
+  `verify`가 남긴 `/tmp/tmp.*`에는 링크와 작은 파일만 있으며 직접 지워도 된다.
+- JDK 21 이상, curl 8.4 이상, git, jq, unzip이 필요하다.
 
 컨테이너는 시작할 때마다 JAR의 SHA-256을 `release.env` 값과 비교하고 다르면 종료한다.
 
@@ -74,16 +78,30 @@ CI의 종단 시험은 같은 파일의 커밋을 소스에서 빌드해 쓴다(
 
 ### 되돌리기
 
-이전 `RELEASE` 디렉터리를 지우지 않았다면 그대로 쓴다. 네트워크는 필요 없다.
+이전 `RELEASE` 디렉터리를 지우지 않았다면 그대로 쓴다. 네트워크는 필요 없다. 이 저장소의 최신 main에서
+`PREVIOUS`에 그 디렉터리의 절대 경로를, `COMMIT`에 그 디렉터리를 설치할 때의 이 저장소 커밋(40자)을 넣는다.
+커밋은 `git log -- scripts/launch-revisions.tsv config/launch/LaunchHealth.java config/launch/LaunchLag.java`에서 찾는다.
 
 ```sh
-bash scripts/launch-install.sh verify "$PREVIOUS"
+bash scripts/launch-install.sh verify "$PREVIOUS" "$COMMIT" &&
+  sed -i "s|^LAUNCH_RELEASE_DIR=.*|LAUNCH_RELEASE_DIR=$PREVIOUS|" OPS.env &&
+  grep -Fxq "LAUNCH_RELEASE_DIR=$PREVIOUS" OPS.env &&
+  RELEASE=$PREVIOUS &&
+  app=(docker compose --env-file "$RELEASE/release.env" --env-file OPS.env -p ggyaal-launch
+    -f compose.launch-data.yaml -f compose.launch.yaml) &&
+  "${app[@]}" up -d --wait auth-service notification-service user-service &&
+  "${app[@]}" up -d --wait web-bff
 ```
 
-성공하면 `RELEASE`와 `OPS.env`의 `LAUNCH_RELEASE_DIR`을 모두 `$PREVIOUS`로 바꾸고 기동 순서의 4, 5번을 다시 실행한다.
-한쪽만 바꾸면 해시가 달라 컨테이너가 시작하지 않는다. 그다음 고정 값을 되돌리는 PR을 올려 저장소와 맞춘다.
+- `verify`의 기준은 설치 디렉터리가 아니라 `COMMIT`에 있는 `launch-revisions.tsv`와 점검 코드다. 이 커밋은 현재 체크아웃의
+  이력에 있어야 한다. `COMMIT`을 빼면 현재 체크아웃의 파일이 기준이다. JAR 해시, `release.env`, 점검 클래스를 모두 대조한다.
+- 점검 클래스는 다시 컴파일해 비교한다. 설치 뒤 JDK가 바뀌면 정상 디렉터리도 다르다고 나올 수 있다. 이때는 아래처럼 새로 설치한다.
+- `app` 배열은 선언할 때의 `RELEASE` 경로를 담으므로 반드시 위처럼 다시 선언한다.
+- `LAUNCH_RELEASE_DIR`을 셸에 export하지 않는다. 셸 값이 `OPS.env`보다 우선한다.
 
-이전 디렉터리가 없으면 고정 값을 되돌린 커밋에서 새 `RELEASE`로 `install`을 실행한다. `STORE`에 있는 버전은 받지 않는다.
+그다음 고정 값을 되돌리는 PR을 올려 저장소와 맞춘다.
+이전 디렉터리가 없거나 검증에 실패하면 고정 값을 되돌린 커밋에서 새 `RELEASE`로 `install`을 실행하고 기동 순서를 따른다.
+`STORE`에 있는 버전은 받지 않는다.
 Flyway는 되돌리는 마이그레이션을 실행하지 않으므로, 스키마가 바뀐 배포는 이전 JAR이
 새 스키마에서 동작하는지 먼저 확인한다.
 

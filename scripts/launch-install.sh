@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Installs the published service JARs that scripts/launch-revisions.tsv pins. See docs/launch-services.md.
 #   launch-install.sh install STORE RELEASE  download what STORE lacks, then create the new directory RELEASE
-#   launch-install.sh verify RELEASE         check an installed directory before using it (again)
+#   launch-install.sh verify RELEASE [COMMIT]  check an installed directory before using it (again)
+# `verify` compares RELEASE with the pins and probe sources of this checkout, or of COMMIT, which must
+# be part of the history of this checkout. It takes nothing that RELEASE says about itself as proof.
 # Nothing is built from source, and no token is used. STORE keeps verified files as SERVICE/vVERSION/.
 # Every command either completes or leaves STORE and RELEASE without unverified files.
 set -Eeuo pipefail
@@ -12,6 +14,32 @@ source "$root/scripts/launch-release-lib.sh"
 fail() { echo "launch-install: $*" >&2; exit 1; }
 staging=
 trap '[[ -z $staging ]] || rm -rf -- "$staging"' EXIT
+
+# Refuses a path that another account could change or redirect: links, other owners, and write access for
+# group or others. Only a parent may be writable when it is sticky, like /tmp.
+trusted() { # DIRECTORY, which may not exist yet
+  local target path info uid mode
+  target=$(realpath -ms -- "$1")
+  [[ $target == "$(realpath -m -- "$1")" ]] || fail "$1: symbolic link in the path"
+  path=$target
+  while true; do
+    if [[ -e $path ]]; then
+      [[ -d $path ]] || fail "$path is not a directory"
+      info=$(stat -c '%u %a' -- "$path")
+      uid=${info% *} mode=$((8#${info#* }))
+      ((uid == 0 || uid == EUID)) || fail "$path belongs to another user"
+      (((mode & 8#022) == 0)) || { [[ $path != "$target" ]] && ((mode & 8#1000)); } || fail "$path is writable by others"
+    fi
+    [[ $path != / ]] || break
+    path=$(dirname -- "$path")
+  done
+}
+# The same for everything inside, where only plain files and directories belong.
+trusted_tree() { # DIRECTORY
+  local odd
+  odd=$(find "$1" \( ! -type f ! -type d -o ! -uid 0 ! -uid "$EUID" -o -perm /022 \) -print -quit) || fail "Could not inspect $1"
+  [[ -z $odd ]] || fail "$odd is a link or special file, belongs to another user or is writable by others"
+}
 
 # -q ignores curlrc files, which could add credentials or follow redirects.
 curl=(curl -q --silent --show-error --globoff --proto '=https' --tlsv1.2 --connect-timeout 10)
@@ -51,21 +79,28 @@ check_jar() { # DIR SERVICE
 }
 
 install_release() { # STORE RELEASE
-  local store release service target
+  local store release parent service target
   local -a unreleased=()
   launch_pins "$root/scripts/launch-revisions.tsv"
   for service in "${launch_services[@]}"; do
     [[ ${pin_version[$service]} != unreleased ]] || unreleased+=("$service")
   done
   [[ ${#unreleased[@]} == 0 ]] || fail "No release is pinned for: ${unreleased[*]}. Nothing was installed."
-  release=$(realpath -m -- "$2")
-  [[ ! -e $release && ! -L $2 ]] || fail "$release already exists. Use a new directory for every release."
-  mkdir -p -- "$1" "$(dirname -- "$release")"
-  store=$(realpath -e -- "$1")
-  exec 9>"$store/.lock"
-  flock -n 9 || fail 'Another installation is running'
-  # Left by a killed command. The lock shows that none is running.
-  rm -rf -- "$store"/.incoming.*
+  trusted "$1"
+  trusted "$2"
+  store=$(realpath -m -- "$1") release=$(realpath -m -- "$2")
+  parent=$(dirname -- "$release")
+  [[ ! -e $release ]] || fail "$release already exists. Use a new directory for every release."
+  mkdir -p -- "$store" "$parent"
+  # Again, because another account could have created them in a sticky parent.
+  trusted "$store"
+  trusted "$parent"
+  trusted_tree "$store"
+  # Appending never empties the file. The parent is locked too, because stores can share it.
+  exec 9>>"$store/.lock" 8<"$parent"
+  { flock -n 9 && flock -n 8; } || fail 'Another installation is running'
+  # Left by a killed command. The locks show that none is running.
+  rm -rf -- "$store"/.incoming.* "$parent"/.launch-release.*
 
   for service in "${launch_services[@]}"; do
     target=$store/$service/v${pin_version[$service]}
@@ -91,12 +126,13 @@ install_release() { # STORE RELEASE
     echo "$service v${pin_version[$service]}: downloaded, verified"
   done
 
-  staging=$(mktemp -d -- "$(dirname -- "$release")/.launch-release.XXXXXXXX")
+  staging=$(mktemp -d -- "$parent/.launch-release.XXXXXXXX")
   for service in "${launch_services[@]}"; do
     cp -- "$store/$service/v${pin_version[$service]}/$service.jar" "$staging/"
     check_jar "$staging" "$service"
   done
-  launch_release_files "$staging" github-release
+  chmod 0444 "$staging"/*.jar
+  launch_release_files "$staging" github-release "$root"
   chmod 0755 "$staging"
   sync -f "$staging"
   mv -T -- "$staging" "$release"
@@ -104,31 +140,37 @@ install_release() { # STORE RELEASE
   echo "Installed $release"
 }
 
-verify_release() { # RELEASE
-  local release service name file digest number='(0|[1-9][0-9]{0,5})'
+verify_release() { # RELEASE [COMMIT]
+  local release source=$root service
+  local -a files=(scripts/launch-revisions.tsv config/launch/LaunchHealth.java config/launch/LaunchLag.java)
+  trusted "$1"
   release=$(realpath -e -- "$1")
-  [[ -f $release/release.env ]] || fail "$release/release.env is missing"
-  grep -Fxq 'LAUNCH_RELEASE_SOURCE=github-release' "$release/release.env" || fail "$release was not installed from published releases"
-  value() { sed -n "s/^LAUNCH_${name}_$1=//p" "$release/release.env"; }
-  for name in HEALTH LAG; do
-    file=LaunchHealth.class
-    [[ $name == HEALTH ]] || file=LaunchLag.class
-    digest=$(sha256sum <"$release/$file") || fail "Could not read $release/$file"
-    [[ ${digest%% *} == "$(value SHA256)" ]] || fail "$release/$file differs from release.env"
-  done
+  trusted_tree "$release"
+  staging=$(mktemp -d)
+  mkdir "$staging/source" "$staging/expected"
+  if [[ -n ${2:-} ]]; then
+    [[ $2 =~ ^[0-9a-f]{40}$ ]] || fail 'Supply the full 40-character commit SHA'
+    git -C "$root" merge-base --is-ancestor "$2" HEAD || fail "$2 is not part of the history of this checkout"
+    source=$staging/source
+    git -C "$root" archive "$2" -- "${files[@]}" | tar -x -C "$source"
+  fi
+  launch_pins "$source/scripts/launch-revisions.tsv"
   for service in "${launch_services[@]}"; do
-    name=${launch_names[$service]}
-    [[ $(value REVISION) =~ ^[0-9a-f]{40}$ && $(value VERSION) =~ ^$number\.$number\.$number$ ]] ||
-      fail "$release/release.env has no valid revision and version for $service"
-    pin_sha256[$service]=$(value SHA256)
-    [[ ${pin_sha256[$service]} =~ ^[0-9a-f]{64}$ ]] || fail "$release/release.env has no valid digest for $service"
+    [[ ${pin_version[$service]} != unreleased ]] || fail "No release is pinned for $service in ${2:-this checkout}"
     check_jar "$release" "$service"
-    echo "$service v$(value VERSION) $(value REVISION): verified"
+    ln -s -- "$release/$service.jar" "$staging/expected/"
+  done
+  # Everything else can be made again, so compare the whole directory with a new one.
+  launch_release_files "$staging/expected" github-release "$source"
+  diff -rq "$staging/expected" "$release" ||
+    fail "$release differs from ${2:-this checkout}. After a JDK change, install the same pins to a new directory instead."
+  for service in "${launch_services[@]}"; do
+    echo "$service v${pin_version[$service]} ${pin_commit[$service]}: verified"
   done
 }
 
 case ${1:-} in
   install) install_release "${2:?Supply the store directory}" "${3:?Supply the new release directory}" ;;
-  verify) verify_release "${2:?Supply the release directory}" ;;
-  *) fail 'Supply install STORE RELEASE or verify RELEASE' ;;
+  verify) verify_release "${2:?Supply the release directory}" "${3:-}" ;;
+  *) fail 'Supply install STORE RELEASE or verify RELEASE [COMMIT]' ;;
 esac

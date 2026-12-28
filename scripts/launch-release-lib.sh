@@ -23,17 +23,14 @@ launch_pins() { # FILE
 }
 
 # Compiles the health and lag probes next to the JARs and writes release.env from the pin_ arrays.
-launch_release_files() { # DIR SOURCE
-  local dir=$1 service name root health lag
-  root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+launch_release_files() { # DIR SOURCE ROOT: ROOT holds the probe sources
+  local dir=$1 root=$3 service name
   javac --release 21 -d "$dir" "$root/config/launch/LaunchHealth.java"
   unzip -p "$dir/auth-service.jar" "BOOT-INF/lib/kafka-clients-*.jar" >"$dir/kafka-clients.tmp.jar"
   javac --release 17 -cp "$dir/kafka-clients.tmp.jar" -d "$dir" "$root/config/launch/LaunchLag.java"
   rm -f -- "$dir/kafka-clients.tmp.jar"
-  health=$(sha256sum <"$dir/LaunchHealth.class")
-  lag=$(sha256sum <"$dir/LaunchLag.class")
   {
-    printf 'LAUNCH_RELEASE_SOURCE=%s\nLAUNCH_HEALTH_SHA256=%s\nLAUNCH_LAG_SHA256=%s\n' "$2" "${health%% *}" "${lag%% *}"
+    printf 'LAUNCH_RELEASE_SOURCE=%s\n' "$2"
     for service in "${launch_services[@]}"; do
       name=${launch_names[$service]}
       printf 'LAUNCH_%s_REVISION=%s\nLAUNCH_%s_VERSION=%s\nLAUNCH_%s_SHA256=%s\n' "$name" "${pin_commit[$service]}" \
@@ -41,6 +38,6 @@ launch_release_files() { # DIR SOURCE
     done
   } >"$dir/release.env.tmp"
   # Readable by the container users, writable by nobody.
-  chmod 0444 "$dir"/*.jar "$dir/LaunchHealth.class" "$dir/LaunchLag.class" "$dir/release.env.tmp"
+  chmod 0444 "$dir/LaunchHealth.class" "$dir/LaunchLag.class" "$dir/release.env.tmp"
   mv -fT -- "$dir/release.env.tmp" "$dir/release.env"
 }

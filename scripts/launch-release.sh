@@ -14,5 +14,6 @@ for service in "${launch_services[@]}"; do
   digest=$(sha256sum <"$dir/$service.jar")
   pin_version[$service]=source-build pin_sha256[$service]=${digest%% *}
 done
-launch_release_files "$dir" source-build
+chmod 0444 "$dir"/*.jar
+launch_release_files "$dir" source-build "$root"
 cat "$dir/release.env"
