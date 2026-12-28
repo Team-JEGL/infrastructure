@@ -1144,9 +1144,12 @@ check_auth_routes() {
   head -c 9000 /dev/zero | tr '\0' a >"$work/large"
   auth_edge 413 nginx /login --data-binary @- <"$work/large"
   auth_edge 413 nginx /login --data-binary @- -H 'Transfer-Encoding: chunked' <"$work/large"
-  # The certificate of Auth must carry its name.
-  [[ $(edge_host=auth.ggyaal.com edge 8081 /login -H 'X-Test-Name: auth.ggyaal.com' -o /dev/null -w '%{http_code}') == 200 ]]
-  [[ $(edge_host=auth.ggyaal.com edge 8081 /login -H 'X-Test-Name: wrong.internal' -o /dev/null -w '%{http_code}') == 502 ]]
+  # The certificate of Auth must carry its name. The wrong name goes first, because nginx may keep a
+  # connection that it has verified and use it again.
+  for path in 'wrong.internal 502' 'auth.ggyaal.com 200'; do
+    status=$(edge_host=auth.ggyaal.com edge 8081 /login -H "X-Test-Name: ${path% *}" -o /dev/null -w '%{http_code}')
+    expect_status "${path#* }" "$status" "Auth expected as ${path% *}"
+  done
   step 'PASS only the login paths and methods are open, whatever the spelling or the headers'
 }
 limited() { # VISITOR COUNT ACCEPTED [CURL ARGS]: prints how many of COUNT requests got 429
