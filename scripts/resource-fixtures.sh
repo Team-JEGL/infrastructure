@@ -62,25 +62,25 @@ class SigningKey {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
     }
 
-    static void writeSmokeToken(PrivateKey key) throws Exception {
+    static void writeSmokeToken(PrivateKey key, String file, int user, String audiences, String scope)
+            throws Exception {
         var now = Instant.now().getEpochSecond();
         var header = """
             {"alg":"RS256","typ":"at+jwt","kid":"auth-service"}
             """;
         var claims = """
-            {"iss":"https://auth-service:8443","sub":"01900000-0000-7000-8000-000000000001",
+            {"iss":"https://auth-service:8443","sub":"01900000-0000-7000-8000-%012d",
              "sid":"01900000-0000-7000-8000-000000000002","jti":"01900000-0000-7000-8000-000000000003",
              "client_id":"web-bff","roles":["USER"],"amr":["pwd"],"auth_time":%d,"iat":%d,"exp":%d,
-             "aud":["challenge-service","reward-service","notification-service"],
-             "scope":"challenge.participation:write reward:read notification:read"}
-            """.formatted(now, now, now + 900);
+             "aud":[%s],"scope":"%s"}
+            """.formatted(user, now, now, now + 900, audiences, scope);
         var encoder = Base64.getUrlEncoder().withoutPadding();
         var input = encoder.encodeToString(header.getBytes(java.nio.charset.StandardCharsets.UTF_8))
             + "." + encoder.encodeToString(claims.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         var signature = Signature.getInstance("SHA256withRSA");
         signature.initSign(key);
         signature.update(input.getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-        Files.writeString(Path.of("smoke.token"), input + "." + encoder.encodeToString(signature.sign()));
+        Files.writeString(Path.of(file), input + "." + encoder.encodeToString(signature.sign()));
     }
 
     public static void main(String[] args) throws Exception {
@@ -101,7 +101,14 @@ class SigningKey {
                 : Path.of(service, "signing.jwk");
             Files.writeString(path, jwk);
             if (args[0].equals("smoke") && service.equals("auth-service")) {
-                writeSmokeToken(pair.getPrivate());
+                writeSmokeToken(pair.getPrivate(), "smoke.token", 1,
+                    "\"challenge-service\",\"reward-service\",\"notification-service\"",
+                    "challenge.participation:write reward:read notification:read");
+                // Separate profile tokens keep the smoke token above at its original scopes.
+                writeSmokeToken(pair.getPrivate(), "profile-writer.token", 4, "\"user-service\"",
+                    "user.profile:read user.profile:write");
+                writeSmokeToken(pair.getPrivate(), "profile-reader.token", 4, "\"user-service\"",
+                    "user.profile:read");
             }
         }
     }
@@ -134,7 +141,7 @@ if [[ $mode == mn56 ]]; then
   chmod 0755 oauth-client
   chmod 0644 oauth-client/{jwks,notification}.json
   client_jwks=http://oauth-client-jwks/jwks.json
-  client_user_scopes=openid,auth.session:manage,user.profile:read,challenge.participation:write,reward:read,notification:read
+  client_user_scopes=openid,auth.session:manage,user.profile:read,user.profile:write,challenge.participation:write,reward:read,notification:read
   notification_url=http://notification-service:8080
 fi
 for service in auth-service user-service challenge-service reward-service notification-service web-bff; do
@@ -237,7 +244,7 @@ notification.jwt.jwks=$issuer/oauth2/jwks
 PROPERTIES
 
 bff_scopes=openid,auth.session:manage
-if [[ $mode == mn56 ]]; then bff_scopes+=,user.profile:read; fi
+if [[ $mode == mn56 ]]; then bff_scopes+=,user.profile:read,user.profile:write; fi
 cat >web-bff/application.properties <<PROPERTIES
 spring.data.redis.host=redis
 spring.data.redis.password=$(cat data/redis.password)

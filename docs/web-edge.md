@@ -208,6 +208,27 @@ config/kafka/topic-contracts.json 기준이다. 아래 값은 등록 계획이�
 6. 장애 시 신규 가입 진입을 먼저 닫고 기존 링크 유효기간 동안 검증 경로와
    호환되는 버전을 유지한다. outbox와 Kafka 오프셋을 초기화하지 않는다.
 
+## 프로필 수정을 열기 전 확인할 사항
+
+PATCH /api/v1/me/profile은 Auth가 user.profile:write(aud=user-service)를 담아 발급한
+사용자 토큰이 필요하다. Auth 4ac214c, web-bff 9bcf750, user-service 1fa8a97 기준의
+설정 계획이며 운영 값을 바꾸거나 권한을 부여하지 않는다.
+
+1. 두 곳에 user.profile:read와 user.profile:write를 함께 등록한다.
+   - Auth의 web-bff 클라이언트 user-scopes
+     (AUTH_OAUTH_CLIENTS_<N>_USER_SCOPES, <N>은 web-bff의 순번)
+   - BFF의 BFF_SCOPES
+   기존 목록에 추가하고 다른 scope를 지우지 않는다. BFF_USER_SERVICE_BASE_URL도 확인한다.
+2. Auth에 먼저 반영하고 BFF를 나중에 반영한다. BFF가 등록되지 않은 scope를 요청하면
+   Auth가 invalid_scope로 거부해 모든 로그인이 실패한다. 되돌릴 때는 BFF가 먼저다.
+3. 이미 로그인한 세션은 토큰을 갱신해도 처음 승인된 scope만 받는다. 반영 뒤
+   다시 로그인해야 수정할 수 있다.
+4. service-scopes와 svc-* 클라이언트, 브라우저·Vite 환경에는 넣지 않는다. Auth는
+   이 scope를 사용자 위임으로만 정의한다. 별도 토큰 교환(RFC 8693) 정책은 없으며
+   코드 교환과 refresh가 위 user-scopes를 따른다.
+5. 합성 계정으로 본인 수정과 재조회 200, write가 없는 토큰의 403
+   AUTH_INSUFFICIENT_SCOPE, 다른 사용자의 프로필이 바뀌지 않음을 확인한다.
+
 ## 원본 장애 진단과 로그 관리
 
 기본 서버는 접근 로그를 끄고 두 서버 모두 오류 로그를 폐기한다. 오류 메시지에는

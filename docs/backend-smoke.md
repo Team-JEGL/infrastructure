@@ -16,6 +16,7 @@ bash scripts/backend-smoke.sh "$jars"
 | 인프라와 애플리케이션 | Kafka 토픽 목록, Kafka UI 헬스, PostgreSQL 쿼리, 인증된 Redis PING, Mailpit·SeaweedFS readiness, Auth OIDC discovery, Challenge 공개 목록, BFF 세션, User·Reward·Notification 보호 경로의 401 |
 | BFF → Auth | 익명 세션의 세션 쿠키와 CSRF 토큰, 임시 TLS 인증서로 검증한 OIDC discovery, 같은 authorization endpoint로 향하는 302와 PKCE S256 |
 | Challenge → Kafka → Reward 및 Notification | 참여·완료 API 성공, 같은 멱등 키 재호출 시 동일 완료 ID, 사용자 보상 요약의 경험치 7, 해당 챌린지의 읽지 않은 알림 1건 |
+| 프로필 수정 권한 | 본인 수정과 재조회 200, `user.profile:write`가 없는 토큰 403 `AUTH_INSUFFICIENT_SCOPE`, 다른 사용자 경로 403·본문의 다른 `userId` 400, 두 프로필 행 불변 |
 
 챌린지 게시 HTTP 경로가 고정된 소스에 없어 테스트 DB에 게시 상태의 샘플 한 건을 넣습니다. 사용자 토큰은 일회용 Auth 스모크 키로 서명하고, 소비 서비스는 Auth JWKS를 통해 서명을 검증합니다. 런타임 결과로 실행 명령, 이 저장소의 커밋, 서비스 커밋 목록, `Ready:`와 각 흐름의 성공 줄, 종료 코드를 보관하세요. 실패 시 프로젝트 상태와 실패 지점의 HTTP 상태 또는 시간 초과 메시지가 출력됩니다.
 
