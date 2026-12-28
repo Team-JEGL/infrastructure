@@ -26,6 +26,13 @@ services:
   redis:
     image: redis:8.12.2@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
     restart: unless-stopped
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        grep -Fxq 'user default off' /run/secrets/redis.acl || { echo 'Missing default user denial in Redis ACL' >&2; exit 1; }
+        exec docker-entrypoint.sh "$$@"
+      - launch-redis
     command: [redis-server, --appendonly, "yes", --port, "0", --tls-port, "6379",
               --tls-cert-file, /run/secrets/redis.crt, --tls-key-file, /run/secrets/redis.key,
               --tls-ca-cert-file, /run/secrets/ca.crt, --tls-auth-clients, "no",

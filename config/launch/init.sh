@@ -15,11 +15,14 @@ REVOKE CONNECT ON DATABASE postgres, template0, template1 FROM PUBLIC;
 SQL
 
 for service in auth user notification; do
-  PLATFORM_SERVICE_PASSWORD=$(cat "/run/secrets/$service.password") \
-    psql -X -v ON_ERROR_STOP=1 --username postgres --dbname postgres \
-      -v role="${service}_service" -v db="${service}_db" <<'SQL'
-\getenv password PLATFORM_SERVICE_PASSWORD
+  psql -X -v ON_ERROR_STOP=1 -v VERBOSITY=terse --username postgres --dbname postgres \
+    -v secret="/run/secrets/$service.password" -v role="${service}_service" -v db="${service}_db" <<'SQL'
+SET log_statement = 'none';
+SET log_min_error_statement = 'panic';
+SET log_min_duration_statement = -1;
+SELECT rtrim(pg_read_file(:'secret'), E'\n') AS password \gset
 CREATE ROLE :"role" LOGIN PASSWORD :'password';
+\unset password
 CREATE DATABASE :"db";
 REVOKE CONNECT ON DATABASE :"db" FROM PUBLIC;
 GRANT CONNECT ON DATABASE :"db" TO :"role";
