@@ -101,7 +101,7 @@ Nginx는 cloudflared와 같은 루프백을 쓰도록 배치한다. 일반 Docke
 
 IANA의 [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/),
 [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/) 특수 목적 주소 목록
-원문(2026-12-08 갱신본)을 2026-12-28에 확인했다. 기본은 거부이고 일반 유니캐스트만 허용한다.
+원문(IPv4 2026-12-08, IPv6 2025-10-09 갱신본)을 2026-12-28에 확인했다. 기본은 거부이고 일반 유니캐스트만 허용한다.
 
 - **IPv4**: 0.0.0.0부터 223.255.255.255까지 허용하고 목록의 대역을 모두 뺀다. 224.0.0.0/4
   멀티캐스트는 이 목록이 아니라 IANA IPv4 주소 공간 목록에 있으며 역시 거부한다.
