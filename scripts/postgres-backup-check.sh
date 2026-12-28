@@ -548,3 +548,8 @@ if (( failures > 0 )); then
   exit 1
 fi
 echo 'All PostgreSQL backup/restore offline checks passed.'
+
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  shellcheck scripts/postgres-offsite-check.sh
+  timeout 360 bash scripts/postgres-offsite-check.sh
+fi

@@ -1,0 +1,16 @@
+[Unit]
+Description=Verify encrypted PostgreSQL backup in object storage
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/infrastructure
+Environment=LAUNCH_SECRET_DIR=/etc/launch
+StateDirectory=postgres-offsite
+StateDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+TimeoutStartSec=2h
+ExecStart=/opt/offsite/bin/python scripts/postgres-offsite.py backup /etc/offsite/storage.json /etc/offsite/recipient /var/lib/postgres-offsite/last.json -f compose.launch-data.yaml
