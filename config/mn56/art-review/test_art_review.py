@@ -11,6 +11,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import signal
 import stat
 import struct
 import subprocess
@@ -1347,7 +1348,7 @@ class Flow(unittest.TestCase):
                 replace = os.replace
 
                 def fail_sheet_save(src, dst):
-                    if dst.name == "sheet.html":
+                    if dst.name == "sheet.html" and src.name == art_review.READY:
                         raise OSError(errno.ENOSPC, "simulated disk error")
                     return replace(src, dst)
                 with mock.patch.object(os, "replace", fail_sheet_save):
@@ -1458,6 +1459,198 @@ class Flow(unittest.TestCase):
                 else:
                     path.unlink()
 
+    def test_label_sigkill_boundaries(self):
+        self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+        person = self.out / "p01" / "person.json"
+        sheet = self.out / "sheet.html"
+        digest = self.result()["final_sha256"]
+        labels = {None: None, **{v: json.dumps(dict(final=v, final_sha256=digest), sort_keys=True).encode()
+                                for v in ("accept", "reject")}}
+
+        def disk_label():
+            return person.read_bytes() if person.exists() else None
+
+        def kill_after(action, op, nth):
+            # Kill after the actual syscall, bypassing exception handlers and finally blocks.
+            pid = os.fork()
+            if pid == 0:
+                signal.alarm(15)
+                original = getattr(os, op)
+                count = 0
+
+                def wrapped(*args, **kwargs):
+                    nonlocal count
+                    result = original(*args, **kwargs)
+                    if op != "unlink" or args[0].name in (art_review.JOURNAL, art_review.RESERVE,
+                                                          art_review.READY, "person.json"):
+                        count += 1
+                        if count == nth:
+                            os.kill(os.getpid(), signal.SIGKILL)
+                    return result
+
+                setattr(os, op, wrapped)
+                try:
+                    action()
+                finally:
+                    os._exit(91)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), -signal.SIGKILL)
+
+        def recover():
+            with hand_edit.folder_lock(self.out):
+                art_review.recover_label(self.out)
+                art_review.build_sheet(self.out)
+
+        for initial, target in ((None, "accept"), (None, "reject"), ("accept", "reject"), ("reject", "accept")):
+            previous, data = labels[initial], labels[target]
+            if previous:
+                person.write_bytes(previous)
+            else:
+                person.unlink(missing_ok=True)
+            old_page = art_review.validated_review(self.out)[0]
+            new_page = art_review.validated_review(self.out, {"p01": json.loads(data)})[0]
+
+            def commit():
+                with hand_edit.folder_lock(self.out):
+                    art_review.commit_label(self.out, person.parent, previous, data, new_page)
+
+            # For each syscall, first index at which the new verdict is committed.
+            for op, total, committed_at in (("replace", 6, 6), ("fsync", 13, 12), ("unlink", 2, 2)):
+                for nth in range(1, total + 1):
+                    with self.subTest(initial=initial, target=target, op=op, nth=nth):
+                        if previous:
+                            person.write_bytes(previous)
+                        else:
+                            person.unlink(missing_ok=True)
+                        sheet.write_bytes(old_page)
+                        kill_after(commit, op, nth)
+                        # Inspect disk before any recovery or validation command.
+                        committed = nth >= committed_at
+                        before = sheet.read_bytes()
+                        if committed:
+                            self.assertEqual(before, new_page)
+                            self.assertEqual(disk_label(), data)
+                        else:
+                            self.assertIn(before, (old_page, art_review.NEUTRAL))
+                            if disk_label() != previous:
+                                self.assertEqual(disk_label(), data)
+                                self.assertEqual(before, art_review.NEUTRAL)
+                                self.assertTrue(any((self.out / n).exists() for n in
+                                                    (art_review.JOURNAL, art_review.RESERVE)))
+                        recover()
+                        self.assertEqual(disk_label(), data if committed else previous)
+                        self.assertEqual(sheet.read_bytes(), new_page if committed else old_page)
+
+            # Interrupt recovery itself after the primary was removed, before publication.
+            for op, total in (("replace", 2 if previous else 1), ("fsync", 5 if previous else 4),
+                              ("unlink", 2 if previous else 3)):
+                for nth in range(1, total + 1):
+                    with self.subTest(initial=initial, target=target, recovery=op, nth=nth):
+                        if previous:
+                            person.write_bytes(previous)
+                        else:
+                            person.unlink(missing_ok=True)
+                        sheet.write_bytes(old_page)
+                        kill_after(commit, "unlink", 1)
+                        kill_after(lambda: art_review.recover_label(self.out), op, nth)
+                        self.assertEqual(sheet.read_bytes(), art_review.NEUTRAL)
+                        recover()
+                        self.assertEqual(disk_label(), previous)
+                        self.assertEqual(sheet.read_bytes(), old_page)
+
+    def test_label_double_eio_keeps_undo(self):
+        self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+        person = self.out / "p01" / "person.json"
+        sheet = self.out / "sheet.html"
+        journal, reserve = self.out / art_review.JOURNAL, self.out / art_review.RESERVE
+
+        def cli(command, *args):
+            with contextlib.redirect_stdout(io.StringIO()):
+                return art_review.main([command, "--out", str(self.out), *args])
+
+        for initial, target in ((None, "accept"), (None, "reject"), ("accept", "reject"), ("reject", "accept")):
+            with self.subTest(initial=initial, target=target):
+                person.unlink(missing_ok=True)
+                if initial:
+                    self.assertEqual(cli("label", "p01", "final=" + initial), 0)
+                previous = person.read_bytes() if initial else None
+                events = []
+                sync, replace = os.fsync, os.replace
+
+                def fail_sync(fd):
+                    if (not events and stat.S_ISDIR(os.fstat(fd).st_mode)
+                            and reserve.exists() and not journal.exists()):
+                        events.append("sync")
+                        raise OSError(errno.EIO, "directory sync after unlink")
+                    return sync(fd)
+
+                def fail_restore(src, dst):
+                    if src == reserve and dst == journal:
+                        events.append("restore")
+                        raise OSError(errno.EIO, "reserve restore")
+                    return replace(src, dst)
+
+                with mock.patch.object(os, "fsync", fail_sync), mock.patch.object(os, "replace", fail_restore):
+                    self.assertEqual(cli("label", "p01", "final=" + target), 1)
+                    self.assertEqual(events, ["sync", "restore"])
+                    self.assertFalse(person.exists())
+                    self.assertNotIn("사람 판정:", sheet.read_text())
+                    self.assertEqual(art_review.read_undo(reserve)[1], previous or b"")
+                    saved = reserve.read_bytes()
+                    self.assertEqual(cli("sheet"), 1)
+                    self.assertEqual(reserve.read_bytes(), saved)
+                for command, args, expected in (("score", [], 1), ("label", ["p01", "final=accept"], 1),
+                                                ("sheet", [], 0)):
+                    result = subprocess.run([sys.executable, "-B", str(HERE / "art_review.py"), command,
+                                             "--out", str(self.out), *args], capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, expected, result.stdout)
+                    if expected:
+                        self.assertEqual(reserve.read_bytes(), saved)
+                        self.assertNotIn("사람 판정:", sheet.read_text())
+                self.assertEqual(person.read_bytes() if person.exists() else None, previous)
+                self.assertEqual("사람 판정: 사용<" in sheet.read_text(), initial == "accept")
+                self.assertEqual("사람 판정: 사용 안 함<" in sheet.read_text(), initial == "reject")
+                self.assertFalse(reserve.exists())
+
+    def test_label_post_commit_sync_and_missing_ready(self):
+        self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+        person = self.out / "p01" / "person.json"
+        sheet = self.out / "sheet.html"
+        reserve = self.out / art_review.RESERVE
+        for code in (errno.ENOSPC, errno.EIO):
+            for nth in (12, 13):
+                with self.subTest(code=code, nth=nth), contextlib.redirect_stdout(io.StringIO()):
+                    sync, count = os.fsync, 0
+
+                    def fail_sync(fd):
+                        nonlocal count
+                        count += 1
+                        if count == nth:
+                            raise OSError(code, "post-publication")
+                        return sync(fd)
+
+                    args = ["label", "--out", str(self.out), "p01"]
+                    self.assertEqual(art_review.main(args + ["final=reject"]), 0)
+                    with mock.patch.object(os, "fsync", fail_sync), contextlib.redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(art_review.main(args + ["final=accept"]), 0)
+                    self.assertIn("label committed", err.getvalue())
+                    self.assertEqual(reserve.exists(), nth == 12)
+                    self.assertIn("사람 판정: 사용<", sheet.read_text())
+                    self.assertEqual(json.loads(person.read_bytes())["final"], "accept")
+                    self.assertEqual(art_review.main(["sheet", "--out", str(self.out)]), 0)
+                    self.assertIn("사람 판정: 사용<", sheet.read_text())
+                    self.assertFalse(reserve.exists())
+
+        # A missing staged page with no corresponding publication is ambiguous.
+        record = art_review.undo_record("p01", person.read_bytes(), sheet.read_bytes())
+        reserve.write_bytes(record)
+        sheet.write_bytes(art_review.NEUTRAL)
+        with contextlib.redirect_stdout(io.StringIO()):
+            for command in ("sheet", "score", "label"):
+                extra = ["p01", "final=accept"] if command == "label" else []
+                self.assertEqual(art_review.main([command, "--out", str(self.out), *extra]), 1)
+                self.assertEqual(reserve.read_bytes(), record)
+                self.assertNotIn("사람 판정:", sheet.read_text())
+
     def test_label_io_faults_and_restart(self):
         self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
         person = self.out / "p01" / "person.json"
@@ -1486,8 +1679,8 @@ class Flow(unittest.TestCase):
             previous = person.read_bytes() if initial else None
             value = "final=reject" if initial == "accept" else "final=accept"
             for code in (errno.ENOSPC, errno.EIO):
-                # person, page, spare, undo file, then directory syncs for undo, person, page, commit.
-                for op, count in (("write", 4), ("fsync", 8), ("replace", 3)):
+                # Through the commit rename. Later directory syncs cannot undo publication.
+                for op, count in (("write", 5), ("fsync", 11), ("replace", 6)):
                     for nth in range(1, count + 1):
                         with self.subTest(initial=initial, code=code, op=op, nth=nth):
                             with mock.patch.object(os, op, inject(getattr(os, op), nth, code)):
@@ -1504,7 +1697,7 @@ class Flow(unittest.TestCase):
                 replace, unlink = os.replace, os.unlink
 
                 def fail_replace(src, dst):
-                    if dst == page or (dst == person and src.read_bytes() == previous):
+                    if (dst == page and src.name == art_review.READY) or (dst == person and src.read_bytes() == previous):
                         raise OSError(code, "injected")
                     return replace(src, dst)
 

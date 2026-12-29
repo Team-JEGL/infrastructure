@@ -602,7 +602,7 @@ def result_entries(out):
     """[(result, folder)] for every picture folder in out. Validates directory name,
     containment inside out, regular files (no symlinks), and result['name'] == folder.name."""
     out_path = Path(out)
-    if present(out_path / JOURNAL):
+    if any(present(out_path / f) for f in (JOURNAL, RESERVE, READY)):
         raise Stop("unfinished label transaction: run sheet to recover")
     out_real = out_path.resolve(strict=True)
     entries = []
@@ -766,6 +766,10 @@ def cmd_label(args):
 
 
 JOURNAL = ".label-undo"
+RESERVE = ".label-reserve"
+READY = ".label-ready"
+NEUTRAL = """<!doctype html><html lang="ko"><meta charset="utf-8">
+<title>그림 검수 시트</title><p>판정 저장 중입니다. 중단되었다면 sheet 명령으로 복구해 주세요.</p></html>""".encode()
 
 
 def sync_directory(folder):
@@ -810,60 +814,114 @@ def save_atomic(path, data):
         publish(tmp, path)
 
 
-def undo_record(name, previous):
-    body = name.encode() + b"\n" + (previous or b"")
+def undo_record(name, previous, page):
+    header = name.encode() + b" " + hashlib.sha256(page).hexdigest().encode()
+    body = header + b"\n" + (previous or b"")
     return hashlib.sha256(body).digest() + body
 
 
-def recover_label(out):
-    journal = out / JOURNAL
-    if not present(journal):
-        return
-    record = read_regular(journal, JOURNAL, JSON_LIMIT + 128)
+def read_undo(path):
+    record = read_regular(path, path.name, JSON_LIMIT + 256)
     body = record[32:]
-    name, sep, previous = body.partition(b"\n")
+    header, sep, previous = body.partition(b"\n")
     if not sep or hashlib.sha256(body).digest() != record[:32]:
         raise Stop("damaged label recovery record")
-    path = picture_folder(out, name.decode("ascii")) / "person.json"
+    # Legacy undo records did not contain a page digest.
+    name, _, digest = header.decode("ascii").partition(" ")
+    if not NAME.fullmatch(name) or (digest and not is_sha256(digest)):
+        raise Stop("invalid label recovery record")
+    return name, previous, digest
+
+
+def finish_published(out):
+    reserve = out / RESERVE
+    if present(out / JOURNAL) or not present(reserve) or present(out / READY):
+        return False
+    # Missing READY alone cannot prove publication. Require the exact page
+    # that was staged for this transaction before retiring its last backup.
+    _, _, digest = read_undo(reserve)
+    fd = os.open(out / "sheet.html", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or hashlib.file_digest(stream, "sha256").hexdigest() != digest):
+            raise Stop("cannot verify label publication")
+    sync_directory(out)
+    reserve.unlink()
+    sync_directory(out)
+    return True
+
+
+def recover_label(out):
+    journal, reserve, ready = out / JOURNAL, out / RESERVE, out / READY
+    if not present(journal):
+        if not present(reserve):
+            if present(ready):
+                raise Stop("missing label recovery record")
+            return
+        if finish_published(out):
+            return
+        # Do not clean this fixed-name backup on a failed restore.
+        read_undo(reserve)
+        publish(reserve, journal)
+
+    name, previous, digest = read_undo(journal)
+    if present(reserve) and read_undo(reserve) != (name, previous, digest):
+        raise Stop("inconsistent label recovery records")
+    check_single_file(ready, READY)
+    path = picture_folder(out, name) / "person.json"
     check_single_file(path, "person.json")
-    # Idempotent even if interrupted after restoration but before journal removal.
+    # Also neutralize an interrupted transaction from the older writer.
+    if not digest:
+        save_atomic(out / "sheet.html", NEUTRAL)
     if previous:
         save_atomic(path, previous)
     else:
         path.unlink(missing_ok=True)
         sync_directory(path.parent)
+    # Keep the primary record until rollback and removal of both auxiliary
+    # files are durable. Repeating any prefix of recovery is safe.
+    reserve.unlink(missing_ok=True)
+    ready.unlink(missing_ok=True)
+    sync_directory(out)
     journal.unlink()
     sync_directory(out)
 
 
 def commit_label(out, folder, previous, data, page):
-    person, sheet_path, journal = folder / "person.json", out / "sheet.html", out / JOURNAL
-    record = undo_record(folder.name, previous)
-    # Reserve a second copy before publication. Re-arming after a failed
-    # directory sync must not depend on allocating or writing another file.
-    with (staged(person, data) as new_person, staged(sheet_path, page) as new_page,
-          staged(journal, record) as spare):
-        save_atomic(journal, record)
+    person, sheet_path = folder / "person.json", out / "sheet.html"
+    journal, reserve, ready = out / JOURNAL, out / RESERVE, out / READY
+    record = undo_record(folder.name, previous, page)
+    with staged(person, data) as new_person, staged(sheet_path, page) as new_page:
+        save_atomic(sheet_path, NEUTRAL)
         try:
+            save_atomic(journal, record)
+            publish(new_page, ready)
+            save_atomic(reserve, record)
             publish(new_person, person)
-            publish(new_page, sheet_path)
             journal.unlink()
             sync_directory(out)
+            # Commit point. READY disappears exactly when the verdict appears.
+            # Before this rename the fixed reserve is always sufficient to undo.
+            os.replace(ready, sheet_path)
         except Exception:
             try:
-                if not present(journal):
-                    # The unlink succeeded but its directory sync failed.
-                    publish(spare, journal)
                 recover_label(out)
             except Exception:
-                # If restoration itself failed, also take the attempted verdict
-                # out of circulation. Never move a restored prior verdict.
                 if (data != previous and present(person)
                         and read_regular(person, "person.json", JSON_LIMIT) == data):
                     os.replace(person, new_person)
                     sync_directory(folder)
                 raise
             raise
+        # Never report a rollback after publication. A remaining reserve
+        # blocks further labels until sheet finishes syncing the commit.
+        try:
+            sync_directory(out)
+            reserve.unlink()
+            sync_directory(out)
+        except OSError:
+            print("WARN label committed; run sheet to verify durability", file=sys.stderr)
 
 
 def label_locked(out, args):
@@ -946,6 +1004,12 @@ def invalidate_sheet(out, exc):
     import review_sheet
     reason = str(exc) if isinstance(exc, Stop) else type(exc).__name__
     sheet_path = Path(out) / "sheet.html"
+    # A command other than sheet may be the first after a crash. Retire
+    # verified publication evidence before replacing the page with an error.
+    try:
+        finish_published(Path(out))
+    except (OSError, Stop, ValueError):
+        pass  # Unverifiable reserve stays in place and blocks further approvals.
     try:
         save_atomic(sheet_path, review_sheet.render_error(reason).encode())
     except Exception:
