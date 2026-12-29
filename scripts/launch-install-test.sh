@@ -4,7 +4,8 @@
 set -Eeuo pipefail
 umask 022
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-work=$(mktemp -d)
+# Not in /tmp: every directory above the store has to be closed to other users.
+work=$(mktemp -d -- "$HOME/.launch-install-test.XXXXXXXX")
 server=
 trap '[[ -z $server ]] || kill "$server" 2>/dev/null || true; rm -rf -- "$work"' EXIT
 trap 'echo "Install test failed at line $LINENO: $BASH_COMMAND" >&2; [[ ! -s $work/out ]] || cat "$work/out" >&2' ERR
@@ -38,7 +39,9 @@ SHIM
 # The stack jobs in CI compile the real probes. Here the JARs hold no Kafka client.
 cat >"$work/bin/javac" <<'SHIM'
 #!/bin/bash
+all=" $* "
 while (($# > 1)); do [[ $1 != -d ]] || dir=$2; shift; done
+[[ $all == *' -proc:none '* ]] || { echo 'javac may run annotation processors' >&2; exit 90; }
 name=${1##*/}
 sha256sum <"$1" >"$dir/${name%.java}.class"
 SHIM
@@ -79,7 +82,7 @@ refuse() { # MESSAGE COMMAND...
 broken() { # MESSAGE
   refuse "$1" install "$work/store" "$work/failed"
   [[ ! -e $work/failed && ! -e $work/store/web-bff/v1.0.0 ]]
-  [[ -z $(find "$work" -maxdepth 2 \( -name '.incoming.*' -o -name '.launch-release.*' \)) ]]
+  [[ ! -e $work/store/.staging ]]
   if grep -F sig=temporary "$work/out"; then echo 'The signed address was printed' >&2; return 1; fi
 }
 fault() { # MODE FILE MESSAGE
@@ -203,15 +206,17 @@ git=(git -C "$work/repo" -c user.name=test -c user.email=test@example.test -c co
 old=$("${git[@]}" rev-parse HEAD)
 pin 1.1.0
 "${git[@]}" commit -qam 1.1.0
+refuse 'not part of origin/main' verify "$work/release-1" "$old" # Never fetched.
+"${git[@]}" update-ref refs/remotes/origin/main HEAD
+"${git[@]}" commit -q --allow-empty -m local
 run verify "$work/release-2"
 run verify "$work/release-1" "$old"
 grep -Fq 'web-bff v1.0.0' "$work/out"
 refuse 'SHA-256 differs from the pin' verify "$work/release-1"
 refuse 'SHA-256 differs from the pin' verify "$work/release-2" "$old"
 refuse 'full 40-character' verify "$work/release-1" HEAD~1
-# A commit that was never merged is no reference.
-stray=$("${git[@]}" commit-tree -m stray "$old^{tree}")
-refuse 'not part of the history' verify "$work/release-1" "$stray"
+# A commit that is not on main is no reference, also when it is checked out.
+refuse 'not part of origin/main' verify "$work/release-2" "$("${git[@]}" rev-parse HEAD)"
 damaged() { # MESSAGE COMMAND...: changes a copy of release-1, whose path is $copy
   local message=$1
   shift
@@ -258,8 +263,20 @@ for mode in 0777 0775 1777; do
   refuse "$work/open is writable by others" install "$work/open" "$work/failed"
   refuse "$work/open is writable by others" install "$work/store" "$work/open/failed"
 done
-chmod 0777 "$work/open"
+# Below a sticky directory, another account can add a link while the path is checked. The shim does that.
+mkdir "$work/target"
+cat >"$work/bin/stat" <<SHIM
+#!/bin/bash
+[[ "\${@: -1}" != "$work/open" ]] || ln -sfn "$work/target" "$work/open/store"
+exec $(command -v stat) "\$@"
+SHIM
+chmod +x "$work/bin/stat"
 refuse "$work/open is writable by others" install "$work/open/store" "$work/failed"
+rm "$work/bin/stat"
+[[ -L $work/open/store && -z $(ls -A "$work/target") ]]
+for path in relative "$work/../failed" "$work/./failed" "$work//failed" "$work/failed/" "$work/failed"$'\n/failed'; do
+  refuse 'supply a plain absolute path' install "$work/store" "$path"
+done
 ln -s "$work/store" "$work/store-link"
 refuse 'symbolic link in the path' install "$work/store-link" "$work/failed"
 ln -s "$work" "$work/parent-link"
@@ -276,15 +293,24 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
   sudo -n chown nobody "$work/foreign"
   refuse "$work/foreign belongs to another user" install "$work/foreign" "$work/failed"
   refuse "$work/foreign belongs to another user" install "$work/store" "$work/foreign/failed"
+  # Another file system: fail instead of copying.
+  mkdir "$work/mount"
+  sudo -n mount -t tmpfs -o "uid=$EUID,mode=0755" tmpfs "$work/mount"
+  refuse 'It must be on the file system of the store' install "$work/store" "$work/mount/failed"
+  [[ -z $(ls -A "$work/mount") && ! -e $work/store/.staging ]]
+  sudo -n umount "$work/mount"
   damaged 'web-bff.jar is a link or special file, belongs to another user' sudo -n chown nobody "$copy/web-bff.jar"
 else
-  echo 'Skipped outside CI: files of another user' >&2
+  echo 'Skipped outside CI: files of another user, another file system' >&2
 fi
 
-# The next installation removes what a killed one left, and leaves the content of the lock file alone.
-mkdir "$work/store/.incoming.killed" "$work/.launch-release.killed"
+# The next installation removes what a killed one left in its own directory, and nothing with a similar name.
+similar=("$work/.staging" "$work/.launch-release.other" "$work/store/.staging.other" "$work/store/.incoming.other")
+mkdir "$work/store/.staging" "${similar[@]}"
+for path in "$work/store/.staging" "${similar[@]}"; do echo keep >"$path/file"; done
 run install "$work/store" "$work/release-4"
-[[ ! -e $work/store/.incoming.killed && ! -e $work/.launch-release.killed && $(cat "$work/store/.lock") == keep ]]
+[[ ! -e $work/store/.staging && $(cat "$work/store/.lock") == keep ]]
+for path in "${similar[@]}"; do [[ $(cat "$path/file") == keep ]]; done
 
 # The documented commands, taken from the document and run in one shell: start 1.1.0, then return.
 block() { # HEADING: its first shell block

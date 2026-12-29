@@ -39,9 +39,10 @@ bash scripts/launch-install.sh install "$STORE" "$RELEASE"
 - `.sha256`, `release.json`, 실제 JAR이 모두 고정한 버전, 커밋, 해시와 같아야 저장한다.
 - 보관한 파일이 고정 값과 다르면 다시 받지 않고 실패한다. 디스크나 메모리 손상일 수 있으므로 원인을 확인한 뒤
   해당 `서비스/v버전` 디렉터리를 지우고 다시 실행한다.
+- `STORE`와 `RELEASE`는 `.`, `..`, 끝의 `/`가 없는 절대 경로로, 같은 파일 시스템에 둔다. 다르면 마지막 이동에서 실패한다.
 - `STORE`, `RELEASE`와 모든 상위 디렉터리는 root나 실행 계정의 소유여야 하고, 그룹과 다른 사용자가 쓸 수 없어야 한다.
-  경로와 내용에 심볼릭 링크가 있으면 거부한다. `/tmp`처럼 sticky 비트가 있는 디렉터리는 상위로만 허용한다. 설치와 검증은 같은 계정으로 실행한다.
-- 강제 종료로 남은 `STORE/.incoming.*`과 `RELEASE` 옆의 `.launch-release.*`는 다음 `install`이 잠금을 얻은 뒤 지운다.
+  경로와 내용에 심볼릭 링크가 있으면 거부한다. `/tmp` 아래는 쓸 수 없다. 설치와 검증은 같은 계정으로 실행한다.
+- 받는 중인 파일은 `STORE/.staging`에만 둔다. 강제 종료로 남으면 다음 `install`이 잠금을 얻은 뒤 이 디렉터리만 지운다.
   `verify`가 남긴 `/tmp/tmp.*`에는 링크와 작은 파일만 있으며 직접 지워도 된다.
 - JDK 21 이상, curl 8.4 이상, git, jq, unzip이 필요하다.
 
@@ -71,7 +72,7 @@ CI의 종단 시험은 같은 파일의 커밋을 소스에서 빌드해 쓴다(
 
    직접 계산한 해시, API의 `digest`, `release.json`의 `sha256`이 같고 `commit`이 태그한 커밋이어야 한다.
 3. **고정 PR.** 네 줄의 `unreleased`를 버전과 해시로 바꾼다. 커밋이 바뀌면 Kafka 계약을 다시 검토하고
-   `config/launch/kafka-acls.json`의 `sourceRevisions`도 바꾼다. 병합 전에 이 브랜치에서 임시 디렉터리로
+   `config/launch/kafka-acls.json`의 `sourceRevisions`도 바꾼다. 병합 전에 이 브랜치에서 홈 아래 시험용 디렉터리로
    `install`을 실행해 고정 값을 확인한다. CI는 게시된 파일을 받지 않는다.
 4. **설치.** 병합된 main에서 `install`을 실행하고, `OPS.env`의 `LAUNCH_RELEASE_DIR`을 새 `RELEASE`로 바꾼 뒤
    아래 기동 순서를 따른다.
@@ -93,8 +94,8 @@ bash scripts/launch-install.sh verify "$PREVIOUS" "$COMMIT" &&
   "${app[@]}" up -d --wait web-bff
 ```
 
-- `verify`의 기준은 설치 디렉터리가 아니라 `COMMIT`에 있는 `launch-revisions.tsv`와 점검 코드다. 이 커밋은 현재 체크아웃의
-  이력에 있어야 한다. `COMMIT`을 빼면 현재 체크아웃의 파일이 기준이다. JAR 해시, `release.env`, 점검 클래스를 모두 대조한다.
+- `verify`의 기준은 설치 디렉터리가 아니라 `COMMIT`에 있는 `launch-revisions.tsv`와 점검 코드다. 이 커밋은 마지막으로
+  받은 `origin/main`의 이력에 있어야 한다. `COMMIT`을 빼면 현재 체크아웃의 파일이 기준이다. JAR 해시, `release.env`, 점검 클래스를 모두 대조한다.
 - 점검 클래스는 다시 컴파일해 비교한다. 설치 뒤 JDK가 바뀌면 정상 디렉터리도 다르다고 나올 수 있다. 이때는 아래처럼 새로 설치한다.
 - `app` 배열은 선언할 때의 `RELEASE` 경로를 담으므로 반드시 위처럼 다시 선언한다.
 - `LAUNCH_RELEASE_DIR`을 셸에 export하지 않는다. 셸 값이 `OPS.env`보다 우선한다.

@@ -3,7 +3,7 @@
 #   launch-install.sh install STORE RELEASE  download what STORE lacks, then create the new directory RELEASE
 #   launch-install.sh verify RELEASE [COMMIT]  check an installed directory before using it (again)
 # `verify` compares RELEASE with the pins and probe sources of this checkout, or of COMMIT, which must
-# be part of the history of this checkout. It takes nothing that RELEASE says about itself as proof.
+# be part of origin/main as last fetched. It takes nothing that RELEASE says about itself as proof.
 # Nothing is built from source, and no token is used. STORE keeps verified files as SERVICE/vVERSION/.
 # Every command either completes or leaves STORE and RELEASE without unverified files.
 set -Eeuo pipefail
@@ -15,23 +15,22 @@ fail() { echo "launch-install: $*" >&2; exit 1; }
 staging=
 trap '[[ -z $staging ]] || rm -rf -- "$staging"' EXIT
 
-# Refuses a path that another account could change or redirect: links, other owners, and write access for
-# group or others. Only a parent may be writable when it is sticky, like /tmp.
+# Accepts only an absolute path whose existing directories all belong to root or this account, are not
+# links and are not writable by others. Nobody else can then change the path, so it is used as given.
 trusted() { # DIRECTORY, which may not exist yet
-  local target path info uid mode
-  target=$(realpath -ms -- "$1")
-  [[ $target == "$(realpath -m -- "$1")" ]] || fail "$1: symbolic link in the path"
-  path=$target
-  while true; do
-    if [[ -e $path ]]; then
-      [[ -d $path ]] || fail "$path is not a directory"
-      info=$(stat -c '%u %a' -- "$path")
-      uid=${info% *} mode=$((8#${info#* }))
-      ((uid == 0 || uid == EUID)) || fail "$path belongs to another user"
-      (((mode & 8#022) == 0)) || { [[ $path != "$target" ]] && ((mode & 8#1000)); } || fail "$path is writable by others"
-    fi
-    [[ $path != / ]] || break
-    path=$(dirname -- "$path")
+  local path='' part uid mode type info
+  local -a parts
+  [[ $1 == /* && $1 != *$'\n'* && $1/ != *//* && $1/ != */./* && $1/ != */../* ]] || fail "$1: supply a plain absolute path"
+  IFS=/ read -ra parts <<<"$1"
+  for part in "${parts[@]}"; do
+    path=${path%/}/$part
+    [[ -e $path || -L $path ]] || return 0
+    info=$(stat -c '%u %a %F' -- "$path")
+    read -r uid mode type <<<"$info"
+    [[ $type != 'symbolic link' ]] || fail "$path: symbolic link in the path"
+    [[ $type == directory ]] || fail "$path is not a directory"
+    ((uid == 0 || uid == EUID)) || fail "$path belongs to another user"
+    (((8#$mode & 8#022) == 0)) || fail "$path is writable by others"
   done
 }
 # The same for everything inside, where only plain files and directories belong.
@@ -39,6 +38,12 @@ trusted_tree() { # DIRECTORY
   local odd
   odd=$(find "$1" \( ! -type f ! -type d -o ! -uid 0 ! -uid "$EUID" -o -perm /022 \) -print -quit) || fail "Could not inspect $1"
   [[ -z $odd ]] || fail "$odd is a link or special file, belongs to another user or is writable by others"
+}
+
+# Unlike mv, rename never copies, so it is atomic or fails.
+move() { # FROM TO
+  python3 -I -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$1" "$2" ||
+    fail "Could not move the files to $2. It must be on the file system of the store."
 }
 
 # -q ignores curlrc files, which could add credentials or follow redirects.
@@ -79,28 +84,24 @@ check_jar() { # DIR SERVICE
 }
 
 install_release() { # STORE RELEASE
-  local store release parent service target
+  local store=$1 release=$2 service target
   local -a unreleased=()
   launch_pins "$root/scripts/launch-revisions.tsv"
   for service in "${launch_services[@]}"; do
     [[ ${pin_version[$service]} != unreleased ]] || unreleased+=("$service")
   done
   [[ ${#unreleased[@]} == 0 ]] || fail "No release is pinned for: ${unreleased[*]}. Nothing was installed."
-  trusted "$1"
-  trusted "$2"
-  store=$(realpath -m -- "$1") release=$(realpath -m -- "$2")
-  parent=$(dirname -- "$release")
-  [[ ! -e $release ]] || fail "$release already exists. Use a new directory for every release."
-  mkdir -p -- "$store" "$parent"
-  # Again, because another account could have created them in a sticky parent.
   trusted "$store"
-  trusted "$parent"
+  trusted "$release"
+  [[ ! -e $release ]] || fail "$release already exists. Use a new directory for every release."
+  mkdir -p -- "$store" "$(dirname -- "$release")"
   trusted_tree "$store"
-  # Appending never empties the file. The parent is locked too, because stores can share it.
-  exec 9>>"$store/.lock" 8<"$parent"
-  { flock -n 9 && flock -n 8; } || fail 'Another installation is running'
-  # Left by a killed command. The locks show that none is running.
-  rm -rf -- "$store"/.incoming.* "$parent"/.launch-release.*
+  # Appending never empties the file.
+  exec 9>>"$store/.lock"
+  flock -n 9 || fail 'Another installation is running'
+  # The only place for unfinished files. The lock shows that no other command uses what is left there.
+  staging=$store/.staging
+  rm -rf -- "$staging"
 
   for service in "${launch_services[@]}"; do
     target=$store/$service/v${pin_version[$service]}
@@ -111,46 +112,41 @@ install_release() { # STORE RELEASE
       echo "$service v${pin_version[$service]}: already stored, verified"
       continue
     fi
-    staging=$(mktemp -d -- "$store/.incoming.XXXXXXXX")
+    mkdir -- "$staging"
     fetch "$service" "$service.release.json" 4096 30
     fetch "$service" "$service.jar.sha256" 4096 30
     check_metadata "$staging" "$service"
     fetch "$service" "$service.jar" 268435456 900
     check_jar "$staging" "$service"
     chmod 0444 "$staging"/*
-    chmod 0755 "$staging"
     mkdir -p -- "$store/$service"
     sync -f "$staging"
-    mv -T -- "$staging" "$target"
-    staging=
+    move "$staging" "$target"
     echo "$service v${pin_version[$service]}: downloaded, verified"
   done
 
-  staging=$(mktemp -d -- "$parent/.launch-release.XXXXXXXX")
+  mkdir -- "$staging"
   for service in "${launch_services[@]}"; do
     cp -- "$store/$service/v${pin_version[$service]}/$service.jar" "$staging/"
     check_jar "$staging" "$service"
   done
   chmod 0444 "$staging"/*.jar
   launch_release_files "$staging" github-release "$root"
-  chmod 0755 "$staging"
   sync -f "$staging"
-  mv -T -- "$staging" "$release"
-  staging=
+  move "$staging" "$release"
   echo "Installed $release"
 }
 
 verify_release() { # RELEASE [COMMIT]
-  local release source=$root service
+  local release=$1 source=$root service
   local -a files=(scripts/launch-revisions.tsv config/launch/LaunchHealth.java config/launch/LaunchLag.java)
-  trusted "$1"
-  release=$(realpath -e -- "$1")
+  trusted "$release"
   trusted_tree "$release"
   staging=$(mktemp -d)
   mkdir "$staging/source" "$staging/expected"
   if [[ -n ${2:-} ]]; then
     [[ $2 =~ ^[0-9a-f]{40}$ ]] || fail 'Supply the full 40-character commit SHA'
-    git -C "$root" merge-base --is-ancestor "$2" HEAD || fail "$2 is not part of the history of this checkout"
+    git -C "$root" merge-base --is-ancestor "$2" refs/remotes/origin/main || fail "$2 is not part of origin/main as last fetched"
     source=$staging/source
     git -C "$root" archive "$2" -- "${files[@]}" | tar -x -C "$source"
   fi

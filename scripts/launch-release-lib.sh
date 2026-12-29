@@ -25,9 +25,9 @@ launch_pins() { # FILE
 # Compiles the health and lag probes next to the JARs and writes release.env from the pin_ arrays.
 launch_release_files() { # DIR SOURCE ROOT: ROOT holds the probe sources
   local dir=$1 root=$3 service name
-  javac --release 21 -d "$dir" "$root/config/launch/LaunchHealth.java"
+  javac -proc:none --release 21 -d "$dir" "$root/config/launch/LaunchHealth.java"
   unzip -p "$dir/auth-service.jar" "BOOT-INF/lib/kafka-clients-*.jar" >"$dir/kafka-clients.tmp.jar"
-  javac --release 17 -cp "$dir/kafka-clients.tmp.jar" -d "$dir" "$root/config/launch/LaunchLag.java"
+  javac -proc:none --release 17 -cp "$dir/kafka-clients.tmp.jar" -d "$dir" "$root/config/launch/LaunchLag.java"
   rm -f -- "$dir/kafka-clients.tmp.jar"
   {
     printf 'LAUNCH_RELEASE_SOURCE=%s\n' "$2"
