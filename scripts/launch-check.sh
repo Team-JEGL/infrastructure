@@ -14,6 +14,7 @@ static_check() {
   bash scripts/launch-monitor-test.sh
   python3 scripts/launch-jwks-test.py
   bash scripts/launch-web-test.sh
+  node scripts/launch-signup-browser-test.mjs
   bash scripts/launch-install-test.sh
   bash scripts/launch-edge-mock.sh
   systemd-analyze verify docs/systemd/launch-edge-recover.{service,timer}

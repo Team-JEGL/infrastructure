@@ -6,63 +6,153 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const { EDGE_ADDRESS, MAIL_ADDRESS, MAIL_CA, ACCOUNT_EMAIL, PASSWORD_FILE, TOKEN_FILE } = process.env;
-const { chromium } = await import(pathToFileURL(resolve(process.argv[2], 'index.mjs')).href);
-const password = readFileSync(PASSWORD_FILE, 'utf8');
 const site = 'https://ggyaal.com';
 const bio = 'edited in the browser';
 
-function check(condition, message) {
-  if (!condition) throw new Error(message);
+const ALLOWED_STEPS = new Set([
+  'init',
+  'launch',
+  'register',
+  'mail',
+  'verify',
+  'login',
+  'profile',
+  'logout',
+  'close',
+]);
+
+const ALLOWED_ERROR_CODES = new Set([
+  'INVALID_CONFIG',
+  'DRIVER_LOAD_FAILED',
+  'PASSWORD_READ_FAILED',
+  'BROWSER_LAUNCH_FAILED',
+  'BROWSER_CLOSE_FAILED',
+  'MAIL_CA_READ_FAILED',
+  'MAIL_RECEIVER_TIMEOUT',
+  'MAIL_RECEIVER_REQUEST_FAILED',
+  'MAIL_RECEIVER_HTTP_ERROR',
+  'MAIL_RECEIVER_INVALID_RESPONSE',
+  'MULTIPLE_VERIFICATION_MAILS',
+  'VERIFICATION_LINK_MISSING',
+  'VERIFICATION_MAIL_TIMEOUT',
+  'TOKEN_WRITE_FAILED',
+  'TOKEN_STAYS_IN_URL',
+  'SESSION_STILL_AUTHENTICATED',
+  'TIMEOUT',
+  'STEP_FAILED',
+]);
+
+class SafeFailure extends Error {
+  constructor(code) {
+    super(code);
+    this.safeCode = code;
+  }
+}
+
+function safeErrorCode(error) {
+  try {
+    if (error instanceof SafeFailure && ALLOWED_ERROR_CODES.has(error.safeCode)) {
+      return error.safeCode;
+    }
+    if (error && typeof error === 'object' && error.name === 'TimeoutError') {
+      return 'TIMEOUT';
+    }
+  } catch {
+    return 'STEP_FAILED';
+  }
+  return 'STEP_FAILED';
+}
+
+function check(condition, code) {
+  if (!condition) throw new SafeFailure(code);
 }
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
+let step = 'init';
+let failed = false;
+
+function reportFailure(failedStep, error) {
+  if (failed) return;
+  failed = true;
+  const safeStep = ALLOWED_STEPS.has(failedStep) ? failedStep : 'unknown';
+  const safeCode = safeErrorCode(error);
+  // Never print page bodies, URLs, or raw exception messages/stacks in public run logs.
+  console.error(`signup-browser failed: step=${safeStep} code=${safeCode}`);
+  process.exitCode = 1;
+}
+
+process.on('unhandledRejection', (reason) => {
+  reportFailure(step, reason);
+});
+process.on('uncaughtException', (error) => {
+  reportFailure(step, error);
+  process.exit(1);
+});
+
 function mails() {
+  let ca;
+  try {
+    ca = readFileSync(MAIL_CA);
+  } catch {
+    return Promise.reject(new SafeFailure('MAIL_CA_READ_FAILED'));
+  }
   return new Promise((done, fail) => {
     const options = {
       host: MAIL_ADDRESS,
       servername: 'api.resend.com',
       path: '/emails',
-      ca: readFileSync(MAIL_CA),
+      ca,
       timeout: 10_000,
     };
     get(options, async (response) => {
       try {
+        if (response.statusCode !== undefined && (response.statusCode < 200 || response.statusCode >= 300)) {
+          response.resume();
+          fail(new SafeFailure('MAIL_RECEIVER_HTTP_ERROR'));
+          return;
+        }
         let body = '';
         for await (const part of response) body += part;
-        done(JSON.parse(body));
-      } catch (error) {
-        fail(error);
+        const parsed = JSON.parse(body);
+        if (!Array.isArray(parsed)) {
+          fail(new SafeFailure('MAIL_RECEIVER_INVALID_RESPONSE'));
+          return;
+        }
+        done(parsed);
+      } catch {
+        fail(new SafeFailure('MAIL_RECEIVER_INVALID_RESPONSE'));
       }
     })
       .on('timeout', function () {
-        this.destroy(new Error('the mail receiver did not answer'));
+        this.destroy(new SafeFailure('MAIL_RECEIVER_TIMEOUT'));
       })
-      .on('error', fail);
+      .on('error', (error) => {
+        fail(error instanceof SafeFailure ? error : new SafeFailure('MAIL_RECEIVER_REQUEST_FAILED'));
+      });
   });
 }
+
 async function receivedLink() {
   for (let attempt = 0; attempt < 60; attempt += 1) {
-    const mine = (await mails()).filter(({ to }) => to.includes(ACCOUNT_EMAIL));
-    check(mine.length <= 1, 'more than one verification mail');
+    const mine = (await mails()).filter((item) => {
+      const to = item?.to;
+      return (Array.isArray(to) || typeof to === 'string') && to.includes(ACCOUNT_EMAIL);
+    });
+    check(mine.length <= 1, 'MULTIPLE_VERIFICATION_MAILS');
     if (mine.length === 1) {
-      const link = mine[0].text.match(/https:\/\/ggyaal\.com\/verify\?token=([A-Za-z0-9_-]+)/);
-      check(link, 'the mail has no verification link');
+      const text = typeof mine[0]?.text === 'string' ? mine[0].text : '';
+      const link = text.match(/https:\/\/ggyaal\.com\/verify\?token=([A-Za-z0-9_-]+)/);
+      check(link, 'VERIFICATION_LINK_MISSING');
       return { url: link[0], token: link[1] };
     }
     await pause(1_000);
   }
-  throw new Error('no verification mail');
+  throw new SafeFailure('VERIFICATION_MAIL_TIMEOUT');
 }
 
-const browser = await chromium.launch({
-  channel: 'chrome',
-  // Both names lead to the test edge. No other name resolves, so nothing leaves this machine.
-  args: [
-    `--host-resolver-rules=MAP ggyaal.com ${EDGE_ADDRESS}, MAP auth.ggyaal.com ${EDGE_ADDRESS}, MAP * ~NOTFOUND`,
-  ],
-});
-console.log(`Chrome ${browser.version()}`);
+let browser;
 let page;
+
 async function open() {
   // The certificate stands in for that of Cloudflare, which this check does not cover.
   const context = await browser.newContext({ ignoreHTTPSErrors: true, locale: 'ko-KR' });
@@ -73,6 +163,52 @@ const button = (name, scope = page) => scope.getByRole('button', { name, exact: 
 const heading = (name) => page.getByRole('heading', { name, exact: true });
 
 try {
+  step = 'init';
+  const driverArg = process.argv[2];
+  if (
+    !driverArg ||
+    !EDGE_ADDRESS ||
+    !MAIL_ADDRESS ||
+    !MAIL_CA ||
+    !ACCOUNT_EMAIL ||
+    !PASSWORD_FILE ||
+    !TOKEN_FILE
+  ) {
+    throw new SafeFailure('INVALID_CONFIG');
+  }
+
+  let chromium;
+  try {
+    ({ chromium } = await import(pathToFileURL(resolve(driverArg, 'index.mjs')).href));
+    if (!chromium || typeof chromium.launch !== 'function') {
+      throw new SafeFailure('DRIVER_LOAD_FAILED');
+    }
+  } catch {
+    throw new SafeFailure('DRIVER_LOAD_FAILED');
+  }
+
+  let password;
+  try {
+    password = readFileSync(PASSWORD_FILE, 'utf8');
+  } catch {
+    throw new SafeFailure('PASSWORD_READ_FAILED');
+  }
+
+  step = 'launch';
+  try {
+    browser = await chromium.launch({
+      channel: 'chrome',
+      // Both names lead to the test edge. No other name resolves, so nothing leaves this machine.
+      args: [
+        `--host-resolver-rules=MAP ggyaal.com ${EDGE_ADDRESS}, MAP auth.ggyaal.com ${EDGE_ADDRESS}, MAP * ~NOTFOUND`,
+      ],
+    });
+  } catch (error) {
+    throw error?.name === 'TimeoutError' ? error : new SafeFailure('BROWSER_LAUNCH_FAILED');
+  }
+  console.log(`Chrome ${browser.version()}`);
+
+  step = 'register';
   await open();
   await page.goto(`${site}/signup`);
   await page.getByLabel('이메일', { exact: true }).fill(ACCOUNT_EMAIL);
@@ -82,19 +218,27 @@ try {
   await heading('메일함을 확인해 주세요').waitFor();
   console.log('registered');
 
+  step = 'mail';
   const { url, token } = await receivedLink();
-  writeFileSync(TOKEN_FILE, `${token}\n`);
+  try {
+    writeFileSync(TOKEN_FILE, `${token}\n`);
+  } catch {
+    throw new SafeFailure('TOKEN_WRITE_FAILED');
+  }
+
+  step = 'verify';
   // Another browser opens the link, as a mail application may do.
   await page.context().close();
   await open();
   await page.goto(url);
   const verify = button('이메일 인증하기');
   await verify.waitFor();
-  check(page.url() === `${site}/verify`, 'the token stays in the address');
+  check(page.url() === `${site}/verify`, 'TOKEN_STAYS_IN_URL');
   await verify.click();
   await heading('이메일을 인증했습니다').waitFor();
   console.log('verified');
 
+  step = 'login';
   await page.getByRole('main').getByRole('link', { name: '로그인', exact: true }).click();
   await page.waitForURL('https://auth.ggyaal.com/login');
   await page.locator('input[name=username]').fill(ACCOUNT_EMAIL);
@@ -104,6 +248,7 @@ try {
   await button('계정 메뉴').waitFor();
   console.log('logged in');
 
+  step = 'profile';
   // The profile arrives through Kafka, so the page may first say that it is not ready.
   await page.goto(`${site}/me`);
   const edit = button('프로필 편집');
@@ -122,22 +267,27 @@ try {
   await page.getByText(bio, { exact: true }).waitFor();
   console.log('profile edited');
 
+  step = 'logout';
   await button('계정 메뉴').click();
   await button('로그아웃').click();
   await page.getByText('로그아웃했습니다.').waitFor();
   const session = await page.evaluate(async () => (await fetch('/api/v1/session')).json());
-  check(session.authenticated === false, 'the session is still authenticated');
+  check(session.authenticated === false, 'SESSION_STILL_AUTHENTICATED');
   // The login at Auth has ended too: it asks for the password again.
   await page.goto(`${site}/api/v1/auth/login?returnTo=%2F`);
   await page.waitForURL('https://auth.ggyaal.com/login');
   await page.locator('input[name=password]').waitFor();
   console.log('logged out');
 } catch (error) {
-  // Neither the query nor the token belongs in the output of a public run.
-  const text = await page?.locator('body').innerText().catch(() => '');
-  console.error(`At ${page?.url().split('?')[0]}: ${String(text).slice(0, 400)}`);
-  console.error(String(error?.message ?? error).split('\n')[0].replace(/token=[^&\s"]+/g, 'token=…'));
-  process.exitCode = 1;
+  reportFailure(step, error);
 } finally {
-  await browser.close();
+  if (browser) {
+    try {
+      await browser.close();
+    } catch {
+      if (!failed) {
+        reportFailure('close', new SafeFailure('BROWSER_CLOSE_FAILED'));
+      }
+    }
+  }
 }
