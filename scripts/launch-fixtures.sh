@@ -26,7 +26,7 @@ issue web-bff web-bff.internal
 issue client-jwks client-jwks.internal
 issue mail api.resend.com
 issue wrong wrong.internal
-# Client certificates for web-bff come from their own CA. `rogue` has the same name from another CA.
+# Client certificates for web-bff and Auth come from their own CA. `rogue` has the same name from another CA.
 for name in bff-client-ca rogue-ca; do
   openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$name" -keyout "$name.key" -out "$name.crt" 2>/dev/null
 done
@@ -37,7 +37,7 @@ client() { # FILE CA NAME
 }
 client edge-client bff-client-ca nginx
 client rogue rogue-ca nginx
-for name in auth-client web-bff-probe; do
+for name in auth-client web-bff-probe user-client notification-client; do
   client "$name" bff-client-ca "$name"
   openssl pkcs12 -export -inkey "$name.key" -in "$name.crt" -passout pass:changeit -out "$name.p12"
 done

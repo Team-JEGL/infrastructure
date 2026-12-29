@@ -178,7 +178,7 @@ bash scripts/launch-kafka.sh "$("${kafka[@]}" ps -q kafka)" "$ADMIN_CONFIG"   # 
 |PostgreSQL|postgres|Auth, User, 알림|
 |Redis|redis|web-bff|
 |Kafka|kafka|Auth, User, 알림|
-|Auth|auth.ggyaal.com|web-bff, User, 알림|
+|Auth|auth.ggyaal.com|nginx, web-bff, User, 알림, Auth 자신. 클라이언트 인증서 필요|
 |User|user-service.internal|web-bff|
 |알림|notification-service.internal|Auth|
 |web-bff|web-bff.internal|nginx, Auth (백채널 로그아웃). 클라이언트 인증서 필요|
@@ -210,6 +210,7 @@ TLS 종료와 인증서 검증은 알림에서 수행한다. 외부망은 중계
 |user-bff|User, BFF|
 |relay-link|알림, mail-relay|
 |edge-bff|BFF, nginx|
+|edge-auth|Auth, nginx|
 
 공유 데이터망의 앱끼리도 TCP 접근이 가능하다. DB 계정과 Kafka ACL로 권한을 구분한다.
 
@@ -248,7 +249,7 @@ TLS 종료와 인증서 검증은 알림에서 수행한다. 외부망은 중계
 |tls|서버마다 이름이 틀린 인증서를 거부하고 인증서만 바꾸면 동작|
 |jwks|User와 알림의 공개 키 캐시를 비우고 같은 토큰으로 정상·이름 오류·복구 확인|
 |restart|컨테이너 재생성과 순서 없는 동시 시작 뒤의 동작|
-|edge|nginx 격리, mTLS, 접속자 주소, 정적 릴리스. [외부 접속 구성](launch-edge.md) 참고|
+|edge|nginx 격리, mTLS, 접속자 주소, 로그인, 정적 릴리스. [외부 접속 구성](launch-edge.md) 참고|
 
 실제 메일 발송, DNS, 운영 PC의 성능, 백업은 이 시험의 범위가 아니다.
 
