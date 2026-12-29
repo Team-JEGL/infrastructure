@@ -107,7 +107,7 @@ done
 # The client certificate that nginx presents to the BFF.
 openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=edge-client \
   -keyout "$fixtures/mock/client.key" -out "$fixtures/mock/client.pem" 2>/dev/null
-timeout 45 docker run --rm -i --pull never --network none \
+timeout 90 docker run --rm -i --pull never --network none \
   -v "$fixtures/mock:/mock:ro" \
   -v "$PWD/config/web/ggyaal.conf:/edge.conf:ro" --entrypoint sh "$image" -eu <<'SH'
 mkdir -p /srv/web/previous/assets /srv/web/candidate
@@ -158,7 +158,7 @@ http {
             add_header Set-Cookie "sid=fake; Path=/; Secure; HttpOnly; SameSite=Lax";
             return 302 "https://issuer.invalid/login?state=fake";
         }
-        location ~ ^/api/v1/(me/profile|auth/logout)$ {
+        location ~ ^/api/v1/(me/profile|auth/logout|registrations|email-verifications)$ {
             if ($request_method = GET) { return 200 "$request_uri"; }
             # Record the received precondition without applying it to the echo fixture.
             proxy_set_header X-Original-Match $http_if_match;
@@ -171,7 +171,7 @@ http {
     server {
         listen 127.0.0.1:29082;
         access_log off;
-        return 200 "$request_method $request_uri $http_content_type $http_origin $http_sec_fetch_site $http_x_csrf_token $http_cookie $http_x_original_match $http_x_test_body";
+        return 200 "$request_method $request_uri $http_content_type $http_origin $http_sec_fetch_site $http_x_csrf_token $http_cookie $http_x_original_match $http_x_test_body [$http_idempotency_key$http_authorization$http_x_other]";
     }
 }
 NGINX
@@ -312,7 +312,7 @@ security_headers
 grep -Eq '^200 200 [0-9]+[.][0-9]+ [0-9]+[.][0-9]+ GET api ok$' /var/log/nginx/web-edge.log
 grep -Eq '^200 - - [0-9]+[.][0-9]+ GET asset ok$' /var/log/nginx/web-edge.log
 check_log_fields() {
-    awk 'NF != 7 || $6 !~ /^(page|asset|api|verification)$/ ||
+    awk 'NF != 7 || $6 !~ /^(page|asset|api|verification|registration|email-verification)$/ ||
         $7 !~ /^(ok|proto|ray|peer|missing|multiple|invalid|nonpublic)$/ {exit 1}' /var/log/nginx/web-edge.log
 }
 check_log_fields
@@ -411,14 +411,151 @@ done
 echo 'Client address forwarding and spoof rejection OK'
 [ "$(probe /api/v1/me/profile)" = 200 ]
 [ "$(cat /tmp/body)" = /api/v1/me/profile ]
+signup_key=01900000-0000-7000-8000-0123456789ab
 write_probe() {
     [ "$(probe "$1" -X "$2" -H "Content-Type: $3" -H 'Origin: https://ggyaal.com' \
         -H 'Sec-Fetch-Site: same-origin' -H 'X-CSRF-Token: fake' -H 'Cookie: sid=fake' \
-        -H 'If-Match: "v1"' --data-binary "$4")" = 200 ]
-    [ "$(cat /tmp/body)" = "$2 $1 $3 https://ggyaal.com same-origin fake sid=fake \"v1\" $4" ]
+        -H 'If-Match: "v1"' -H "Idempotency-Key: $signup_key" -H 'Authorization: Bearer fake' -H 'X-Other: fake' \
+        --data-binary "$4")" = 200 ]
+    # The key belongs to a registration only. Every other header of the request is dropped.
+    [ "$(cat /tmp/body)" = "$2 $1 $3 https://ggyaal.com same-origin fake sid=fake \"v1\" $4 [${5:-}]" ]
 }
 write_probe /api/v1/auth/logout POST application/x-www-form-urlencoded 'confirm=true'
 write_probe /api/v1/me/profile PATCH application/merge-patch+json '{"name":"test"}'
+
+# Sign-up. The marker files are those of scripts/launch-web.sh signup.
+registrations=/api/v1/registrations
+verifications=/api/v1/email-verifications
+signup() { # EXPECTED ROUTE [CURL ARGS]
+    want=$1
+    signup_route=$2
+    shift 2
+    got=$(probe "$signup_route" -X POST -H 'Content-Type: application/json' --data-binary "{\"token\":\"$marker\"}" "$@")
+    [ "$got" = "$want" ] || { echo "Sign-up $signup_route: HTTP $got, expected $want"; exit 1; }
+}
+no_upstream() { # Nothing since the last call reached the BFF, and no log holds the token.
+    [ ! -s /tmp/requests ] || { echo 'A refused sign-up request reached the BFF'; exit 1; }
+    check_privacy
+}
+open_signup() { touch "/srv/web/.$1-open"; }
+: >/tmp/requests
+signup 404 $registrations -H "Idempotency-Key: $signup_key"
+logged '^404 - - [0-9.]+ POST registration ok$'
+signup 404 $verifications
+logged '^404 - - [0-9.]+ POST email-verification ok$'
+# A link is not a marker.
+ln -s /srv/web/current/.edge-ready /srv/web/.email-verification-open
+signup 404 $verifications
+rm /srv/web/.email-verification-open
+no_upstream
+
+open_signup email-verification
+signup 404 $registrations -H "Idempotency-Key: $signup_key"
+no_upstream
+write_probe $verifications POST application/json '{"token":"fake"}'
+logged '^200 200 [0-9.]+ [0-9.]+ POST email-verification ok$'
+open_signup registration
+write_probe $registrations POST application/json '{"email":"fake"}' "$signup_key"
+logged '^200 200 [0-9.]+ [0-9.]+ POST registration ok$'
+: >/tmp/requests
+
+for method in GET HEAD PUT PATCH DELETE OPTIONS; do
+    for signup_route in $registrations $verifications; do
+        if [ $method = HEAD ]; then set -- --head; else set -- -X $method; fi
+        [ "$(probe $signup_route -H "Idempotency-Key: $signup_key" "$@")" = 404 ] || { echo "$method $signup_route is open"; exit 1; }
+    done
+done
+for bad in $registrations/ $verifications/ $registrations/x $registrations-extra $verifications-extra /api/v1/registration \
+    /api/v1/email-verification /API/v1/registrations /api/v1/Registrations /api/v1/EMAIL-VERIFICATIONS /api/registrations \
+    /api/v2/registrations /registrations/api/v1/registrations /api/v1/accounts "$registrations?" "$registrations?a=b" \
+    "$verifications?token=$marker"; do
+    case $bad in
+        # Outside /api this is a page, and a POST to a file is refused.
+        /registrations/*) signup 405 "$bad" -H "Idempotency-Key: $signup_key" ;;
+        *) signup 404 "$bad" -H "Idempotency-Key: $signup_key" ;;
+    esac
+done
+for bad in /api/v1//registrations /api/v1/./registrations /x/../api/v1/registrations /api/v1/%72egistrations \
+    /api/v1/registrations%2f /api/v1/registrations%00 '/api/v1/registrations;x' /api/v1/email%2dverifications; do
+    signup 400 "$bad" -H "Idempotency-Key: $signup_key"
+done
+no_upstream
+
+# nginx refuses these before they count towards the limit.
+signup 400 $registrations
+signup 400 $registrations -H 'Idempotency-Key;'
+signup 400 $registrations -H "Idempotency_Key: $signup_key"
+for bad in x "$signup_key,$signup_key" "$signup_key-" "x$signup_key" "$(printf '%04000d' 0)" \
+    01900000-0000-7000-8000-0123456789AB 01900000-0000-4000-8000-0123456789ab 01900000-0000-7000-c000-0123456789ab \
+    01900000000070008000000000000000 '{01900000-0000-7000-8000-0123456789ab}'; do
+    signup 400 $registrations -H "Idempotency-Key: $bad"
+done
+signup 400 $registrations -H "Idempotency-Key: $signup_key" -H "Idempotency-Key: $signup_key"
+signup 400 $registrations -H "Idempotency-Key: $signup_key" -H 'idempotency-key: 01900000-0000-7000-8000-0123456789ac'
+signup 400 $registrations -H "Idempotency-Key: $signup_key" -H 'IDEMPOTENCY-KEY;'
+client_ip='' signup 403 $registrations -H "Idempotency-Key: $signup_key"
+client_ip='' signup 403 $verifications
+no_upstream
+head -c 8193 /dev/zero | tr '\0' a >/tmp/large
+for signup_route in $registrations $verifications; do
+    for header in 'X-Other: x' 'Transfer-Encoding: chunked'; do
+        [ "$(probe $signup_route -X POST -H "Idempotency-Key: $signup_key" -H "$header" --data-binary @/tmp/large)" = 413 ]
+    done
+done
+no_upstream
+
+# 31 at once, then 429, for each of the two and each visitor. The body is what the site understands.
+limit_reached() { # VISITOR ROUTE
+    client_ip=$1
+    count=0
+    while signup_status=$(probe "$2" -X POST -H "Idempotency-Key: $signup_key" -H 'X-Forwarded-For: 1.0.0.1' \
+        -H 'Content-Type: application/json' --data-binary "{\"token\":\"$marker\"}") && [ "$signup_status" = 200 ]; do
+        count=$((count + 1))
+        [ $count -le 40 ] || break
+    done
+    # One more is allowed every six seconds.
+    if [ "$signup_status" != 429 ] || [ $count -lt 31 ] || [ $count -gt 35 ]; then
+        echo "Limit for $1 at $2: $count, then HTTP $signup_status"
+        exit 1
+    fi
+    header 'Retry-After: 60'
+    header 'Content-Type: application/problem+json'
+    [ "$(cat /tmp/body)" = '{"status":429,"code":"RATE_LIMITED"}' ]
+    security_headers no-referrer
+    unset client_ip
+}
+limit_reached 9.9.9.10 $registrations
+logged '^429 - - [0-9.]+ POST registration ok$'
+client_ip=9.9.9.11 signup 200 $registrations -H "Idempotency-Key: $signup_key"
+client_ip=::ffff:9.9.9.10 signup 429 $registrations -H "Idempotency-Key: $signup_key"
+# Verification still works for the visitor who used up the registrations.
+client_ip=9.9.9.10 signup 200 $verifications
+limit_reached 2001:4860:4860:1::1 $verifications
+client_ip=2001:4860:4860:1:ffff::1 signup 429 $verifications
+client_ip=2001:4860:4860:2::1 signup 200 $verifications
+[ "$(client_ip=9.9.9.10 probe /api/v1/session)" = 200 ]
+check_privacy
+check_log_fields
+if grep -Fq -e 9.9.9. -e 4860 -e "$signup_key" /var/log/nginx/web-edge.log; then echo 'Address or key logged'; exit 1; fi
+
+# Only registration closes, at once. A closed site closes both.
+rm /srv/web/.registration-open
+: >/tmp/requests
+signup 404 $registrations -H "Idempotency-Key: $signup_key"
+no_upstream
+signup 200 $verifications
+open_signup registration
+rm /srv/web/current/.edge-ready
+: >/tmp/requests
+signup 503 $registrations -H "Idempotency-Key: $signup_key"
+signup 503 $verifications
+no_upstream
+touch /srv/web/current/.edge-ready
+rm /srv/web/.registration-open /srv/web/.email-verification-open
+signup 404 $registrations -H "Idempotency-Key: $signup_key"
+signup 404 $verifications
+no_upstream
+echo 'Sign-up routes OK'
 callback='/api/v1/auth/callback?code=fake&state=test'
 stop_mock
 blocked_bff() {

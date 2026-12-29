@@ -137,6 +137,48 @@ web switch "$three"
 web rollback
 serving two
 
+# Registration and email verification are closed until the operator opens them.
+signup_is() { # REGISTRATION EMAIL_VERIFICATION
+  web status
+  grep -qx "registration $1" "$work/out" && grep -qx "email-verification $2" "$work/out"
+}
+signup_is closed closed
+refuse 'open, verify-only or close' signup
+refuse 'open, verify-only or close' signup registration
+signup_is closed closed
+web signup open
+signup_is open open
+web signup open
+web switch "$three"
+web rollback
+signup_is open open
+web signup verify-only
+signup_is closed open
+web signup verify-only
+web signup open
+# Opening the site again after a close leaves registration closed.
+web close
+signup_is closed open
+web rollback
+serving two
+signup_is closed open
+web signup open
+web signup close
+signup_is closed closed
+web signup close
+# A link does not count as opened, and is never followed.
+ln -s "$work/outside" "$site/.registration-open"
+signup_is closed closed
+refuse 'must be a regular file' signup open
+[[ ! -e $work/outside ]]
+web signup close
+[[ ! -L $site/.registration-open ]]
+signup_is closed closed
+
+web switch "$three"
+web rollback
+serving two
+
 # Damage found before a switch keeps the live release.
 echo damaged >>"$LAUNCH_WEB_DIR/releases/$three/assets/three.js"
 refuse 'differs from its manifest' switch "$three"

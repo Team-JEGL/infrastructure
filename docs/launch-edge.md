@@ -131,9 +131,7 @@ done
 |`POST /login`|31회까지 즉시, 이후 분당 10회|회사, 학교, 이동통신망에서는 여러 사람이 한 주소를 쓴다. 약 30명이 동시에 로그인하거나 몇 명이 여러 번 틀려도 막히지 않는다. 한 주소에서 여러 계정을 시험하는 공격은 시간당 약 600회로 묶인다|
 |`GET /login`, `GET /oauth2/authorize`|합쳐서 101회까지 즉시, 이후 분당 60회|로그인 한 번에 세 번 쓴다. 위 한도보다 먼저 걸리지 않으면서 Auth 메모리에 세션이 쌓이는 속도를 제한한다|
 
-한 계정에 대한 추측은 Auth의 잠금(5회 실패, 15분)이 막는다. Auth 056fffa는 틀린 비밀번호 한 번을
-두 번으로 세어 실제로는 3회에 잠근다. `AccountLogin`이 로그인 필터와 전역 인증 관리자에 모두
-등록되어 실패하면 다시 시도하기 때문이며 auth-service에서 고쳐야 한다. 이 잠금 때문에 남이 일부러 틀려
+한 계정에 대한 추측은 Auth의 잠금(5회 실패, 15분)이 막는다. 이 잠금 때문에 남이 일부러 틀려
 계정을 잠글 수 있다. 여러 주소로 나눈 공격은 주소별 제한으로 막지 못한다. 카운터는 nginx
 메모리에 있어 재생성하면 초기화된다.
 
@@ -141,6 +139,67 @@ done
 
 같은 접근 로그에 `auth-authorize`, `auth-login`, `auth-style`, `auth-home`, `auth-other`로 구분해 남긴다. 주소, 쿼리,
 쿠키, 본문은 남기지 않는다. 형식은 [web-edge.md](web-edge.md#원본-장애-진단과-로그-관리)와 같다.
+
+## 가입과 이메일 인증
+
+`ggyaal.com`에서 아래 두 요청만 BFF로 보낸다. 기본은 닫힘이며 이때는 다른 닫힌 경로처럼 404다.
+Auth의 직접 가입 API(`/api/v1/accounts`)는 어느 상태에서도 공개하지 않는다.
+
+|요청|표시 파일(`LAUNCH_WEB_DIR` 바로 아래)|
+|---|---|
+|`POST /api/v1/registrations`|`.registration-open`|
+|`POST /api/v1/email-verifications`|`.email-verification-open`|
+
+### 켜고 끄기
+
+```sh
+bash scripts/launch-web.sh signup open         # 둘 다 켬. 승인 필요
+bash scripts/launch-web.sh signup verify-only  # 가입만 닫고 메일 확인은 유지
+bash scripts/launch-web.sh signup close        # 둘 다 닫음
+bash scripts/launch-web.sh status              # 현재 상태
+```
+
+- nginx가 요청마다 파일을 확인하므로 바로 적용된다. 재시작이나 설정 다시 읽기가 필요 없다.
+- 표시 파일은 릴리스 밖에 있어 `switch`와 `rollback` 뒤에도 상태가 유지된다.
+- `.edge-ready`가 없으면 켜져 있어도 503이다. `close`는 가입 표시도 지운다. 그래서 사이트를 다시 열어도
+  가입은 닫혀 있고, 다시 받으려면 `signup open`을 실행해야 한다.
+- 링크는 표시 파일로 인정하지 않는다.
+
+### 문제가 생겼을 때
+
+1. **가입부터 닫는다** — `signup verify-only`. 이미 보낸 메일의 링크(유효 30분)는 계속 동작한다.
+   릴리스 추가 중이라 `Another release command is running`이 나오면 기다리지 말고
+   `rm -f -- "$LAUNCH_WEB_DIR/.registration-open"`을 실행한다. 효과가 같다.
+2. 접근 로그에서 `POST registration`이 404인지 확인한다. 대기 중인 메일과 Kafka 지연은 감시 도구로 본다.
+   outbox나 오프셋을 초기화하지 않는다.
+3. 메일 확인 자체가 문제이거나 토큰이 로그에 남은 것을 발견하면 `signup close`로 둘 다 닫는다.
+4. 로그인이나 세션까지 문제이면 `close`로 사이트 전체를 503으로 바꾼다.
+5. 원인을 해결하고 `signup verify-only`, `signup open` 순으로 다시 연다.
+
+### 검사와 제한
+
+- 메서드와 원본 경로가 정확히 일치해야 한다. 쿼리가 붙어도 404다.
+- 가입에는 `Idempotency-Key` 하나가 필요하다. BFF와 같은 소문자 UUIDv7 형식이 아니거나 없거나 중복이면
+  nginx가 400으로 끝낸다. 다른 요청에 붙은 키와 허용 목록 밖의 헤더는 버린다.
+- Origin, 쿠키, CSRF 토큰, Content-Type은 기존 경로처럼 그대로 전달하고 BFF가 검사한다.
+- 본문은 8 KB까지다. 버퍼도 같은 크기라 비밀번호와 토큰이 임시 파일에 남지 않는다. BFF의 한도는 4 KB다.
+- 가입과 메일 확인을 따로 센다. 접속자(IPv4 주소, IPv6 /64)마다 각각 31회까지 즉시, 이후 분당 10회다.
+  로그인 제출과 같은 값이며, 짧은 폭주가 BFF와 Redis에 닿지 않게 하는 용도다. 넘으면 429와
+  `Retry-After: 60`을 보낸다. 실제 가입량은 BFF의 더 좁은 한도(출처별 시간당 30건 등)가 정한다.
+- 접근 로그에는 `registration`과 `email-verification`으로 구분해 남는다. 본문, 키, 쿼리는 남지 않고
+  요청 오류 로그는 버린다.
+
+### 켜기 전에 사람이 확인할 것
+
+자동 시험은 nginx까지만 확인한다. 하나라도 확인하지 못하면 켜지 않는다.
+
+- [ ] 메일 링크의 첫 요청 `GET /verify?token=…`은 Cloudflare와 터널을 지난다. 승인된 비공개 환경에서
+      합성 토큰으로 열어 보고 Cloudflare의 로그·분석 화면과 cloudflared 로그에 그 값이 없는지 확인한다.
+      nginx를 멈춘 상태에서도 반복한다.
+- [ ] Cloudflare가 `/verify`와 `/api/`를 캐시하지 않고, 두 POST의 본문을 기록하는 규칙이 없다.
+- [ ] 서로 다른 실제 접속자의 주소가 따로 전달된다.
+- [ ] 발신 도메인 인증, 발송 예산과 `BFF_REGISTRATION_TOTAL_LIMIT`가 승인됐고 실제 메일이 도착한다.
+- [ ] 감시 경보가 담당자에게 도착하고, 담당자가 `signup verify-only`를 실행할 수 있다.
 
 ## 기동과 재생성
 
@@ -218,7 +277,7 @@ bash scripts/launch-web.sh add dist "$SHA"     # 복사와 대조. 아직 제공
 bash scripts/launch-web.sh approve "$SHA"      # 검수한 뒤 .edge-ready 표시
 bash scripts/launch-web.sh switch "$SHA"       # 전환
 bash scripts/launch-web.sh rollback            # 직전 버전으로 복귀
-bash scripts/launch-web.sh close               # 웹과 API 모두 503
+bash scripts/launch-web.sh close               # 웹과 API 모두 503. 가입도 닫음
 ```
 
 - 전환은 링크 하나를 바꾸는 원자적 동작이고 nginx를 다시 읽지 않는다.
@@ -233,32 +292,37 @@ bash scripts/launch-web.sh close               # 웹과 API 모두 503
 
 ## 닫힌 경로
 
-다른 사람 프로필, `GET /api/v1/profiles/{userId}/image`, 가입, 이메일 인증은 404다.
-가입과 이메일 인증은 다음 단계에서 연다.
+다른 사람 프로필과 `GET /api/v1/profiles/{userId}/image`는 404다. 가입과 이메일 인증은
+[켜기](#가입과-이메일-인증) 전까지 404다.
 
-`auth.ggyaal.com`에서는 [로그인](#로그인-authggyaalcom)에 적은 요청 말고 모두 404다. 저장된 로그인
-요청 없이 `/login`을 직접 열어 로그인하면 Auth가 `/`로 보내므로 404 화면이 나온다.
+`auth.ggyaal.com`에서는 [로그인](#로그인-authggyaalcom)에 적은 요청 말고 모두 404다.
 
 ## 시험
 
-`launch.yaml`의 `edge` 모드가 실제 BFF와 nginx로 확인한다. cloudflared 자리에는 같은
+`launch.yaml`의 `edge`와 `signup` 모드가 실제 BFF와 nginx로 확인한다. cloudflared 자리에는 같은
 네임스페이스에 합류한 대체 컨테이너를 쓴다.
 
 |항목|확인하는 것|
 |---|---|
 |격리|호스트와 다른 네트워크에서 8080 거부. 전체 주소로 수신하는 대조 포트는 감지됨|
 |mTLS|인증서 없음, 다른 CA, 내부 서버 인증서 거부. 시간 초과나 접속 실패는 거부로 세지 않음. 두 CA 병행 신뢰와 제거. nginx의 인증서가 틀리면 502|
-|접속자 주소|시험용 두 번째 nginx로 인증 경로를 열고, 위조 헤더를 넣어도 같은 출처로 집계되는지 확인|
+|접속자 주소|메일 확인만 켜고, 위조 헤더를 넣어도 같은 출처로 집계되는지 확인|
 |Auth 연결|인증서 없음, 다른 CA, 내부 서버 인증서 거부. 인증서 이름이 다르면 502|
 |로그인|사이트에서 시작해 세션까지, 틀린 비밀번호, 잠금, CSRF 거부. 리다이렉트 대상, 쿠키 속성, 응답 헤더. nginx의 응답과 Auth의 응답을 구분|
 |관리자|비밀번호가 맞아도 로그인 기록과 코드가 없음. `/login/mfa` GET과 POST 404|
 |로그인 경로|닫힌 경로, 메서드, 인코딩, 이중 슬래시, 점 경로, 대소문자. Auth에 전달되지 않음|
 |요청 제한|429, 위조 헤더, 다른 접속자, IPv6 /64|
 |로그|코드, state, 쿠키, CSRF 토큰, 비밀번호, 이메일이 nginx와 Auth 로그에 없음|
-|경로|이미지, 가입, 인증, 백채널 로그아웃 404|
+|경로|이미지, 백채널 로그아웃 404. 켜지 않은 가입과 인증 404|
+|가입 경로(`signup`)|기본 닫힘, 켬, 가입만 닫음, 사이트 닫기. 다른 Origin, CSRF, 형식, 크기, 메서드, 중복 키 거부|
+|가입 종단(`signup`)|실제 웹 번들과 Chrome으로 가입, 시험 메일 수신, 링크 확인, 로그인, 프로필 수정, 로그아웃. 토큰이 링크의 첫 요청 말고는 URL과 Referer에 없음|
 |릴리스|전환, 복귀, 손상된 버전 거부, 닫기|
 |재연결|BFF 재생성, nginx 단독 재시작의 단절 감지, 함께 재생성, Docker 재시작|
 |cloudflared|고정한 실제 이미지가 네트워크 없이 토큰 파일을 읽고 합성 값을 거부|
 
+가입 경로의 요청 제한과 경로 변형은 `scripts/web-edge-check.sh`가 모의 BFF로 확인한다.
+`signup` 모드의 웹은 `launch.yaml`에 고정한 platform-web 커밋을 빌드한 것이다. 브라우저는 CI 실행기에 설치된
+Chrome이고 구동 도구는 platform-web의 잠금 파일에 있는 playwright-core다. TLS는 시험용 nginx가 대신한다.
+
 `scripts/launch-web-test.sh`는 컨테이너 없이 릴리스 도구의 실패와 강제 종료를 시험한다.
-실제 터널 연결, Cloudflare가 보내는 헤더, 공개 DNS와 인증서, 실제 웹 빌드는 이 시험의 범위가 아니다.
+실제 터널 연결, Cloudflare가 보내는 헤더, 공개 DNS와 인증서, 실제 메일 발송은 이 시험의 범위가 아니다.

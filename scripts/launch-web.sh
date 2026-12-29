@@ -4,13 +4,16 @@
 #   launch-web.sh approve REVISION    mark a reviewed release as servable
 #   launch-web.sh switch REVISION     serve it, replacing one link atomically
 #   launch-web.sh rollback            serve the release that was live before the last switch
-#   launch-web.sh close               answer 503 for the site and the API
+#   launch-web.sh close               answer 503 for the site and the API, and close registration
+#   launch-web.sh signup open         accept registrations and email verifications
+#   launch-web.sh signup verify-only  accept only email verifications
+#   launch-web.sh signup close        accept neither
 #   launch-web.sh status
 # Every command either completes or leaves `current` as it was.
 set -Eeuo pipefail
 umask 022
 web=$(realpath -e -- "${LAUNCH_WEB_DIR:?Set LAUNCH_WEB_DIR}")
-command=${1:?Supply add, approve, switch, rollback, close or status}
+command=${1:?Supply add, approve, switch, rollback, close, signup or status}
 fail() { echo "$*" >&2; exit 1; }
 
 cd "$web"
@@ -54,6 +57,13 @@ point() { # LINK TARGET
   ln -s -- "$2" "$1.new"
   mv -Tf -- "$1.new" "$1"
 }
+# nginx looks for these files at every request. They are outside the releases, so a switch keeps them.
+mark() { # NAME
+  [[ ! -L .$1-open && ( ! -e .$1-open || -f .$1-open ) ]] || fail ".$1-open must be a regular file"
+  : >".$1-open"
+}
+unmark() { rm -f -- ".$1-open"; } # NAME
+marked() { if [[ -f .$1-open && ! -L .$1-open ]]; then echo open; else echo closed; fi; } # NAME
 activate() { # TARGET
   local live
   live=$(target current)
@@ -108,12 +118,26 @@ case $command in
     activate "$last"
     ;;
   close)
+    # Serving the site again must not open registration by itself.
+    unmark registration
     directory closed
     [[ -z $(ls -A closed) ]] || fail 'The closed directory must be empty'
     activate closed
     ;;
+  signup)
+    # Registration opens last and closes first: nobody can register who could not verify.
+    case ${2:-} in
+      open) mark email-verification; mark registration ;;
+      verify-only) unmark registration; mark email-verification ;;
+      close) unmark registration; unmark email-verification ;;
+      *) fail 'Supply open, verify-only or close' ;;
+    esac
+    sync -f .
+    echo "Registration $(marked registration), email verification $(marked email-verification)"
+    ;;
   status)
     printf 'current %s\nprevious %s\n' "$(target current)" "$(target previous)"
+    printf 'registration %s\nemail-verification %s\n' "$(marked registration)" "$(marked email-verification)"
     ;;
   *) fail "Unknown command: $command" ;;
 esac

@@ -52,6 +52,8 @@ Python 의존성은 `requirements.txt`(Python 3.14 wheel 6개, PyPI 메타데이
 
 ## 계획 파일 (저장소 밖, 비공개)
 
+LoRA 없이 편집할 때는 계획에 `"loras": []`를 명시한다. 필드를 생략하거나 강도를 0으로 지정하면 거부한다. 기존 필수 필드인 `trigger`는 형식을 검사하되 빈 목록이면 프롬프트에 붙이지 않고 R2 서명 설정도 읽지 않는다. 비용 상한과 제출 확인 절차는 같다. 빈 목록으로 실제 fal 편집 호출은 확인하지 않았다.
+
 `plan.example.json` 형식이다. `image`, `image_sha256`, `prompt`(생성 때 프롬프트, 트리거 제외), `trigger`, `seed`(생성 시드), `generation`(steps·guidance·acceleration), `loras`(`v0001`/`v0002`와 scale), 선택 `fix`(손 교정 지시, 기본값은 `fal_edit.DEFAULT_FIX`), 선택 `hand`(손 번호, 대상 손이 하나면 생략).
 
 ## 명령
