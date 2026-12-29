@@ -93,7 +93,8 @@ done
 ## 로그인 (`auth.ggyaal.com`)
 
 `config/web/auth.conf`가 아래 요청만 Auth로 보낸다. 메서드와 원본 경로가 대소문자까지 정확히
-일치해야 하며 나머지는 404다. 형식이 잘못된 요청은 nginx가 400으로 끝낸다.
+일치해야 한다. 직접 로그인 후 돌아오는 `GET /`은 nginx가 쿼리를 버리고
+`https://ggyaal.com/`으로 302 응답한다. 나머지는 404다. 형식이 잘못된 요청은 nginx가 400으로 끝낸다.
 
 |요청|용도|
 |---|---|
@@ -138,7 +139,7 @@ done
 
 ### 로그
 
-같은 접근 로그에 `auth-authorize`, `auth-login`, `auth-style`, `auth-other`로 구분해 남긴다. 주소, 쿼리,
+같은 접근 로그에 `auth-authorize`, `auth-login`, `auth-style`, `auth-home`, `auth-other`로 구분해 남긴다. 주소, 쿼리,
 쿠키, 본문은 남기지 않는다. 형식은 [web-edge.md](web-edge.md#원본-장애-진단과-로그-관리)와 같다.
 
 ## 기동과 재생성
@@ -150,15 +151,48 @@ done
 "${app[@]}" --profile tunnel up -d --wait --force-recreate nginx cloudflared   # 터널 연결. 승인 필요
 ```
 
-두 번째 명령은 터널을 연결하거나 되살리는 유일한 방법이다. 다음 경우에 항상 실행한다.
+nginx만 재시작하면 cloudflared가 이전 네트워크 네임스페이스에 남아 접속이 끊긴다.
+설정·인증서·이미지 교체 또는 수동 복구 시에는 승인과 운영 의도를 확인하고 위 두 번째 명령으로
+둘을 함께 재생성한다. PC나 Docker 재시작 뒤에도 둘의 실행 상태와 외부 접속을 확인한다.
+자동 복구를 승인한 경우 중지되거나 사라진 컨테이너도 복구 대상이다.
 
-- nginx의 이미지, 설정, 인증서를 바꿨을 때
-- nginx만 재시작되었거나 죽었다 살아났을 때
-- PC나 Docker를 재시작했을 때
+### 선택 사항 — 자동 복구
 
-nginx가 재시작되면 네임스페이스가 새로 생기고 cloudflared는 이전 것에 남는다. 이때 다른 프로세스로
-연결되지는 않고 사이트가 끊긴다. Docker는 이를 스스로 고치지 않는다. cloudflared의 상태 검사가
-unhealthy로 바뀌도록 구성했으나 실제 터널로는 확인하지 못했다. 감시가 이 상태를 알려야 한다.
+로컬 Docker를 쓰는 Linux 호스트에서 root로 실행한다. /opt/infrastructure에 신뢰할 수 있는
+체크아웃과 OPS.env를 두고 /etc/launch/edge-recovery.env에 `RELEASE=/절대/릴리스/경로`를
+기록한다(위 release.env의 부모, 홈 디렉터리 밖). root만 수정할 수 있게 한다.
+비밀 디렉터리는 OPS.env의 LAUNCH_SECRET_DIR을 사용한다. 호스트에 Compose v2, nsenter,
+curl, flock, timeout이 필요하다. **활성화 전** 서비스의 [Unit] 드롭인에 `OnFailure=`로
+운영 중인 경보 단위를 연결하고 수신을 확인한다. 설치 예시는 다음과 같다.
+
+```sh
+sudo install -m 0644 docs/systemd/launch-edge-recover.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+# 터널 연결 승인 후 수동으로 두 컨테이너를 기동하고 확인한 경우에만
+sudo install -m 0600 /dev/null /etc/launch/edge-recovery.enabled
+sudo systemctl enable --now launch-edge-recover.timer
+```
+
+승인 파일은 재부팅 뒤에도 두 컨테이너가 실행 중이어야 한다는 뜻이다. 토큰이나 프로필만으로
+이 의도를 추정하지 않는다. root 소유의 일반 파일만 허용하고 링크와 그룹·기타 사용자 쓰기
+권한을 거부한다. 상위 디렉터리도 root만 수정할 수 있게 한다.
+
+**철회·중지·배포·비밀 변경 전** `sudo systemctl stop launch-edge-recover.timer`로 타이머를
+멈추고 진행 중인 서비스가 끝난 것을 확인한다. 컨테이너를 내리기 전에 승인 파일부터 지운다.
+파일 삭제만으로 실행 중인 터널이 종료되지는 않는다. PR #102의 설치와 되돌리기 양쪽 모두
+`/etc/launch/edge-recovery.env`의 `RELEASE`도 실제 적용할 릴리스 디렉터리로 변경한다.
+기동과 승인 상태를 확인한 뒤에만 위 절차로 승인 파일을 복원하고 타이머를 다시 시작한다.
+
+부팅 2분 후부터 실행 종료 1분 뒤마다 검사한다. Docker 서비스가 비활성이면 소켓을 호출하지
+않고 건너뛴다. 승인 상태에서 컨테이너가 없거나 멈춰 있으면 `EDGE_INACTIVE`를 기록하고
+해당 회차는 복구에 성공해도 1로 끝낸다. 재부팅이나 재생성 실패로 남은 중지 상태도 다음
+점검에서 같은 제한 안에 재시도한다. 둘 다 실행 중이면 /proc의 네트워크 네임스페이스와
+그 안의 원본 GET / 응답(200, 닫힘 503)을 확인한다.
+3초 간격 두 번 실패하면 잠금 안에서 같은 컨테이너인지와 장애 지속 여부를 다시 검사하고
+둘만 재생성한다. Docker 조회 오류는 복구하지 않고 실패로 알린다. 실패한 시도도 포함해
+최근 1시간에 3회 시도했으면 추가 복구 없이 실패한다. `journalctl -u launch-edge-recover.service`에서
+`EDGE_RECOVERY_RATE_LIMIT`을 경보로 수집하고 원인과 Docker 상태를 조사한다.
+실제 PC 재부팅과 실제 터널 연결은 시험하지 못했다. 이 검사는 외부 접속을 보장하지 않는다.
 
 기존 호스트 cloudflared가 같은 터널을 계속 실행하면 일부 요청이 호스트의 8080으로 간다.
 전환할 때 먼저 중지한다. 터널의 원본 주소는 `http://127.0.0.1:8080`이다.

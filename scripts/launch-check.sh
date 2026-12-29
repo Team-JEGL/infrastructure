@@ -14,6 +14,8 @@ static_check() {
   bash scripts/launch-monitor-test.sh
   python3 scripts/launch-jwks-test.py
   bash scripts/launch-web-test.sh
+  bash scripts/launch-edge-mock.sh
+  systemd-analyze verify docs/systemd/launch-edge-recover.{service,timer}
   local config variable error
   export LAUNCH_SECRET_DIR=/nonexistent/secrets LAUNCH_RELEASE_DIR=/nonexistent/release LAUNCH_MAIL_FROM=no-reply@example.test
   export LAUNCH_MONITOR_DIR=/nonexistent/monitor KAFKA_CLUSTER_ID=check KAFKA_CONFIG_DIR=/nonexistent/config KAFKA_SECRET_DIR=/nonexistent/kafka
@@ -1062,6 +1064,12 @@ check_auth_login() {
   submit_login 302 login@example.test "$work/password"
   [[ $redirected != *error* && $(logins) == $((before + 1)) ]]
   step 'PASS wrong passwords and missing or foreign CSRF tokens are refused'
+
+  [[ $redirected == "$issuer/" || $redirected == "$issuer/?"* ]]
+  auth_edge 302 nginx "${redirected#"$issuer"}"
+  [[ $redirected == https://ggyaal.com/ ]]
+  edge_status 200 /
+  step 'PASS direct login lands on the site home page'
 }
 check_auth_lock() {
   local visitor=1.1.1.1 before attempts=0 op_cookie='' csrf='' redirected=''
@@ -1130,15 +1138,22 @@ check_auth_routes() {
   done
   # One request with all header checks, then the rest together.
   auth_edge 404 nginx /oauth2/token -X POST
+  for path in / '/?continue' '/?next=//evil.example' '/?continue=https://evil.example/private-landing-query'; do
+    auth_edge 302 nginx "$path" -H 'X-Forwarded-Host: evil.example'
+    [[ $redirected == https://ggyaal.com/ ]]
+  done
+  echo private-landing-query >>"$work/private"
+  auth_edge 404 nginx / -X POST
   {
-    for path in / /login/mfa /oauth2/token /oauth2/revoke /oauth2/introspect /oauth2/jwks /oauth2/register \
+    printf 'GET %s\n' // //evil.example/ /./ /x/../ https://auth.ggyaal.com/ https://evil.example/
+    for path in /login/mfa /oauth2/token /oauth2/revoke /oauth2/introspect /oauth2/jwks /oauth2/register \
       /oauth2/device_authorization /oauth2/device_verification /oauth2/par /userinfo /connect/logout /connect/register \
       /logout /error /.well-known/openid-configuration /.well-known/oauth-authorization-server /actuator /actuator/health \
       /api/v1/accounts /api/v1/email-verifications /api/v1/sessions /api/v1/internal/ai-accounts \
       /login/webauthn.js /favicon.ico /index.html /.edge-ready; do
       printf '%s\n' "GET $path" "POST $path"
     done
-    for path in /login /oauth2/authorize /default-ui.css; do
+    for path in / /login /oauth2/authorize /default-ui.css; do
       for method in HEAD PUT PATCH DELETE OPTIONS TRACE; do echo "$method $path"; done
     done
     printf 'POST %s\n' /oauth2/authorize /default-ui.css
@@ -1221,6 +1236,7 @@ check_auth() {
   check_auth_routes
   check_auth_limits
   e2e_wait 'login in the access log' logged nginx ' 302 302 [0-9.]+ [0-9.]+ POST auth-login ok$'
+  logged nginx ' 302 - - [0-9.]+ GET auth-home ok$'
   logged nginx ' 429 - - [0-9.]+ POST auth-login ok$'
   logged nginx ' 404 - - [0-9.]+ GET auth-other ok$'
   # No closed path was passed on.
@@ -1351,7 +1367,7 @@ run_edge() {
   edge 8080 / -o /dev/null || code=$?
   [[ $code == 7 ]] || { echo "Tunnel after a restart of nginx alone: curl exit $code, expected 7" >&2; return 1; }
   id=$(container nginx)
-  up_edge
+  bash scripts/launch-edge-ci.sh "${compose[@]}"
   [[ $(container nginx) != "$id" ]]
   [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' "$(container cloudflared)") == "container:$(container nginx)" ]]
   site_is one
