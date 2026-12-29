@@ -402,20 +402,33 @@ class Flow(unittest.TestCase):
         item = dict(name="new", prompt="a baker with a tray", image_size="square_hd",
                     loras=ONE + [dict(version="v0002", scale=0.3)])
         self.assertEqual(self.run_(fal, item, drawing=drawing), 0)
-        # The drawing is counted at its dearest, so a redraw no longer fits under the cap of one picture.
-        self.assertEqual((self.result("new")["reasons"], fal.edits), (["budget", "part_broken"], []))
+        # Drawing, review, the smallest edit and its comparison fit under the cap of one picture.
+        self.assertEqual((self.result("new")["status"], len(fal.edits), len(fal.reviews)), ("fixed", 1, 2))
+        self.assertEqual(fal.edits[0]["image_size"], {"width": 768, "height": 768})
+        self.assertEqual([x["scale"] for x in fal.edits[0]["loras"]], [1.0, 0.3])
+        two = reviewer.estimate(reviewer.table()[MODEL], 2)
+        self.assertAlmostEqual(self.result("new")["usd"], 0.105 + two + 0.042 + two)
+        self.assertLessEqual(self.result("new")["usd"], art_review.MAX_PICTURE_USD)
         self.assertEqual({k for k, _ in calls}, {"art-review:t1:new"})
         self.assertIn("1 to draw", self.confirmed[0])
         self.assertEqual(self.run_(FakeFal([]), item, drawing=drawing), 0)
         self.assertEqual(len(calls), 2)
-        # The same file can be repaired as a stored picture, with the LoRAs it was drawn with.
-        facts = json.loads((self.out / "new" / "source.json").read_text())
-        stored = dict(self.item("again"), **{k: facts[k] for k in art_review.STORED})
-        self.out = self.dir / "second"
-        fal = FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}, compare(OK)])
-        self.assertEqual(self.run_(fal, stored), 0)
-        self.assertEqual(self.result("again")["status"], "fixed")
-        self.assertEqual([x["scale"] for x in fal.edits[0]["loras"]], [1.0, 0.3])
+
+    def test_calls_over_the_picture_cap_are_not_sent(self):
+        self.assertEqual(art_review.MAX_PICTURE_USD, 0.25)
+        drawing = dict(call=lambda *a: self.drawn(), get=lambda url: self.data)
+        broken, large = {"parts": {"hand-1": bad("melted")}, "whole": OK}, ((350, 350, 680, 680), 0.9)
+        # A second edit after a failed one, and a first edit of the largest size: neither fits beside a drawing.
+        for name, hand, answers, edits in (("second", self.HAND, [broken, compare(OK, better="same")], 1),
+                                           ("largest", large, [broken], 0)):
+            with self.subTest(name=name):
+                self.out = self.dir / name
+                fal = FakeFal(answers)
+                self.assertEqual(self.run_(fal, dict(name="new", prompt="x", loras=ONE), drawing=drawing,
+                                           models=FakeModels([hand])), 0)
+                self.assertEqual((len(fal.edits), len(fal.reviews)), (edits, len(answers)))
+                self.assertIn("budget", self.result("new")["reasons"])
+                self.assertLessEqual(self.result("new")["usd"], 0.25)
 
     def test_drawing_is_counted_at_its_dearest(self):
         """Whatever the image API answers, 0.105 stays counted: 0.12 leaves no room for a review."""

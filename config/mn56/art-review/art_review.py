@@ -36,7 +36,7 @@ import sheet  # noqa: E402
 # Hard ceilings independent of the command line.
 MAX_PICTURES = 10
 MAX_BATCH_USD = 1.00
-MAX_PICTURE_USD = 0.20
+MAX_PICTURE_USD = 0.25
 MAX_EDITS = 2                 # per picture
 # https://fal.ai/models/fal-ai/flux-2/lora/llms.txt (2026-12-29): $0.021 per megapixel, up to x2.5 for LoRAs over
 # 2 GB in total. One preset picture is at most 1024x1024; counted as 2 MP. Never lowered afterwards: the image API
