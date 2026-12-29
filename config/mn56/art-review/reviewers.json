@@ -1,0 +1,8 @@
+{
+  "google/gemini-3.8-flash": {
+    "input_usd_per_m": 1.65,
+    "output_usd_per_m": 8.25,
+    "checked": "2026-12-29",
+    "note": "Twice the observed OpenRouter API rates, including internal reasoning at the output rate"
+  }
+}
