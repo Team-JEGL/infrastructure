@@ -304,6 +304,26 @@ else
   echo 'Skipped outside CI: files of another user, another file system' >&2
 fi
 
+# A release inside the store would be cleaned up, or take the place of a stored version. Refuse it before
+# anything changes, for a store with content and for a new one, and however the path is written.
+mkdir "$work/store/.staging"
+echo keep >"$work/store/.staging/file"
+find "$work/store" -printf '%p %i %s %T@\n' | sort >"$work/before"
+for store in "$work/store" "$work/new-store"; do
+  for path in "$store" "$store/.staging" "$store/.staging/release" "$store/.staging/a/b" "$store/web-bff" \
+    "$store/web-bff/v1.0.0" "$store/web-bff/v1.0.0/release" "$store/web-bff/v9.0.0" "$store/release"; do
+    refuse 'is inside the store' install "$store" "$path"
+  done
+  for path in "$store/.staging/" "$store//.staging" "$store/./.staging" "$store/web-bff/../.staging" "$store/.staging/." \
+    "$work/other/../${store##*/}/.staging/release"; do
+    refuse 'supply a plain absolute path' install "$store" "$path"
+  done
+  refuse 'supply a plain absolute path' install "$store/" "$store/.staging"
+done
+[[ ! -e $work/new-store && ! -e $work/other ]]
+find "$work/store" -printf '%p %i %s %T@\n' | sort | diff "$work/before" -
+rm -r "$work/store/.staging"
+
 # The next installation removes what a killed one left in its own directory, and nothing with a similar name.
 similar=("$work/.staging" "$work/.launch-release.other" "$work/store/.staging.other" "$work/store/.incoming.other")
 mkdir "$work/store/.staging" "${similar[@]}"

@@ -93,6 +93,9 @@ install_release() { # STORE RELEASE
   [[ ${#unreleased[@]} == 0 ]] || fail "No release is pinned for: ${unreleased[*]}. Nothing was installed."
   trusted "$store"
   trusted "$release"
+  # `trusted` allows one spelling per path only. Inside the store, a release could be cleaned up as an
+  # unfinished file or take the place of a service version.
+  [[ $release/ != "$store"/* ]] || fail "$release is inside the store. Use a directory outside $store."
   [[ ! -e $release ]] || fail "$release already exists. Use a new directory for every release."
   mkdir -p -- "$store" "$(dirname -- "$release")"
   trusted_tree "$store"
