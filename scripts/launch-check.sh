@@ -14,6 +14,7 @@ static_check() {
   bash scripts/launch-monitor-test.sh
   python3 scripts/launch-jwks-test.py
   bash scripts/launch-web-test.sh
+  bash scripts/launch-install-test.sh
   bash scripts/launch-edge-mock.sh
   systemd-analyze verify docs/systemd/launch-edge-recover.{service,timer}
   local config variable error
@@ -101,7 +102,7 @@ auth.oauth.clients[1].service-scopes=notification.email:send
 CLIENTS
   # The Kafka contract was reviewed at the revisions that the release builds.
   local service revision
-  while read -r service revision; do
+  while read -r service revision _; do
     [[ $revision == "$(jq -er --arg s "$service" '.sourceRevisions[$s]' config/launch/kafka-acls.json)"* ]] ||
       { echo "Review config/launch/kafka-acls.json for $service $revision" >&2; exit 1; }
   done <scripts/launch-revisions.tsv
@@ -1077,25 +1078,24 @@ check_auth_login() {
   step 'PASS direct login lands on the site home page'
 }
 check_auth_lock() {
-  local visitor=1.1.1.1 before attempts=0 op_cookie='' csrf='' redirected=''
+  local visitor=1.1.1.1 before attempt op_cookie='' csrf='' redirected=''
   local locked="SELECT coalesce(locked_until > now(), false) FROM account WHERE email = 'locked@example.test'"
   before=$(logins)
-  sql_is auth_db "$locked" f
   open_login
-  # The limit is five. Auth counts each wrong password twice, so it locks sooner. See docs/launch-edge.md.
-  until sql_is auth_db "$locked" t; do
-    (( attempts < 5 )) || { echo 'Five wrong passwords did not lock the account' >&2; return 1; }
-    attempts=$((attempts + 1))
+  # The fifth wrong password locks, no earlier one.
+  for attempt in {1..5}; do
+    sql_is auth_db "$locked" f || { echo "Locked before wrong password $attempt" >&2; return 1; }
     submit_login 302 locked@example.test "$work/wrong.password"
     [[ $redirected == "$issuer/login?error" ]]
   done
+  sql_is auth_db "$locked" t || { echo 'Five wrong passwords did not lock the account' >&2; return 1; }
   submit_login 302 locked@example.test "$work/password"
   [[ $redirected == "$issuer/login?error" && $(logins) == "$before" ]]
   # Only the lock stood in the way.
   e2e_sql auth_db -c "UPDATE account SET locked_until = now() - interval '1 second' WHERE email = 'locked@example.test'"
   submit_login 302 locked@example.test "$work/password"
   [[ $redirected != *error* && $(logins) == $((before + 1)) ]]
-  step "PASS $attempts wrong passwords lock the account, also for the right one"
+  step 'PASS five wrong passwords lock the account, also for the right one'
 }
 check_auth_administrator() {
   local visitor=1.0.0.1 before status op_cookie='' csrf='' redirected=''
