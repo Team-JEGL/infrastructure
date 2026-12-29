@@ -44,7 +44,9 @@ MAX_EDITS = 2                 # per picture
 DRAW_USD = 0.105
 SIZES = ("square_hd", "square", "portrait_4_3", "portrait_16_9", "landscape_4_3", "landscape_16_9")
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+FILE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+JSON_LIMIT = 1_048_576
 STORED = ("image_sha256", "seed", "generation", "loras")
 TOKEN_ENV = "/etc/ggyaal-illustrator/image-token.env"
 
@@ -53,10 +55,26 @@ def is_sha256(value):
     return type(value) is str and bool(SHA256.fullmatch(value))
 
 
+def read_regular(path, what, limit=None, err=Stop):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise err(f"{what} missing") from None
+    except OSError:
+        raise err(f"{what} is not a regular file") from None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise err(f"{what} is not a regular file")
+        data = f.read() if limit is None else f.read(limit + 1)
+    if limit is not None and len(data) > limit:
+        raise err(f"{what} too large")
+    return data
+
+
 def load_json_dict(path, what, err=Stop):
     try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
+        data = json.loads(read_regular(path, what, limit=JSON_LIMIT, err=err).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         raise err(f"{what} is invalid") from None
     if not isinstance(data, dict):
         raise err(f"{what} is invalid")
@@ -154,11 +172,13 @@ def check_fingerprints(out, plan):
     new = []
     for item in plan["pictures"]:
         folder = Path(out) / item["name"]
+        if os.path.lexists(folder) and folder.is_symlink():
+            raise Stop(f"{item['name']}: symlink is not allowed in output folder")
         path = folder / "plan.sha256"
-        if path.exists():
-            if path.read_bytes() != fingerprint(plan, item).encode():
+        if os.path.lexists(path):
+            if read_regular(path, f"{item['name']}: plan.sha256", limit=128) != fingerprint(plan, item).encode():
                 raise Stop(f"{item['name']}: the plan changed since the first run; use a new --out folder")
-        elif (folder / "ledger.jsonl").exists() or (folder / "source.json").exists():
+        elif os.path.lexists(folder / "ledger.jsonl") or os.path.lexists(folder / "source.json"):
             raise Stop(f"{item['name']}: records without a plan fingerprint; use a new --out folder")
         else:
             new.append(item)
@@ -204,7 +224,24 @@ class Budget:
         self.out, self.limit = Path(out), limit
 
     def ledgers(self):
-        return [fal_edit.Ledger(str(p.parent)) for p in sorted(self.out.glob("*/ledger.jsonl"))]
+        if not self.out.exists():
+            return []
+        out = []
+        for child in sorted(self.out.iterdir(), key=lambda p: p.name):
+            if child.name in (".lock", "sheet.html"):
+                continue
+            info = child.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise Stop(f"{child.name}: symlink is not allowed in output folder")
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            ledger_path = child / "ledger.jsonl"
+            if not os.path.lexists(ledger_path):
+                continue
+            if ledger_path.is_symlink() or not ledger_path.is_file():
+                raise Stop(f"{child.name}: ledger.jsonl is not a regular file")
+            out.append(fal_edit.Ledger(str(child)))
+        return out
 
     def total(self):
         return round(sum(spent(l.records()) for l in self.ledgers()), 6)
@@ -312,12 +349,13 @@ class Picture:
 
     def saved(self, record):
         """The bytes of a saved result, only while they are still the ones in the ledger."""
-        try:
-            data = (self.dir / record["file"]).read_bytes()
-        except OSError:
-            data = b""
+        fname = record.get("file")
+        if type(fname) is not str or not FILE_NAME.fullmatch(fname):
+            raise Halt(f"{self.item['name']}: invalid ledger file name")
+        data = read_regular(self.dir / fname, f"{self.item['name']}: {fname}",
+                            limit=hand_edit.IMAGE_LIMIT, err=Halt)
         if hashlib.sha256(data).hexdigest() != record["sha256"]:
-            raise Halt(f"{self.item['name']}: {record['file']} differs from the ledger; check this computer's memory and disk")
+            raise Halt(f"{self.item['name']}: {fname} differs from the ledger; check this computer's memory and disk")
         return data
 
     # source
@@ -326,7 +364,7 @@ class Picture:
         """(png bytes, facts). Draws through the image API once when the plan has no image."""
         facts_path = self.dir / "source.json"
         drawn = [r for r in self.ledger.attempts().get("draw", []) if r["event"] == "result"]
-        if facts_path.exists():
+        if os.path.lexists(facts_path):
             facts = load_json_dict(facts_path, f"{self.item['name']}: source.json", Halt)
             if bool(facts.get("drawn")) == ("image" in self.item) or bool(facts.get("drawn")) != bool(drawn):
                 raise Stop(f"{self.item['name']}: the folder holds another kind of picture; use a new --out folder")
@@ -572,8 +610,55 @@ class Picture:
 
 # --- commands -----------------------------------------------------------------------------
 
+def picture_folder(out, name):
+    """Verified picture directory directly inside out (no traversal, no symlinks)."""
+    if type(name) is not str or not NAME.fullmatch(name):
+        raise Stop("no such picture")
+    out_path = Path(out)
+    out_real = out_path.resolve(strict=True)
+    folder = out_path / name
+    if not os.path.lexists(folder):
+        raise Stop("no such picture")
+    if folder.is_symlink():
+        raise Stop(f"{name}: symlink is not allowed in output folder")
+    if not folder.is_dir() or folder.resolve(strict=True).parent != out_real:
+        raise Stop(f"{name}: picture directory is invalid")
+    return folder
+
+
+def result_entries(out):
+    """[(result, folder)] for every picture folder in out. Validates directory name,
+    containment inside out, regular files (no symlinks), and result['name'] == folder.name."""
+    out_path = Path(out)
+    out_real = out_path.resolve(strict=True)
+    entries = []
+    for child in sorted(out_path.iterdir(), key=lambda p: p.name):
+        if child.name in (".lock", "sheet.html"):
+            continue
+        try:
+            info = child.lstat()
+        except OSError:
+            raise Stop(f"{child.name}: unreadable entry in output folder") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise Stop(f"{child.name}: symlink is not allowed in output folder")
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        result_path = child / "result.json"
+        if not os.path.lexists(result_path):
+            continue
+        if not NAME.fullmatch(child.name):
+            raise Stop(f"{child.name}: invalid picture directory name")
+        if child.resolve(strict=True).parent != out_real:
+            raise Stop(f"{child.name}: picture directory escapes output folder")
+        r = load_json_dict(result_path, f"{child.name}: result.json")
+        if type(r.get("name")) is not str or not NAME.fullmatch(r["name"]) or r["name"] != child.name:
+            raise Stop(f"{child.name}: result.json name does not match directory")
+        entries.append((r, child))
+    return entries
+
+
 def results(out):
-    return [load_json_dict(p, f"{p.parent.name}: result.json") for p in sorted(Path(out).glob("*/result.json"))]
+    return [r for r, _ in result_entries(out)]
 
 
 def cmd_look(args, models=None):
@@ -695,19 +780,15 @@ def verify_final_for_label(folder, name, result):
     digest = result.get("final_sha256")
     if not is_sha256(digest):
         raise Stop(f"label: {name} has no final picture that matches result.json")
-    try:
-        final_digest = hashlib.sha256((folder / "final.png").read_bytes()).hexdigest()
-    except OSError:
-        raise Stop(f"label: {name} has no final picture that matches result.json") from None
+    final_data = read_regular(folder / "final.png", f"label: {name} final.png", limit=hand_edit.IMAGE_LIMIT)
+    final_digest = hashlib.sha256(final_data).hexdigest()
     if final_digest != digest:
         raise Stop(f"label: {name} has no final picture that matches result.json")
-    try:
-        orig_digest = hashlib.sha256((folder / "original.png").read_bytes()).hexdigest()
-    except OSError:
-        raise Stop(f"label: {name} original.png is missing") from None
+    orig_data = read_regular(folder / "original.png", f"label: {name} original.png", limit=hand_edit.IMAGE_LIMIT)
+    orig_digest = hashlib.sha256(orig_data).hexdigest()
     source_path = folder / "source.json"
     orig_verified = False
-    if source_path.exists():
+    if os.path.lexists(source_path):
         source = load_json_dict(source_path, f"label: {name} source.json")
         if not is_sha256(source.get("image_sha256")) or orig_digest != source["image_sha256"]:
             raise Stop(f"label: {name} original.png differs from source.json")
@@ -731,18 +812,26 @@ def refresh_sheet_quietly(out):
 
 
 def label_locked(out, args):
-    folder = out / args.name
-    if not NAME.fullmatch(args.name) or not (folder / "result.json").exists():
+    try:
+        folder = picture_folder(out, args.name)
+    except Stop as exc:
+        if str(exc) != "no such picture":
+            invalidate_sheet(out, exc)
+        raise
+    result_path = folder / "result.json"
+    if not os.path.lexists(result_path):
         raise Stop("no such picture")
     try:
-        result = load_json_dict(folder / "result.json", f"label: {args.name} result.json")
+        result = load_json_dict(result_path, f"label: {args.name} result.json")
+        if type(result.get("name")) is not str or not NAME.fullmatch(result["name"]) or result["name"] != args.name:
+            raise Stop(f"label: {args.name}: result.json name does not match directory")
         known = result["parts"]
         if not isinstance(known, dict):
             raise Stop(f"label: {args.name} result.json is invalid")
         path = folder / "person.json"
-        seen = load_json_dict(path, f"label: {args.name} person.json") if path.exists() else {}
-    except Exception:
-        refresh_sheet_quietly(out)
+        seen = load_json_dict(path, f"label: {args.name} person.json") if os.path.lexists(path) else {}
+    except Exception as exc:
+        invalidate_sheet(out, exc)
         raise
     for pair in args.pairs:
         key, _, value = pair.partition("=")
@@ -764,22 +853,28 @@ def label_locked(out, args):
 
 def scores(out):
     """Per kind: the first AI verdict on the original picture against the person's label."""
-    table = {}
-    for r in results(out):
-        path = Path(out) / r["name"] / "person.json"
-        person = load_json_dict(path, f"{r['name']}: person.json") if path.exists() else {}
-        for pid, part in r["parts"].items():
-            if pid not in person or not part["before"]:
-                continue
-            row = table.setdefault(part["kind"], dict(caught=0, missed=0, false_alarm=0, agreed_ok=0, unsure=0))
-            ai, truth = part["before"]["verdict"], person[pid]
-            row["unsure" if ai == "unsure" else {("broken", "broken"): "caught", ("ok", "broken"): "missed",
-                ("broken", "ok"): "false_alarm", ("ok", "ok"): "agreed_ok"}[ai, truth]] += 1
-    return table
+    try:
+        table = {}
+        for r, folder in result_entries(out):
+            path = folder / "person.json"
+            person = load_json_dict(path, f"{r['name']}: person.json") if os.path.lexists(path) else {}
+            for pid, part in r["parts"].items():
+                if pid not in person or not part["before"]:
+                    continue
+                row = table.setdefault(part["kind"], dict(caught=0, missed=0, false_alarm=0, agreed_ok=0, unsure=0))
+                ai, truth = part["before"]["verdict"], person[pid]
+                row["unsure" if ai == "unsure" else {("broken", "broken"): "caught", ("ok", "broken"): "missed",
+                    ("broken", "ok"): "false_alarm", ("ok", "ok"): "agreed_ok"}[ai, truth]] += 1
+        return table
+    except Exception as exc:
+        invalidate_sheet(out, exc)
+        raise
 
 
 def cmd_score(args):
-    table = scores(hand_edit.private_folder(args.out))
+    out = hand_edit.private_folder(args.out)
+    with hand_edit.folder_lock(out):
+        table = scores(out)
     if not table:
         print("no labels yet")
     for kind, row in sorted(table.items()):
@@ -790,11 +885,14 @@ def cmd_score(args):
 def invalidate_sheet(out, exc):
     import review_sheet
     reason = str(exc) if isinstance(exc, Stop) else type(exc).__name__
+    sheet_path = Path(out) / "sheet.html"
     try:
+        if os.path.lexists(sheet_path) and sheet_path.is_symlink():
+            sheet_path.unlink()
         hand_edit.save(out, "sheet.html", review_sheet.render_error(reason).encode(), overwrite=True)
     except Exception:
         try:
-            (Path(out) / "sheet.html").unlink()
+            sheet_path.unlink()
         except OSError:
             pass
 
@@ -802,7 +900,10 @@ def invalidate_sheet(out, exc):
 def build_sheet(out):
     import review_sheet
     try:
-        rows = [(r, Path(out) / r["name"]) for r in results(out)]
+        sheet_path = Path(out) / "sheet.html"
+        if os.path.lexists(sheet_path) and sheet_path.is_symlink():
+            raise Stop("sheet.html is a symlink")
+        rows = result_entries(out)
         page = review_sheet.render(rows, scores(out)).encode()
     except Exception as exc:
         invalidate_sheet(out, exc)

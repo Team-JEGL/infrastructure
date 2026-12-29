@@ -1137,6 +1137,139 @@ class Flow(unittest.TestCase):
         self.assertEqual(fal.log, [])
         assert_no_stale_approval()
 
+    def test_result_name_mismatch_external_path_and_symlink_blocked(self):
+        good = {"parts": {"hand-1": OK}, "whole": OK}
+        broken = {"parts": {"hand-1": bad("melted")}, "whole": OK}
+
+        def setup_two_approved(edited=False):
+            base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            self.out = base / "out"
+            outside = base / "outside"
+            outside.mkdir()
+            answers = [broken, compare(OK), good] if edited else [good, good]
+            self.assertEqual(self.run_(FakeFal(answers), self.item("p01"), self.item("p02")), 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(art_review.main(["label", "--out", str(self.out), "p01", "hand-1=ok", "final=accept"]), 0)
+                self.assertEqual(art_review.main(["label", "--out", str(self.out), "p02", "hand-1=broken", "final=accept"]), 0)
+            self.assertIn("사람 판정: 사용<", (self.out / "sheet.html").read_text())
+            # Seed outside directory with valid-looking files so any accidental traversal would silently succeed.
+            for fname in ("original.png", "final.png", "source.json", "result.json", "person.json"):
+                src = self.out / "p01" / fname
+                if src.exists():
+                    (outside / fname).write_bytes(src.read_bytes())
+            if edited:
+                (outside / "candidate-1.png").write_bytes((self.out / "p01" / "candidate-1.png").read_bytes())
+            return outside
+
+        def assert_no_stale_approval():
+            sheet_path = self.out / "sheet.html"
+            if os.path.lexists(sheet_path):
+                self.assertFalse(sheet_path.is_symlink())
+                html = sheet_path.read_text()
+                self.assertNotIn("사람 판정: 사용", html)
+                self.assertNotIn("사람 판정: 사용 안 함", html)
+                self.assertEqual(sheet_path.stat().st_mode & 0o077, 0)
+
+        def run_cli(*argv):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = art_review.main(list(argv))
+            return rc, buf.getvalue()
+
+        # 1. Cross-picture name ("p02" inside p01/result.json) and external paths ("../outside", absolute path):
+        #    sheet, score, and label must all fail and invalidate previous sheet.html approval.
+        for bad_name in ("p02", "../outside", "outside_abs"):
+            for cmd in ("sheet", "score", "label_final", "label_part"):
+                with self.subTest(bad_name=bad_name, cmd=cmd):
+                    outside = setup_two_approved()
+                    target_name = str(outside) if bad_name == "outside_abs" else bad_name
+                    r = self.result("p01")
+                    r["name"] = target_name
+                    (self.out / "p01" / "result.json").write_text(json.dumps(r))
+                    p01_person_before = (self.out / "p01" / "person.json").read_bytes()
+                    p02_person_before = (self.out / "p02" / "person.json").read_bytes()
+                    if cmd == "sheet":
+                        rc, _ = run_cli("sheet", "--out", str(self.out))
+                    elif cmd == "score":
+                        rc, _ = run_cli("score", "--out", str(self.out))
+                    elif cmd == "label_final":
+                        rc, _ = run_cli("label", "--out", str(self.out), "p01", "final=reject")
+                    else:
+                        rc, _ = run_cli("label", "--out", str(self.out), "p01", "hand-1=broken")
+                    self.assertEqual(rc, 1)
+                    self.assertEqual((self.out / "p01" / "person.json").read_bytes(), p01_person_before)
+                    self.assertEqual((self.out / "p02" / "person.json").read_bytes(), p02_person_before)
+                    assert_no_stale_approval()
+
+        # 2. Symlinked picture directory pointing outside out (or to another picture):
+        for target_kind in ("outside", "sibling"):
+            for cmd in ("sheet", "score", "label"):
+                with self.subTest(dir_symlink=target_kind, cmd=cmd):
+                    outside = setup_two_approved()
+                    out_p = outside / "person.json"
+                    out_before = out_p.read_bytes()
+                    target = outside if target_kind == "outside" else (self.out / "p01")
+                    if target_kind == "outside":
+                        out_r = json.loads((outside / "result.json").read_text())
+                        out_r["name"] = "p03"
+                        (outside / "result.json").write_text(json.dumps(out_r))
+                    os.symlink(target, self.out / "p03")
+                    if cmd == "sheet":
+                        rc, _ = run_cli("sheet", "--out", str(self.out))
+                    elif cmd == "score":
+                        rc, _ = run_cli("score", "--out", str(self.out))
+                    else:
+                        rc, _ = run_cli("label", "--out", str(self.out), "p03", "hand-1=broken")
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out_p.read_bytes(), out_before)
+                    assert_no_stale_approval()
+
+        # 3. Symlinked files inside p01/ (valid target outside out and dangling symlink):
+        for fname in ("result.json", "person.json", "source.json", "original.png", "final.png", "candidate-1.png"):
+            for dangling in (False, True):
+                with self.subTest(file_symlink=fname, dangling=dangling):
+                    outside = setup_two_approved(edited=(fname == "candidate-1.png"))
+                    fp = self.out / "p01" / fname
+                    fp.unlink()
+                    os.symlink((outside / "missing.dat") if dangling else (outside / fname), fp)
+                    rc, _ = run_cli("sheet", "--out", str(self.out))
+                    self.assertEqual(rc, 1)
+                    assert_no_stale_approval()
+                    if fname in ("result.json", "person.json"):
+                        setup_two_approved(edited=False)
+                        fp = self.out / "p01" / fname
+                        fp.unlink()
+                        os.symlink((outside / "missing.dat") if dangling else (outside / fname), fp)
+                        rc, _ = run_cli("score", "--out", str(self.out))
+                        self.assertEqual(rc, 1)
+                        assert_no_stale_approval()
+                    if fname != "candidate-1.png":
+                        setup_two_approved(edited=False)
+                        fp = self.out / "p01" / fname
+                        fp.unlink()
+                        os.symlink((outside / "missing.dat") if dangling else (outside / fname), fp)
+                        rc, _ = run_cli("label", "--out", str(self.out), "p01", "final=reject")
+                        self.assertEqual(rc, 1)
+                        assert_no_stale_approval()
+
+        # 3b. Malicious edit step traversal in result.json must fail sheet and invalidate approval.
+        setup_two_approved(edited=True)
+        r = self.result("p01")
+        r["edits"][0]["step"] = "../../outside/candidate-1"
+        (self.out / "p01" / "result.json").write_text(json.dumps(r))
+        rc, _ = run_cli("sheet", "--out", str(self.out))
+        self.assertEqual(rc, 1)
+        assert_no_stale_approval()
+
+        # 4. Normal multi-picture score/sheet/label still works when everything matches.
+        setup_two_approved(edited=True)
+        rc_score, out_score = run_cli("score", "--out", str(self.out))
+        rc_sheet, _ = run_cli("sheet", "--out", str(self.out))
+        self.assertEqual((rc_score, rc_sheet), (0, 0))
+        self.assertIn("false_alarm=1", out_score)
+        self.assertIn("missed=1", out_score)
+        self.assertIn("사람 판정: 사용<", (self.out / "sheet.html").read_text())
+
     def test_bad_plans(self):
         good = self.item()
         for item in (dict(good, prompt="한글"), dict(good, seed=-1), dict(good, name="../x"), dict(good, extra=1),
