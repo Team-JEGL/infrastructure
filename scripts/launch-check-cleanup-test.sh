@@ -137,6 +137,11 @@ case $subcmd in
     fi
     # nginx-only log fetch (logged nginx or check_signup_privacy)
     if [[ ${!#} == nginx && " $* " != *" --tail "* ]]; then
+      case ${MOCK_COLLECTION:-ok} in
+        empty) exit 1 ;;
+        partial) echo "$SYNTH_TOKEN" >&2; exit 23 ;;
+        match) echo "synthetic-query $SYNTH_TOKEN"; exit 23 ;;
+      esac
       printf 'nginx-1 | 204 204 0.01 0.01 POST email-verification ok\n'
       printf 'nginx-1 | 202 202 0.01 0.01 POST registration ok\n'
       printf 'nginx-1 | 404 - - 0.01 POST registration ok\n'
@@ -231,7 +236,7 @@ step() { :; }
 # shellcheck disable=SC1090
 source "$funcs_file"
 trap cleanup EXIT
-trap 'echo "Launch check $mode failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+trap 'echo "Launch check $mode failed at line $LINENO" >&2' ERR
 eval "$body"
 HARNESS
 
@@ -329,7 +334,7 @@ assert_allowed_stderr_only() { # EXPECTED_REASON EXPECTED_STATUS [EXTRA_ALLOWED_
     if [[ $line =~ ^Launch\ check\ container\ state:\ (auth-service|user-service|notification-service|web-bff|nginx|client-jwks|redis|postgres|mail-relay|mail-receiver|cloudflared)\ (created|restarting|running|removing|paused|exited|dead)(\ (starting|healthy|unhealthy))?$ ]]; then
       continue
     fi
-    if [[ $line =~ ^Launch\ check\ (signup|flow|edge)\ failed\ at\ line\ [0-9]+:\  ]]; then
+    if [[ $line =~ ^Launch\ check\ (signup|flow|edge)\ failed\ at\ line\ [0-9]+$ ]]; then
       continue
     fi
     if [[ -n $extra_re && $line =~ $extra_re ]]; then
@@ -564,4 +569,45 @@ run_case 'flow general failure keeps diagnostics' flow 'false' MOCK_APP_LEAK=fal
 grep -Fq ' logs --no-color --tail 40 ' "$LAST_CDIR/docker.calls" || { echo "[$LAST_CASE] expected flow cleanup logs" >&2; exit 1; }
 assert_cleanup_ran
 
-echo 'Launch check cleanup privacy regression checks passed (16 cases)'
+
+LAST_MODE=edge
+# shellcheck disable=SC2016
+run_case 'edge verification HTTP failure' edge '
+  cookie=$SYNTH_COOKIE csrf=$SYNTH_CSRF
+  edge() { printf 500; }
+  verification 429 8.8.8.8 -H "Idempotency-Key: $SYNTH_IDEMP"
+'
+[[ $LAST_RC == 1 ]]
+assert_no_leaks
+assert_no_cleanup_log_dump
+assert_cleanup_ran
+assert_allowed_stderr_only edge-check-failed 1 '^email-verifications: HTTP 500, expected 429$'
+
+# shellcheck disable=SC2016
+run_case 'edge verification transport failure' edge '
+  cookie=$SYNTH_COOKIE csrf=$SYNTH_CSRF
+  edge() { return 28; }
+  verification 400 8.8.8.8
+'
+[[ $LAST_RC == 28 ]]
+assert_no_leaks
+assert_no_cleanup_log_dump
+assert_cleanup_ran
+assert_allowed_stderr_only edge-check-failed 28
+
+for collection in empty partial match ok; do
+  run_case "edge log collection $collection" edge '
+    forbid_logged nginx synthetic-query query
+  ' MOCK_COLLECTION="$collection"
+  assert_no_leaks
+  assert_no_cleanup_log_dump
+  assert_cleanup_ran
+  if [[ $collection == ok ]]; then
+    [[ $LAST_RC == 0 && ! -s $LAST_CDIR/stderr ]]
+  else
+    [[ $LAST_RC == 1 ]]
+    assert_allowed_stderr_only privacy-check-failed 1 '^Cannot check logs for nginx$'
+  fi
+done
+
+echo "Launch check cleanup privacy regression checks passed ($case_seq cases)"

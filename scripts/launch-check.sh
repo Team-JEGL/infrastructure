@@ -146,8 +146,9 @@ cleanup() {
   trap - EXIT ERR
   if (( status != 0 )); then
     local reason=${cleanup_log_suppression:-}
-    if [[ -z $reason && $mode == signup ]]; then
-      reason=signup-check-failed
+    # Requests can leave sensitive data in logs before any privacy check runs.
+    if [[ -z $reason && ( $mode == signup || $mode == edge ) ]]; then
+      reason=$mode-check-failed
     fi
     if [[ -n $reason ]]; then
       printf 'Launch check %s cleanup: container logs suppressed (reason=%s status=%d)\n' \
@@ -171,7 +172,7 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-trap 'echo "Launch check $mode failed at line $LINENO: $BASH_COMMAND" >&2' ERR
+trap 'echo "Launch check $mode failed at line $LINENO" >&2' ERR
 step() { printf '[%4ds] %s\n' "$SECONDS" "$*"; }
 
 bash scripts/launch-fixtures.sh "$work"
@@ -323,7 +324,16 @@ logged() { # SERVICE REGEX. Reads the whole log, so grep never closes the pipe e
 }
 forbid_logged() { # SERVICE REGEX DESCRIPTION
   local service=$1 pattern=$2 description=$3
-  if logged "$service" "$pattern"; then
+  local -a result=(0 0)
+  # Drain the stream and distinguish grep's no-match from a failed producer.
+  "${compose[@]}" logs --no-color "$service" 2>&1 | grep -E "$pattern" >/dev/null 2>&1 ||
+    result=("${PIPESTATUS[@]}")
+  if (( result[0] != 0 || result[1] > 1 )); then
+    cleanup_log_suppression=privacy-check-failed
+    echo "Cannot check logs for $service" >&2
+    return 1
+  fi
+  if (( result[1] == 0 )); then
     cleanup_log_suppression=sensitive-data-detected
     echo "Forbidden log match in $service: $description" >&2
     return 1
