@@ -188,6 +188,20 @@ class Budget:
         if self.total() > self.limit + 1e-9:
             raise Halt(f"counted ${self.total():.4f}, above this run's --max-usd ${self.limit:.2f}; nothing sent")
 
+    def check_actual(self):
+        """Any review in the folder that cost more than its price table entry allows stops everything,
+        whatever the plan names or in which order, until reviewers.json covers it."""
+        prices = reviewer.table()
+        for ledger in self.ledgers():
+            for step, records in ledger.attempts().items():
+                paid = max((r["usd_actual"] for r in records if type(r.get("usd_actual")) is float), default=None)
+                if paid is None:
+                    continue
+                price = prices.get(records[0].get("model"))
+                if price is None or paid > reviewer.estimate(price, records[0]["images"]):
+                    raise Halt(f"{Path(ledger.path).parent.name} {step}: review cost ${paid:.4f}, above the estimate; "
+                               "update reviewers.json first; nothing sent")
+
     def allows(self, ledger, usd):
         return (0 < usd <= MAX_PICTURE_USD and spent(ledger.records()) + usd <= MAX_PICTURE_USD + 1e-9
                 and self.total() + usd <= self.limit + 1e-9)
@@ -565,6 +579,7 @@ def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=No
                 return 3
         new = check_fingerprints(out, plan)
         budget.check()
+        budget.check_actual()
         tools = dict(models=models or hands.Models(args.models), budget=budget, draw=drawing or {},
                      r2=fal_edit.r2_credentials(args.r2_env))
         if any("image" not in p for p in plan["pictures"]):
@@ -610,21 +625,33 @@ def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=No
 
 def cmd_label(args):
     out = hand_edit.private_folder(args.out)
+    with hand_edit.folder_lock(out):            # a run could change the picture meanwhile
+        return label_locked(out, args)
+
+
+def label_locked(out, args):
     folder = out / args.name
     if not NAME.fullmatch(args.name) or not (folder / "result.json").exists():
         raise Stop("no such picture")
-    known = json.loads((folder / "result.json").read_text())["parts"]
+    result = json.loads((folder / "result.json").read_text())
+    known = result["parts"]
     path = folder / "person.json"
     seen = json.loads(path.read_text()) if path.exists() else {}
     for pair in args.pairs:
         key, _, value = pair.partition("=")
         if (key == "final" and value in ("accept", "reject")) or (key in known and value in ("ok", "broken")):
             seen[key] = value
+            if key == "final":                  # the word is about this file only, see review_sheet.py
+                final = folder / "final.png"
+                digest = result.get("final_sha256")
+                if not digest or not final.exists() or hashlib.sha256(final.read_bytes()).hexdigest() != digest:
+                    raise Stop(f"label: {args.name} has no final picture that matches result.json")
+                seen["final_sha256"] = digest
         else:
             raise Stop(f"label: {pair!r} is not part=ok|broken or final=accept|reject")
     hand_edit.save(folder, "person.json", json.dumps(seen, sort_keys=True).encode(), overwrite=True)
     build_sheet(out)
-    print(f"PASS label {args.name} {len(seen)}")
+    print(f"PASS label {args.name} {len(seen.keys() - {'final_sha256'})}")
     return 0
 
 

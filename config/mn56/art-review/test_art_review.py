@@ -28,6 +28,7 @@ from PIL import Image, ImageOps  # noqa: E402
 import art_review  # noqa: E402
 import draw  # noqa: E402
 import fal_edit  # noqa: E402
+import hand_edit  # noqa: E402
 from fal_edit import Stop  # noqa: E402
 import hands  # noqa: E402
 import parts  # noqa: E402
@@ -365,6 +366,71 @@ class Flow(unittest.TestCase):
             self.run_(fal, *items)
         self.assertEqual(len(fal.reviews), 1)
         self.assertEqual(art_review.spent(fal_edit.Ledger(str(self.out / "p01")).records()), 0.15)
+
+    def test_dearer_review_stops_later_runs_in_any_order(self):
+        good = {"parts": {"hand-1": OK}, "whole": OK}
+        first, other = self.item("p01"), self.item("p02")
+        with self.assertRaises(art_review.Halt):
+            self.run_(FakeFal([good], usage=0.15), first, other)
+        for items in ((first, other), (other, first), (other,)):
+            self.confirmed.clear()
+            fal = FakeFal([good])
+            with self.subTest(names=[i["name"] for i in items]):
+                with self.assertRaisesRegex(art_review.Halt, "p01 review.*reviewers.json"):
+                    self.run_(fal, *items)
+                self.assertEqual((fal.log, self.confirmed), ([], []))
+        # Settled once the price table covers what was really paid; a model gone from the table is not settled.
+        real = reviewer.table()
+        self.addCleanup(setattr, reviewer, "table", reviewer.table)
+        other_model = {"some/other": real[MODEL]}
+        reviewer.table = lambda: other_model
+        with self.assertRaises(art_review.Halt):
+            art_review.Budget(self.out, 1.0).check_actual()
+        reviewer.table = lambda: {MODEL: dict(real[MODEL], output_usd_per_m=75)}
+        fal = FakeFal([good])
+        self.assertEqual(self.run_(fal, other, first), 0)
+        self.assertEqual(len(fal.reviews), 1)
+
+    def test_a_person_accepts_one_file_only(self):
+        broken = {"parts": {"hand-1": bad("melted")}, "whole": OK}
+
+        def label(*pairs):
+            with contextlib.redirect_stdout(io.StringIO()):
+                return art_review.main(["label", "--out", str(self.out), "p01", *pairs])
+
+        def sheet():
+            return (self.out / "sheet.html").read_text()
+        self.assertEqual(self.run_(FakeFal([broken]), usd=0.04), 0)
+        before = self.result()["final_sha256"]
+        self.assertEqual(label("hand-1=broken", "final=accept"), 0)
+        self.assertIn("사람 판정: 사용<", sheet())
+        self.assertEqual(self.run_(FakeFal([]), usd=0.04), 0)              # the same file keeps its label
+        self.assertIn("사람 판정: 사용<", sheet())
+        self.assertEqual(self.run_(FakeFal([compare(OK)])), 0)
+        self.assertNotEqual(self.result()["final_sha256"], before)
+        self.assertNotIn("사람 판정: 사용<", sheet())
+        self.assertIn("다시 봐 주세요", sheet())
+        self.assertEqual(art_review.scores(self.out)["hand"]["caught"], 1)   # about the original, still true
+        self.assertEqual(label("hand-1=broken"), 0)                          # does not renew the old word
+        self.assertNotIn("사람 판정: 사용<", sheet())
+        self.assertEqual(label("final=accept"), 0)
+        self.assertIn("사람 판정: 사용<", sheet())
+        # A label without a hash, as older versions wrote it, belongs to no file.
+        (self.out / "p01" / "person.json").write_text('{"final": "accept"}')
+        art_review.build_sheet(self.out)
+        self.assertNotIn("사람 판정: 사용<", sheet())
+        # Nothing is accepted when the file is not the recorded one, or while a run may still change it.
+        with hand_edit.folder_lock(self.out):
+            self.assertEqual(label("final=accept"), 1)
+        (self.out / "p01" / "final.png").write_bytes(self.data)
+        self.assertEqual(label("final=accept"), 1)
+        self.assertEqual((self.out / "p01" / "person.json").read_text(), '{"final": "accept"}')
+
+    def test_a_looked_at_picture_has_no_final_yet(self):
+        args = types.SimpleNamespace(plan=self.plan(self.item()), models=None, out=str(self.out))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(art_review.cmd_look(args, models=FakeModels([self.HAND])), 0)
+            self.assertEqual(art_review.main(["label", "--out", str(self.out), "p01", "final=accept"]), 1)
 
     def test_not_confirmed_sends_nothing(self):
         fal = FakeFal([])

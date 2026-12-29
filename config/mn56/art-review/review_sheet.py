@@ -62,7 +62,9 @@ def picture(result, folder):
         out.append("<p>이 파일에는 AI 그림 표시가 없습니다.</p>")
     if not any(p["kind"] == "hand" for p in result["parts"].values()):
         out.append("<p>손을 찾지 못했습니다. 손이 보이는 그림이면 직접 봐 주세요.</p>")
-    if "final" in person:
+    if "final" in person and person.get("final_sha256") != result.get("final_sha256"):
+        out.append("<p>사람이 본 뒤 마지막 그림이 바뀌었습니다. 이전 판정은 쓰지 않으니 다시 봐 주세요.</p>")
+    elif "final" in person:
         out.append(f"<p>사람 판정: {'사용' if person['final'] == 'accept' else '사용 안 함'}</p>")
     out.append('<div class="grid">' + figure(boxes, "원본과 찾은 부분"))
     if final and result["edited"]:
