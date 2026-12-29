@@ -5,8 +5,8 @@
 이 저장소의 어떤 시험도 실제 터널에 연결하거나 DNS를 바꾸지 않는다.
 
 ```text
-접속자 → Cloudflare → cloudflared ─(127.0.0.1:8080)→ nginx ─(mTLS)→ web-bff:29081
-                      └── nginx의 네트워크 네임스페이스 ──┘
+접속자 → Cloudflare → cloudflared ─(127.0.0.1:8080)→ nginx ─(mTLS)→ web-bff:29081 (ggyaal.com)
+                      └── nginx의 네트워크 네임스페이스 ──┘    └─(mTLS)→ auth-service:443 (auth.ggyaal.com)
 ```
 
 - nginx가 네임스페이스를 소유하고 cloudflared가 `network_mode: service:nginx`로 합류한다.
@@ -16,43 +16,50 @@
 |내부망|구성원|주소|
 |---|---|---|
 |edge-bff|nginx, web-bff|각각 .2와 .3 고정. 외부 접속 불가|
+|edge-auth|nginx, auth-service|각각 .2와 .3 고정. 외부 접속 불가|
 |edge-out|nginx(와 합류한 cloudflared)|터널이 Cloudflare에 연결할 때 사용|
 
-기본 대역 172.29.253.0/29가 겹치면 `OPS.env`의 `LAUNCH_EDGE_PREFIX`에 빈 대역의 앞 세 옥텟을 둔다.
-nginx는 `web-bff.internal`을 고정 주소로 찾으므로 BFF를 재생성해도 다시 읽을 필요가 없다.
+기본 대역 172.29.253.0/29(edge-bff)나 172.29.252.0/29(edge-auth)가 겹치면 `OPS.env`의
+`LAUNCH_EDGE_PREFIX`나 `LAUNCH_EDGE_AUTH_PREFIX`에 빈 대역의 앞 세 옥텟을 둔다.
+nginx는 `web-bff.internal`과 `auth-service.internal`을 고정 주소로 찾으므로 두 서비스를 재생성해도
+다시 읽을 필요가 없다.
 
 ## 인증서
 
-web-bff는 전용 CA(`bff-client-ca.crt`)가 서명한 클라이언트 인증서가 없는 연결을 거부한다.
+web-bff와 Auth는 전용 CA(`bff-client-ca.crt`)가 서명한 클라이언트 인증서가 없는 연결을 거부한다.
+cloudflared는 nginx와 네트워크를 공유하므로, Auth가 인증서를 요구하지 않으면 터널 설정만으로
+nginx를 우회해 `/oauth2/token` 같은 닫힌 경로를 열 수 있다.
 이 CA는 내부 서버 인증서를 서명한 `ca.crt`와 달라야 한다. CA의 개인키는 서버에 두지 않는다.
 
 |파일|보유|용도|
 |---|---|---|
 |`edge-client.crt`, `edge-client.key`|nginx|브라우저 요청 전달|
-|`auth-client.p12`|auth-service|백채널 로그아웃|
-|`web-bff-probe.p12`|web-bff|자기 상태 검사|
+|`auth-client.p12`|auth-service|백채널 로그아웃, 자기 토큰 요청과 상태 검사|
+|`web-bff-probe.p12`|web-bff|Auth 연결, 자기 상태 검사|
+|`user-client.p12`|user-service|Auth의 공개 키 조회|
+|`notification-client.p12`|notification-service|Auth의 공개 키 조회|
 
-세 인증서 모두 확장 키 용도를 clientAuth로 제한한다. PKCS12 암호는 `changeit`으로 고정이며
+다섯 인증서 모두 확장 키 용도를 clientAuth로 제한한다. PKCS12 암호는 `changeit`으로 고정이며
 키는 파일 권한으로 보호한다. `launch-secrets-check.sh`가 CA 분리, 용도, 키 쌍, 키 중복을 확인한다.
 
-**남은 한계** — 첫 공개 뒤에 처리하기로 했다. BFF는 인증서가 유효한지만 보고 누구의 것인지 구분하지 않는다. 그래서 Auth의
-인증서로도 브라우저 경로에 연결할 수 있다. Auth의 주소는 신뢰 프록시가 아니므로 접속자 주소를
+**남은 한계** — 첫 공개 뒤에 처리하기로 했다. BFF와 Auth는 인증서가 유효한지만 보고 누구의 것인지 구분하지 않는다. 그래서 Auth나
+User의 인증서로도 BFF의 브라우저 경로에 연결할 수 있다. 이들의 주소는 신뢰 프록시가 아니므로 접속자 주소를
 위조할 수는 없다. 경로별로 막으려면 web-bff에서 인증서 주체를 읽어 nginx는
 `backchannel-logout`을 뺀 경로만, Auth는 `backchannel-logout`만, 상태 검사는 `session`만
 허용해야 한다.
 
 ### 만료 점검
 
-클라이언트 인증서가 만료되면 웹 API가 502가 되고 BFF 상태 검사와 백채널 로그아웃이 실패한다.
+클라이언트 인증서가 만료되면 웹 API와 로그인이 502가 되고 상태 검사, 토큰 검증, 백채널 로그아웃이 실패한다.
 매일 아래를 root로 실행한다. 30일 안에 만료되거나 읽을 수 없는 파일이 있으면 0이 아닌 값으로 끝난다.
 
 ```bash
 status=0
 check() { openssl x509 -noout -enddate -checkend 2592000 || status=1; }
-for file in bff-client-ca.crt edge-client.crt ca.crt web-bff.crt; do
-  echo "$file"; check <"$LAUNCH_SECRET_DIR/$file"
+for file in bff-client-ca.crt edge-client.crt ca.crt web-bff.crt auth.crt; do
+  echo "$file"; check <"$LAUNCH_SECRET_DIR/$file" || status=1
 done
-for file in auth-client.p12 web-bff-probe.p12; do
+for file in auth-client.p12 web-bff-probe.p12 user-client.p12 notification-client.p12; do
   echo "$file"; check < <(openssl pkcs12 -in "$LAUNCH_SECRET_DIR/$file" -passin pass:changeit -clcerts -nokeys)
 done
 (exit "$status")
@@ -65,23 +72,74 @@ done
 같은 CA로 인증서만 바꿀 때는 3번만 한다. 파일을 바꿀 때마다 `launch-secrets-check.sh`를 먼저 통과시킨다.
 서비스를 재생성하는 동안 API가 잠시 끊긴다. `app` 배열은 서비스 문서의 것을 쓴다.
 
-1. 새 CA와 새 클라이언트 인증서 세 개를 만들고, 현재 파일 다섯 개(CA, nginx의 인증서와 키, PKCS12 두 개)를
+1. 새 CA와 새 클라이언트 인증서 다섯 개를 만들고, 현재 파일 일곱 개(CA, nginx의 인증서와 키, PKCS12 네 개)를
    안전한 곳에 보관한다.
-2. **병행 신뢰** — `bff-client-ca.crt`에 구 CA와 새 CA를 이어 붙이고 BFF를 재생성한다.
-   `"${app[@]}" up -d --no-deps --wait --force-recreate web-bff`
-3. **인증서 교체** — `edge-client.*`, `auth-client.p12`, `web-bff-probe.p12`를 새것으로 바꾸고 차례로
-   재생성한다. `auth-service`와 `web-bff`는 2번 명령에서 이름만 바꿔 하나씩, nginx와 터널은
+2. **병행 신뢰** — `bff-client-ca.crt`에 구 CA와 새 CA를 이어 붙이고 Auth와 BFF를 차례로 재생성한다.
+   `"${app[@]}" up -d --no-deps --wait --force-recreate auth-service`, 그다음 `web-bff`
+3. **인증서 교체** — `edge-client.*`와 PKCS12 네 개를 새것으로 바꾸고 차례로 재생성한다.
+   `auth-service`, `user-service`, `notification-service`, `web-bff`는 2번 명령에서 이름만 바꿔 하나씩, nginx와 터널은
    [기동과 재생성](#기동과-재생성)의 명령으로 함께 한다. 로그인, 세션, 로그아웃을 확인한다.
-4. **구 CA 제거** — `bff-client-ca.crt`에 새 CA만 남기고 BFF를 재생성한다. 3번을 확인하기 전에는 하지 않는다.
+4. **구 CA 제거** — `bff-client-ca.crt`에 새 CA만 남기고 Auth와 BFF를 재생성한다. 3번을 확인하기 전에는 하지 않는다.
 
 **되돌리기** — 4번 전에는 보관한 인증서와 키를 되돌리고 3번처럼 재생성한다. 4번 뒤에는 두 CA를
-이어 붙인 파일로 BFF부터 재생성한 다음 같은 순서로 되돌린다. 구 CA의 키가 유출돼 교체하는
+이어 붙인 파일로 Auth와 BFF부터 재생성한 다음 같은 순서로 되돌린다. 구 CA의 키가 유출돼 교체하는
 경우에는 되돌리지 않고, 병행 신뢰 없이 한 번에 바꾼다.
 
 ## 접속자 주소
 
 `BFF_TRUSTED_PROXIES`는 Compose가 nginx의 고정 주소 하나로 설정한다. cloudflared도 같은 주소를
 쓰지만 클라이언트 키가 없어 BFF에 연결할 수 없다. 대역으로 넓히지 않는다.
+
+## 로그인 (`auth.ggyaal.com`)
+
+`config/web/auth.conf`가 아래 요청만 Auth로 보낸다. 메서드와 원본 경로가 대소문자까지 정확히
+일치해야 하며 나머지는 404다. 형식이 잘못된 요청은 nginx가 400으로 끝낸다.
+
+|요청|용도|
+|---|---|
+|`GET /oauth2/authorize`|BFF가 보낸 브라우저의 로그인 시작과 코드 발급|
+|`GET /login`, `POST /login`|로그인 화면과 제출|
+|`GET /default-ui.css`|로그인 화면이 불러오는 유일한 파일|
+
+토큰, 폐기, 조회, discovery, JWKS, 로그아웃, `/error`, 내부 API는 서비스끼리 내부망으로만 쓴다.
+`ggyaal.com`처럼 `.edge-ready`가 없으면 503이므로 `launch-web.sh close`는 로그인도 닫는다.
+
+**관리자 로그인은 첫 공개에서 열지 않는다.** `/login/mfa`는 GET과 POST 모두 404다. 관리자가
+비밀번호를 맞혀도 Auth는 로그인 기록을 만들지 않고 빈 인증 상태에 2단계 대기 표시만 저장한다.
+따라서 `/oauth2/authorize`는 코드를 주지 않고 다시 로그인으로 보낸다. 다만 응답이
+`/login/mfa`로 향하므로 관리자 계정의 비밀번호가 맞았다는 사실은 드러난다.
+
+### Auth 연결
+
+- nginx는 `ca.crt`와 `auth.ggyaal.com` 이름으로 Auth를 확인하고 클라이언트 인증서를 제시한다.
+- Auth는 어떤 프록시도 신뢰하지 않는다(`server.forward-headers-strategy=none`). nginx는 Host를
+  `auth.ggyaal.com`으로 고정하고 `Forwarded`와 `X-Forwarded-*`를 지운다. Auth가 443에서 직접 TLS를
+  종료하므로 이것만으로 리다이렉트가 `https://auth.ggyaal.com`이 된다. Auth는 접속자 주소를 쓰지 않는다.
+- 세션 쿠키는 Auth의 설정대로 Secure, HttpOnly, SameSite=Lax이고 Domain이 없다.
+- 본문은 8 KB까지다. 버퍼도 같은 크기라 비밀번호가 임시 파일에 남지 않는다.
+- CSP의 `form-action`에 `https://ggyaal.com`이 있는 이유는 로그인 뒤의 리다이렉트에도 적용하는
+  브라우저가 있기 때문이다.
+
+### 요청 제한
+
+접속자 주소는 `ggyaal.com`과 같은 검증을 거친 값이며 BFF의 가입 제한처럼 IPv4는 주소, IPv6는 /64
+단위로 센다. 주소를 확인하지 못한 요청은 403이다. 넘으면 429와 `Retry-After: 60`을 보낸다.
+
+|대상|한도|이유|
+|---|---|---|
+|`POST /login`|31회까지 즉시, 이후 분당 10회|회사, 학교, 이동통신망에서는 여러 사람이 한 주소를 쓴다. 약 30명이 동시에 로그인하거나 몇 명이 여러 번 틀려도 막히지 않는다. 한 주소에서 여러 계정을 시험하는 공격은 시간당 약 600회로 묶인다|
+|`GET /login`, `GET /oauth2/authorize`|합쳐서 101회까지 즉시, 이후 분당 60회|로그인 한 번에 세 번 쓴다. 위 한도보다 먼저 걸리지 않으면서 Auth 메모리에 세션이 쌓이는 속도를 제한한다|
+
+한 계정에 대한 추측은 Auth의 잠금(5회 실패, 15분)이 막는다. Auth 056fffa는 틀린 비밀번호 한 번을
+두 번으로 세어 실제로는 3회에 잠근다. `AccountLogin`이 로그인 필터와 전역 인증 관리자에 모두
+등록되어 실패하면 다시 시도하기 때문이며 auth-service에서 고쳐야 한다. 이 잠금 때문에 남이 일부러 틀려
+계정을 잠글 수 있다. 여러 주소로 나눈 공격은 주소별 제한으로 막지 못한다. 카운터는 nginx
+메모리에 있어 재생성하면 초기화된다.
+
+### 로그
+
+같은 접근 로그에 `auth-authorize`, `auth-login`, `auth-style`, `auth-other`로 구분해 남긴다. 주소, 쿼리,
+쿠키, 본문은 남기지 않는다. 형식은 [web-edge.md](web-edge.md#원본-장애-진단과-로그-관리)와 같다.
 
 ## 기동과 재생성
 
@@ -166,8 +224,8 @@ bash scripts/launch-web.sh close               # 웹과 API 모두 503
 다른 사람 프로필, `GET /api/v1/profiles/{userId}/image`, 가입, 이메일 인증은 404다.
 가입과 이메일 인증은 다음 단계에서 연다.
 
-**`auth.ggyaal.com`은 아직 nginx를 통과하지 못하고 404다.** 브라우저가 로그인하려면 발급자용
-가상 호스트가 필요하다. 허용할 경로와 요청 제한을 정한 뒤 별도로 추가한다.
+`auth.ggyaal.com`에서는 [로그인](#로그인-authggyaalcom)에 적은 요청 말고 모두 404다. 저장된 로그인
+요청 없이 `/login`을 직접 열어 로그인하면 Auth가 `/`로 보내므로 404 화면이 나온다.
 
 ## 시험
 
@@ -179,6 +237,12 @@ bash scripts/launch-web.sh close               # 웹과 API 모두 503
 |격리|호스트와 다른 네트워크에서 8080 거부. 전체 주소로 수신하는 대조 포트는 감지됨|
 |mTLS|인증서 없음, 다른 CA, 내부 서버 인증서 거부. 시간 초과나 접속 실패는 거부로 세지 않음. 두 CA 병행 신뢰와 제거. nginx의 인증서가 틀리면 502|
 |접속자 주소|시험용 두 번째 nginx로 인증 경로를 열고, 위조 헤더를 넣어도 같은 출처로 집계되는지 확인|
+|Auth 연결|인증서 없음, 다른 CA, 내부 서버 인증서 거부. 인증서 이름이 다르면 502|
+|로그인|사이트에서 시작해 세션까지, 틀린 비밀번호, 잠금, CSRF 거부. 리다이렉트 대상, 쿠키 속성, 응답 헤더. nginx의 응답과 Auth의 응답을 구분|
+|관리자|비밀번호가 맞아도 로그인 기록과 코드가 없음. `/login/mfa` GET과 POST 404|
+|로그인 경로|닫힌 경로, 메서드, 인코딩, 이중 슬래시, 점 경로, 대소문자. Auth에 전달되지 않음|
+|요청 제한|429, 위조 헤더, 다른 접속자, IPv6 /64|
+|로그|코드, state, 쿠키, CSRF 토큰, 비밀번호, 이메일이 nginx와 Auth 로그에 없음|
 |경로|이미지, 가입, 인증, 백채널 로그아웃 404|
 |릴리스|전환, 복귀, 손상된 버전 거부, 닫기|
 |재연결|BFF 재생성, nginx 단독 재시작의 단절 감지, 함께 재생성, Docker 재시작|
