@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Exercises scripts/launch-check.sh cleanup and privacy-failure paths without containers.
-# Verifies that signup failures and leak-detection failures never dump raw app, nginx, or Kafka
-# logs to stdout/stderr, keep non-zero exit status and stack/worktree cleanup, and emit only
-# allowed fixed diagnostics.
+# Exercises scripts/launch-check.sh cleanup, privacy-check failure paths, and HTTP failure
+# diagnostics without containers. Verifies that signup failures, edge IP/query or privacy
+# pre-check failures, and leak-detection failures never dump raw app, nginx, or Kafka logs to
+# stdout/stderr, never echo raw curl arguments such as Idempotency-Key, preserve non-zero exit
+# status and stack/worktree cleanup, and emit only allowed fixed diagnostics.
 set -Eeuo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -34,6 +35,7 @@ forbidden=(
   "$SYNTH_NGINX_RAW_LOG"
   "$SYNTH_KAFKA_RAW_LOG"
   "$SYNTH_PS_LEAK"
+  'Idempotency-Key'
   'rogue-svc'
 )
 
@@ -51,13 +53,25 @@ extract_fn() { # NAME
 funcs=$root_work/extracted-funcs.sh
 {
   extract_fn cleanup
+  extract_fn expect_status
   extract_fn logged
+  extract_fn forbid_logged
   extract_fn check_no_leaks
-  extract_fn check_signup_privacy
+  extract_fn verification
   extract_fn check_auth_privacy
+  extract_fn check_auth_log_privacy
+  extract_fn check_auth
+  extract_fn check_edge_log_privacy
+  extract_fn run_edge
+  extract_fn signup_call
+  extract_fn check_signup_privacy
 } >"$funcs"
 grep -q '^cleanup() {' "$funcs"
 grep -q '^check_no_leaks() {' "$funcs"
+grep -q '^check_auth_privacy() {' "$funcs"
+grep -q '^check_auth() {' "$funcs"
+grep -q '^run_edge() {' "$funcs"
+grep -q '^signup_call() {' "$funcs"
 grep -q '^check_signup_privacy() {' "$funcs"
 
 bin=$root_work/bin
@@ -121,16 +135,44 @@ case $subcmd in
       printf 'kafka-1 | %s email=%s token=%s\n' "$SYNTH_KAFKA_RAW_LOG" "$SYNTH_EMAIL" "$SYNTH_TOKEN"
       exit 0
     fi
-    # Check if this is nginx-only log fetch inside check_signup_privacy.
+    # nginx-only log fetch (logged nginx or check_signup_privacy)
     if [[ ${!#} == nginx && " $* " != *" --tail "* ]]; then
       printf 'nginx-1 | 204 204 0.01 0.01 POST email-verification ok\n'
       printf 'nginx-1 | 202 202 0.01 0.01 POST registration ok\n'
       printf 'nginx-1 | 404 - - 0.01 POST registration ok\n'
       printf 'nginx-1 | 400 - - 0.01 POST registration ok\n'
       printf 'nginx-1 | 200 - - 0.01 GET verification ok\n'
+      printf 'nginx-1 | 302 302 0.01 0.01 POST auth-login ok\n'
+      printf 'nginx-1 | 302 - - 0.01 GET auth-home ok\n'
+      printf 'nginx-1 | 429 - - 0.01 POST auth-login ok\n'
+      printf 'nginx-1 | 404 - - 0.01 GET auth-other ok\n'
+      printf 'nginx-1 | 200 200 0.01 0.01 GET api ok\n'
+      if [[ ${MOCK_EDGE_AUTH_IP_LEAK:-false} == true ]]; then
+        printf 'nginx-1 | %s client=9.9.9.12 email=%s token=%s\n' \
+          "$SYNTH_NGINX_RAW_LOG" "$SYNTH_EMAIL" "$SYNTH_TOKEN"
+      fi
+      if [[ ${MOCK_EDGE_QUERY_LEAK:-false} == true ]]; then
+        printf 'nginx-1 | %s client=8.8.8.8 /api/v1/session?synthetic-query email=%s token=%s\n' \
+          "$SYNTH_NGINX_RAW_LOG" "$SYNTH_EMAIL" "$SYNTH_TOKEN"
+      fi
       if [[ ${MOCK_NGINX_LEAK:-false} == true ]]; then
         printf 'nginx-1 | %s email=%s token=%s cookie=%s csrf=%s key=%s password=%s\n' \
           "$SYNTH_NGINX_RAW_LOG" "$SYNTH_EMAIL" "$SYNTH_TOKEN" "$SYNTH_COOKIE" "$SYNTH_CSRF" "$SYNTH_IDEMP" "$SYNTH_PASSWORD"
+      fi
+      exit 0
+    fi
+    # check_auth_privacy: logs --no-color nginx auth-service
+    if [[ " $* " == *" nginx auth-service"* && " $* " != *" --tail "* ]]; then
+      if [[ ${MOCK_AUTH_LOG_MISSING_MARKER:-false} == true ]]; then
+        printf 'nginx-1 | %s raw-unmatched email=%s token=%s cookie=%s\n' \
+          "$SYNTH_NGINX_RAW_LOG" "$SYNTH_EMAIL" "$SYNTH_TOKEN" "$SYNTH_COOKIE"
+        exit 0
+      fi
+      printf 'nginx-1 | 302 302 0.01 0.01 POST auth-login ok\n'
+      printf 'auth-service-1 | login request processed\n'
+      if [[ ${MOCK_AUTH_PRIVACY_LEAK:-false} == true ]]; then
+        printf 'auth-service-1 | %s email=%s token=%s cookie=%s password=%s\n' \
+          "$SYNTH_APP_RAW_LOG" "$SYNTH_EMAIL" "$SYNTH_TOKEN" "$SYNTH_COOKIE" "$SYNTH_PASSWORD"
       fi
       exit 0
     fi
@@ -183,8 +225,9 @@ project=launch-test-project
 compose=(docker compose --env-file /dev/null -p "$project" -f compose.launch-check.yaml)
 kafka=(docker compose --env-file /dev/null -p "$project-kafka" -f compose.launch-kafka.yaml)
 apps=(auth-service user-service notification-service web-bff)
-leak_detected=false
+cleanup_log_suppression=
 e2e_wait() { shift; "$@"; }
+step() { :; }
 # shellcheck disable=SC1090
 source "$funcs_file"
 trap cleanup EXIT
@@ -286,7 +329,7 @@ assert_allowed_stderr_only() { # EXPECTED_REASON EXPECTED_STATUS [EXTRA_ALLOWED_
     if [[ $line =~ ^Launch\ check\ container\ state:\ (auth-service|user-service|notification-service|web-bff|nginx|client-jwks|redis|postgres|mail-relay|mail-receiver|cloudflared)\ (created|restarting|running|removing|paused|exited|dead)(\ (starting|healthy|unhealthy))?$ ]]; then
       continue
     fi
-    if [[ $line =~ ^Launch\ check\ (signup|flow)\ failed\ at\ line\ [0-9]+:\  ]]; then
+    if [[ $line =~ ^Launch\ check\ (signup|flow|edge)\ failed\ at\ line\ [0-9]+:\  ]]; then
       continue
     fi
     if [[ -n $extra_re && $line =~ $extra_re ]]; then
@@ -354,7 +397,151 @@ assert_cleanup_ran
 grep -Fxq 'A secret value appears in container metadata or logs' "$LAST_CDIR/stderr"
 assert_allowed_stderr_only sensitive-data-detected 1 '^A secret value appears in container metadata or logs$'
 
-# Case 6: signup success path (exit 0, no failure output, cleanup still runs)
+# Case 6: edge auth IP/port detection failure in check_auth (9.9.9.* / 1.0.0.1 / 4860)
+LAST_MODE=edge
+run_case 'edge check_auth IP leak failure' edge '
+  start_open_edge() { :; }
+  auth_accounts() { :; }
+  check_auth_login() { :; }
+  check_auth_lock() { :; }
+  check_auth_administrator() { :; }
+  check_auth_routes() { :; }
+  check_auth_limits() { :; }
+  check_auth
+' MOCK_APP_LEAK=true MOCK_EDGE_AUTH_IP_LEAK=true
+[[ $LAST_RC == 1 ]] || { echo "[$LAST_CASE] expected rc 1, got $LAST_RC" >&2; exit 1; }
+[[ ! -s $LAST_CDIR/stdout ]] || { echo "[$LAST_CASE] expected empty stdout" >&2; exit 1; }
+assert_no_leaks
+assert_no_cleanup_log_dump
+assert_cleanup_ran
+assert_allowed_stderr_only sensitive-data-detected 1 '^Forbidden log match in nginx: visitor address or internal port$'
+
+# Case 7: edge visitor IP/query detection failure in run_edge (8.8.8.8 / 1.1.1.1 / synthetic-query)
+LAST_MODE=edge
+# shellcheck disable=SC2016 # Evaluated inside the isolated harness subshell.
+run_case 'edge run_edge IP/query leak failure' edge '
+  check_cloudflared() { :; }
+  start_all() { :; }
+  container() { :; }
+  up_edge() { :; }
+  check_containers() { :; }
+  edge_status() { :; }
+  auth_edge() { :; }
+  site_release() { :; }
+  site_is() { :; }
+  bash() { [[ ${1:-} == scripts/launch-web.sh ]] && return 0; command bash "$@"; }
+  edge() { echo "{\"authenticated\":false}"; }
+  check_isolation() { :; }
+  check_refusal_controls() { :; }
+  check_client_certificates() { :; }
+  anonymous_session() { :; }
+  check_closed_routes() { :; }
+  check_visitor_address() { :; }
+  check_auth() { :; }
+  check_releases() { :; }
+  run_edge
+' MOCK_APP_LEAK=true MOCK_EDGE_QUERY_LEAK=true
+[[ $LAST_RC == 1 ]] || { echo "[$LAST_CASE] expected rc 1, got $LAST_RC" >&2; exit 1; }
+[[ ! -s $LAST_CDIR/stdout ]] || { echo "[$LAST_CASE] expected empty stdout" >&2; exit 1; }
+assert_no_leaks
+assert_no_cleanup_log_dump
+assert_cleanup_ran
+assert_allowed_stderr_only sensitive-data-detected 1 '^Forbidden log match in nginx: visitor address or query string$'
+
+# Case 8: edge check_auth_privacy pre-check failure (empty line in privacy list)
+LAST_MODE=edge
+# shellcheck disable=SC2016 # Evaluated inside the isolated harness subshell.
+run_case 'edge check_auth_privacy empty-line pre-check failure' edge '
+  printf "\n" >>"$work/private"
+  check_auth_privacy
+' MOCK_APP_LEAK=true MOCK_AUTH_PRIVACY_LEAK=true
+[[ $LAST_RC == 1 ]] || { echo "[$LAST_CASE] expected rc 1, got $LAST_RC" >&2; exit 1; }
+[[ ! -s $LAST_CDIR/stdout ]] || { echo "[$LAST_CASE] expected empty stdout" >&2; exit 1; }
+assert_no_leaks
+assert_no_cleanup_log_dump
+assert_cleanup_ran
+grep -Fxq 'Empty value in the privacy list' "$LAST_CDIR/stderr"
+assert_allowed_stderr_only privacy-check-failed 1 '^Empty value in the privacy list$'
+
+# Case 9: edge check_auth_privacy pre-check failure (missing expected log marker)
+LAST_MODE=edge
+run_case 'edge check_auth_privacy missing-marker pre-check failure' edge '
+  check_auth_privacy
+' MOCK_APP_LEAK=true MOCK_AUTH_LOG_MISSING_MARKER=true
+[[ $LAST_RC == 1 ]] || { echo "[$LAST_CASE] expected rc 1, got $LAST_RC" >&2; exit 1; }
+[[ ! -s $LAST_CDIR/stdout ]] || { echo "[$LAST_CASE] expected empty stdout" >&2; exit 1; }
+assert_no_leaks
+assert_no_cleanup_log_dump
+assert_cleanup_ran
+assert_allowed_stderr_only privacy-check-failed 1
+
+# Case 10: edge check_auth_privacy leak match failure
+LAST_MODE=edge
+run_case 'edge check_auth_privacy leak match failure' edge '
+  check_auth_privacy
+' MOCK_APP_LEAK=true MOCK_AUTH_PRIVACY_LEAK=true
+[[ $LAST_RC == 1 ]] || { echo "[$LAST_CASE] expected rc 1, got $LAST_RC" >&2; exit 1; }
+[[ ! -s $LAST_CDIR/stdout ]] || { echo "[$LAST_CASE] expected empty stdout" >&2; exit 1; }
+assert_no_leaks
+assert_no_cleanup_log_dump
+assert_cleanup_ran
+grep -Fxq 'A code, state, cookie, address or password appears in a log' "$LAST_CDIR/stderr"
+assert_allowed_stderr_only sensitive-data-detected 1 '^A code, state, cookie, address or password appears in a log$'
+
+# Case 11: signup_call HTTP status mismatch must not echo Idempotency-Key or raw curl args
+LAST_MODE=signup
+# shellcheck disable=SC2016 # Evaluated inside the isolated harness subshell.
+run_case 'signup_call status mismatch hides Idempotency-Key' signup '
+  cookie="__Host-session=$SYNTH_COOKIE"
+  csrf="$SYNTH_CSRF"
+  header="Idempotency-Key: $SYNTH_IDEMP"
+  edge() { printf "{\"code\":\"INTERNAL\",\"detail\":\"%s %s\"}\n500" "$SYNTH_EMAIL" "$SYNTH_TOKEN"; }
+  signup_call 202 VERIFICATION_PENDING registrations -H "$header" <<<"{}"
+' MOCK_APP_LEAK=true MOCK_NGINX_LEAK=true
+[[ $LAST_RC == 1 ]] || { echo "[$LAST_CASE] expected rc 1, got $LAST_RC" >&2; exit 1; }
+[[ ! -s $LAST_CDIR/stdout ]] || { echo "[$LAST_CASE] expected empty stdout" >&2; exit 1; }
+assert_no_leaks
+assert_no_cleanup_log_dump
+assert_cleanup_ran
+grep -Fxq 'sign-up registrations: HTTP 500, expected 202' "$LAST_CDIR/stderr"
+assert_allowed_stderr_only signup-check-failed 1 '^sign-up registrations: HTTP 500, expected 202$'
+
+# Case 12: signup_call body/code mismatch (non-JSON body) must not echo Idempotency-Key, raw args, or body
+LAST_MODE=signup
+# shellcheck disable=SC2016 # Evaluated inside the isolated harness subshell.
+run_case 'signup_call body mismatch hides Idempotency-Key and body' signup '
+  cookie="__Host-session=$SYNTH_COOKIE"
+  csrf="$SYNTH_CSRF"
+  header="Idempotency-Key: $SYNTH_IDEMP"
+  edge() { printf "not-json %s %s %s\n202" "$SYNTH_EMAIL" "$SYNTH_TOKEN" "$SYNTH_PASSWORD"; }
+  signup_call 202 VERIFICATION_PENDING registrations -H "$header" <<<"{}"
+' MOCK_APP_LEAK=true MOCK_NGINX_LEAK=true
+[[ $LAST_RC == 1 ]] || { echo "[$LAST_CASE] expected rc 1, got $LAST_RC" >&2; exit 1; }
+[[ ! -s $LAST_CDIR/stdout ]] || { echo "[$LAST_CASE] expected empty stdout" >&2; exit 1; }
+assert_no_leaks
+assert_no_cleanup_log_dump
+assert_cleanup_ran
+grep -Fxq 'sign-up registrations: HTTP 202 did not come from VERIFICATION_PENDING' "$LAST_CDIR/stderr"
+assert_allowed_stderr_only signup-check-failed 1 '^sign-up registrations: HTTP 202 did not come from VERIFICATION_PENDING$'
+
+# Case 13: verification HTTP status mismatch must not echo raw header arguments
+LAST_MODE=signup
+# shellcheck disable=SC2016 # Evaluated inside the isolated harness subshell.
+run_case 'verification status mismatch hides raw headers' signup '
+  cookie="__Host-session=$SYNTH_COOKIE"
+  csrf="$SYNTH_CSRF"
+  edge() { printf "500"; }
+  verification 429 8.8.8.8 -H "X-Forwarded-For: 1.1.1.1" -H "Idempotency-Key: $SYNTH_IDEMP" -H "X-Leak: $SYNTH_TOKEN"
+' MOCK_APP_LEAK=true MOCK_NGINX_LEAK=true
+[[ $LAST_RC == 1 ]] || { echo "[$LAST_CASE] expected rc 1, got $LAST_RC" >&2; exit 1; }
+[[ ! -s $LAST_CDIR/stdout ]] || { echo "[$LAST_CASE] expected empty stdout" >&2; exit 1; }
+assert_no_leaks
+assert_no_cleanup_log_dump
+assert_cleanup_ran
+grep -Fxq 'email-verifications: HTTP 500, expected 429' "$LAST_CDIR/stderr"
+assert_allowed_stderr_only signup-check-failed 1 '^email-verifications: HTTP 500, expected 429$'
+
+# Case 14: signup success path (exit 0, no failure output, cleanup still runs)
 LAST_MODE=signup
 run_case 'signup success cleanup' signup 'true' MOCK_APP_LEAK=true MOCK_NGINX_LEAK=true
 [[ $LAST_RC == 0 ]] || { echo "[$LAST_CASE] expected rc 0, got $LAST_RC" >&2; exit 1; }
@@ -362,7 +549,7 @@ run_case 'signup success cleanup' signup 'true' MOCK_APP_LEAK=true MOCK_NGINX_LE
 assert_no_cleanup_log_dump
 assert_cleanup_ran
 
-# Case 7: signup success path where compose down fails (turns into exit 1, still removes work)
+# Case 15: signup success path where compose down fails (turns into exit 1, still removes work)
 LAST_MODE=signup
 run_case 'signup down failure' signup 'true' MOCK_DOWN_FAIL=true
 [[ $LAST_RC == 1 ]] || { echo "[$LAST_CASE] expected rc 1, got $LAST_RC" >&2; exit 1; }
@@ -370,11 +557,11 @@ assert_no_leaks
 assert_no_cleanup_log_dump
 assert_cleanup_ran
 
-# Case 8: non-signup general failure (no leak) keeps container log diagnostics
+# Case 16: non-signup general failure (no leak) keeps container log diagnostics
 LAST_MODE=flow
 run_case 'flow general failure keeps diagnostics' flow 'false' MOCK_APP_LEAK=false MOCK_NGINX_LEAK=false
 [[ $LAST_RC == 1 ]] || { echo "[$LAST_CASE] expected rc 1, got $LAST_RC" >&2; exit 1; }
 grep -Fq ' logs --no-color --tail 40 ' "$LAST_CDIR/docker.calls" || { echo "[$LAST_CASE] expected flow cleanup logs" >&2; exit 1; }
 assert_cleanup_ran
 
-echo 'Launch check cleanup privacy regression checks passed (8 cases)'
+echo 'Launch check cleanup privacy regression checks passed (16 cases)'

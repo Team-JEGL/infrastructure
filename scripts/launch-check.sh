@@ -139,17 +139,17 @@ export KAFKA_CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk KAFKA_CONFIG_DIR=$work/kafka-conf
 compose=(docker compose --env-file "$LAUNCH_RELEASE_DIR/release.env" -p "$project" "${files[@]}" -f compose.launch-check.yaml)
 kafka=(docker compose --env-file /dev/null -p "$project-kafka" -f compose.production.yaml -f compose.launch-kafka.yaml)
 apps=(auth-service user-service notification-service web-bff)
-leak_detected=false
+cleanup_log_suppression=
 
 cleanup() {
   local status=$?
   trap - EXIT ERR
   if (( status != 0 )); then
-    if [[ $mode == signup || ${leak_detected:-false} == true ]]; then
-      local reason=signup-check-failed
-      if [[ ${leak_detected:-false} == true ]]; then
-        reason=sensitive-data-detected
-      fi
+    local reason=${cleanup_log_suppression:-}
+    if [[ -z $reason && $mode == signup ]]; then
+      reason=signup-check-failed
+    fi
+    if [[ -n $reason ]]; then
       printf 'Launch check %s cleanup: container logs suppressed (reason=%s status=%d)\n' \
         "$mode" "$reason" "$status" >&2
       # Only fixed service names and container states are printed; never raw logs, commands, or errors.
@@ -321,6 +321,14 @@ revoke_all_sessions() { # EMAIL
 logged() { # SERVICE REGEX. Reads the whole log, so grep never closes the pipe early.
   "${compose[@]}" logs --no-color "$1" 2>&1 | grep -E "$2" >/dev/null
 }
+forbid_logged() { # SERVICE REGEX DESCRIPTION
+  local service=$1 pattern=$2 description=$3
+  if logged "$service" "$pattern"; then
+    cleanup_log_suppression=sensitive-data-detected
+    echo "Forbidden log match in $service: $description" >&2
+    return 1
+  fi
+}
 sql_is() { [[ $(e2e_sql "$1" -c "$2") == "$3" ]]; }
 all_healthy() {
   docker inspect "$@" | jq -e 'all(.[]; .State.Running and (.State.Health == null or .State.Health.Status == "healthy"))' >/dev/null
@@ -360,16 +368,19 @@ check_containers() {
 }
 check_no_leaks() {
   local -a ids
+  local previous=${cleanup_log_suppression:-}
+  cleanup_log_suppression=privacy-check-failed
   cat "$src"/*.password "$src"/*.secret "$src/tunnel.token" "$work/token" >"$work/values"
   # The account password file has no final newline.
   { cat "$work/password"; echo; } >>"$work/values"
   mapfile -t ids < <("${compose[@]}" ps -aq)
   { docker inspect "${ids[@]}"; "${compose[@]}" logs --no-color 2>&1; } >"$work/output"
   if grep -Fq -f "$work/values" "$work/output"; then
-    leak_detected=true
+    cleanup_log_suppression=sensitive-data-detected
     echo 'A secret value appears in container metadata or logs' >&2
     return 1
   fi
+  cleanup_log_suppression=$previous
 }
 
 run_flow() {
@@ -931,7 +942,7 @@ verification() { # EXPECTED VISITOR [CURL ARGS]
   status=$(edge 8080 /api/v1/email-verifications -X POST -H "Cookie: $cookie" -H "X-CSRF-Token: $csrf" \
     -H 'Origin: https://ggyaal.com' -H 'Content-Type: application/json' -o /dev/null -w '%{http_code}' \
     --data '{"token":"synthetic-invalid-token"}' "$@")
-  expect_status "$expected" "$status" "verification for $visitor $*"
+  expect_status "$expected" "$status" 'email-verifications'
 }
 check_visitor_address() {
   local cookie csrf
@@ -1241,7 +1252,8 @@ check_auth_limits() {
   step 'PASS login attempts are limited per visitor, forged headers do not help'
 }
 check_auth_privacy() {
-  local status=0
+  local status=0 previous=${cleanup_log_suppression:-}
+  cleanup_log_suppression=privacy-check-failed
   # The markers of the requests above, and every real code, state, cookie, token and password.
   printf '%s\n' synthetic-administrator-state synthetic-forwarded-state synthetic-foreign-state synthetic-cookie-marker \
     login@example.test locked@example.test admin@example.test nobody@example.test >>"$work/private"
@@ -1251,10 +1263,24 @@ check_auth_privacy() {
   grep -q 'auth-service' "$work/output"
   grep -Fq -f "$work/private" "$work/output" || status=$?
   [[ $status == 1 ]] || {
-    leak_detected=true
+    if [[ $status == 0 ]]; then cleanup_log_suppression=sensitive-data-detected; fi
     echo 'A code, state, cookie, address or password appears in a log' >&2
     return 1
   }
+  cleanup_log_suppression=$previous
+}
+check_auth_log_privacy() {
+  local previous=${cleanup_log_suppression:-}
+  cleanup_log_suppression=privacy-check-failed
+  e2e_wait 'login in the access log' logged nginx ' 302 302 [0-9.]+ [0-9.]+ POST auth-login ok$'
+  logged nginx ' 302 - - [0-9.]+ GET auth-home ok$'
+  logged nginx ' 429 - - [0-9.]+ POST auth-login ok$'
+  logged nginx ' 404 - - [0-9.]+ GET auth-other ok$'
+  # No closed path was passed on.
+  forbid_logged nginx ' [0-9]+ [0-9]+ [0-9.]+ [0-9.]+ [A-Za-z]+ auth-other ' 'proxied closed auth path'
+  forbid_logged nginx '9[.]9[.]9[.]|1[.]0[.]0[.]1|4860' 'visitor address or internal port'
+  check_auth_privacy
+  cleanup_log_suppression=$previous
 }
 check_auth() {
   start_open_edge
@@ -1264,14 +1290,7 @@ check_auth() {
   check_auth_administrator
   check_auth_routes
   check_auth_limits
-  e2e_wait 'login in the access log' logged nginx ' 302 302 [0-9.]+ [0-9.]+ POST auth-login ok$'
-  logged nginx ' 302 - - [0-9.]+ GET auth-home ok$'
-  logged nginx ' 429 - - [0-9.]+ POST auth-login ok$'
-  logged nginx ' 404 - - [0-9.]+ GET auth-other ok$'
-  # No closed path was passed on.
-  if logged nginx ' [0-9]+ [0-9]+ [0-9.]+ [0-9.]+ [A-Za-z]+ auth-other '; then return 1; fi
-  if logged nginx '9[.]9[.]9[.]|1[.]0[.]0[.]1|4860'; then return 1; fi
-  check_auth_privacy
+  check_auth_log_privacy
   step 'PASS logs hold no query, cookie, password, account or address of a login'
 }
 
@@ -1333,6 +1352,14 @@ install_edge_client() { # SOURCE
   for kind in crt key; do sudo tee "$LAUNCH_SECRET_DIR/edge-client.$kind" <"$src/$1.$kind" >/dev/null; done
 }
 
+check_edge_log_privacy() {
+  local previous=${cleanup_log_suppression:-}
+  cleanup_log_suppression=privacy-check-failed
+  e2e_wait 'access log' logged nginx '200 200 [0-9.]+ [0-9.]+ GET api ok$'
+  forbid_logged nginx '8[.]8[.]8[.]8|1[.]1[.]1[.]1|synthetic-query' 'visitor address or query string'
+  cleanup_log_suppression=$previous
+}
+
 # shellcheck disable=SC2024 # As above.
 run_edge() {
   # Three verification attempts per address are enough to tell the sources apart.
@@ -1372,8 +1399,7 @@ run_edge() {
   check_auth
   check_releases
   step 'PASS release switch, rollback, damaged release and closed site'
-  e2e_wait 'access log' logged nginx '200 200 [0-9.]+ [0-9.]+ GET api ok$'
-  if logged nginx '8[.]8[.]8[.]8|1[.]1[.]1[.]1|synthetic-query'; then return 1; fi
+  check_edge_log_privacy
   step 'PASS the access log has request classes but no addresses or queries'
 
   # The CA rotation in docs/launch-edge.md: trust both, then only one.
@@ -1440,7 +1466,7 @@ signup_call() { # EXPECTED nginx|CODE PATH [CURL ARGS]: body on stdin, uses cook
   answer=$(edge 8080 "/api/v1/$path" -X POST -H "Cookie: $cookie" -H "X-CSRF-Token: $csrf" -H "Origin: ${origin-https://ggyaal.com}" \
     -H "Content-Type: ${type-application/json}" -w '\n%{http_code}' --data-binary @- "$@")
   status=${answer##*$'\n'}
-  expect_status "$expected" "$status" "sign-up $path $*"
+  expect_status "$expected" "$status" "sign-up $path"
   answer=${answer%$'\n'*}
   # The body tells who answered: a page of nginx, or the code or status of web-bff.
   if [[ $code == nginx ]]; then
@@ -1448,8 +1474,8 @@ signup_call() { # EXPECTED nginx|CODE PATH [CURL ARGS]: body on stdin, uses cook
   elif [[ $code == empty ]]; then
     [[ -z $answer ]]
   else
-    jq -e --arg code "$code" '(.code // .status) == $code' <<<"$answer" >/dev/null
-  fi || { echo "sign-up $path $*: HTTP $status did not come from $code" >&2; return 1; }
+    jq -e --arg code "$code" '(.code // .status) == $code' <<<"$answer" >/dev/null 2>&1
+  fi || { echo "sign-up $path: HTTP $status did not come from $code" >&2; return 1; }
 }
 check_signup_routes() { # The production site file with the real web-bff and Auth
   local cookie csrf email=signup-http@example.test key header
@@ -1557,11 +1583,12 @@ check_signup_browser() {
   # The first request of the link carries the token. No later URL or Referer does.
   grep -F -f "$work/token" "$work/tls-access.log" >"$work/token-requests"
   [[ $(wc -l <"$work/token-requests") == 1 && $(cut -d' ' -f1,3- "$work/token-requests") == 'GET 200 referer=-' ]] ||
-    { echo 'The verification token was sent in another URL or Referer' >&2; return 1; }
+    { cleanup_log_suppression=sensitive-data-detected; echo 'The verification token was sent in another URL or Referer' >&2; return 1; }
   step 'PASS the token is in one request URL only, that of the link itself'
 }
 check_signup_privacy() {
-  local status=0
+  local status=0 previous=${cleanup_log_suppression:-}
+  cleanup_log_suppression=privacy-check-failed
   e2e_wait 'verification in the access log' logged nginx ' 204 204 [0-9.]+ [0-9.]+ POST email-verification ok$'
   logged nginx ' 202 202 [0-9.]+ [0-9.]+ POST registration ok$'
   logged nginx ' 404 - - [0-9.]+ POST registration ok$'
@@ -1573,12 +1600,13 @@ check_signup_privacy() {
   "${compose[@]}" logs --no-color nginx >"$work/output" 2>&1
   grep -Fq -f "$work/private" "$work/output" || status=$?
   [[ $status == 1 ]] || {
-    leak_detected=true
+    if [[ $status == 0 ]]; then cleanup_log_suppression=sensitive-data-detected; fi
     echo 'A token, address, key, cookie or password appears in the log of nginx' >&2
     return 1
   }
   # No service may log a token or password either.
   check_no_leaks
+  cleanup_log_suppression=$previous
 }
 run_signup() {
   local revision=${LAUNCH_BROWSER_REVISION:?Set the platform-web revision}
