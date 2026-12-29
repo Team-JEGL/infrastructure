@@ -2,7 +2,7 @@
 
 [데이터 구성](launch-data.md) 위에서 auth-service, user-service, notification-service,
 web-bff를 실행한다. 호스트 포트는 게시하지 않는다. nginx, 터널, 정적 파일은
-[외부 접속 구성](launch-edge.md)에 있다. 가입 경로 공개는 다음 단계다.
+[외부 접속 구성](launch-edge.md)에 있다. 가입과 이메일 인증 경로는 기본으로 닫혀 있다.
 
 |파일|역할|
 |---|---|
@@ -143,6 +143,9 @@ Kafka 브로커의 비밀은 `KAFKA_SECRET_DIR`에 따로 두고 uid 1000만 읽
 ## 기동 순서
 
 `OPS.env`에는 `LAUNCH_SECRET_DIR`, `LAUNCH_RELEASE_DIR`, `LAUNCH_MAIL_FROM`, `LAUNCH_WEB_DIR`을 둔다.
+가입 공개 직전에 발송 예산과 전체 가입 상한을 승인한 뒤 `OPS.env`에 `BFF_REGISTRATION_TOTAL_LIMIT=<승인된 정수(1~1000000)>`를 설정한다.
+미지정하거나 비워 두면 web-bff의 기본값과 같은 시간당 300건이 적용된다. 셸에 같은 변수를 export하면 파일보다 우선한다.
+변경한 값은 web-bff 컨테이너를 재생성할 때 적용되며, 이 설정만으로 가입 경로가 열리지는 않는다.
 배포 때 반드시 `LAUNCH_MAIL_FROM=no-reply@mail.ggyaal.com`을 넣는다.
 `KAFKA.env`의 `LAUNCH_MONITOR_DIR`은 배포별 디렉터리 밖에 있는 점검 전용 고정 절대 경로다.
 같은 값을 셸에도 설정한다. 최초 기동 전과 점검 코드 변경 시에만 아래처럼 설치한다.
