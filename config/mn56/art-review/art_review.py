@@ -63,12 +63,24 @@ def read_regular(path, what, limit=None, err=Stop):
     except OSError:
         raise err(f"{what} is not a regular file") from None
     with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise err(f"{what} is not a regular file")
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise err(f"{what} is not a single regular file")
         data = f.read() if limit is None else f.read(limit + 1)
     if limit is not None and len(data) > limit:
         raise err(f"{what} too large")
     return data
+
+
+def check_single_file(path, what, err=Stop):
+    if not os.path.lexists(path):
+        return
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        raise err(f"{what} is not a single regular file") from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise err(f"{what} is not a single regular file")
 
 
 def load_json_dict(path, what, err=Stop):
@@ -238,8 +250,7 @@ class Budget:
             ledger_path = child / "ledger.jsonl"
             if not os.path.lexists(ledger_path):
                 continue
-            if ledger_path.is_symlink() or not ledger_path.is_file():
-                raise Stop(f"{child.name}: ledger.jsonl is not a regular file")
+            check_single_file(ledger_path, f"{child.name}: ledger.jsonl")
             out.append(fal_edit.Ledger(str(child)))
         return out
 
@@ -286,10 +297,12 @@ class Picture:
 
     def __init__(self, out, plan, item, tools):
         self.dir = hand_edit.private_folder(Path(out) / item["name"])
+        check_single_file(self.dir / "ledger.jsonl", f"{item['name']}: ledger.jsonl", err=Halt)
         self.plan, self.item, self.tools = plan, item, tools
         self.ledger = fal_edit.Ledger(str(self.dir))
 
     def save(self, name, data):
+        check_single_file(self.dir / name, f"{self.item['name']}: {name}", err=Halt)
         return hand_edit.save(self.dir, name, data, overwrite=True)
 
     def paid(self, step, usd, submit, keep, facts, reserve=0, legacy_ok=None):
@@ -645,6 +658,8 @@ def result_entries(out):
             continue
         result_path = child / "result.json"
         if not os.path.lexists(result_path):
+            if os.path.lexists(child / "person.json") or os.path.lexists(child / "final.png"):
+                raise Stop(f"{child.name}: result.json missing")
             continue
         if not NAME.fullmatch(child.name):
             raise Stop(f"{child.name}: invalid picture directory name")
@@ -666,7 +681,11 @@ def cmd_look(args, models=None):
     plan = load_plan(args.plan)
     out = hand_edit.private_folder(args.out)
     with hand_edit.folder_lock(out):
-        new = check_fingerprints(out, plan)
+        try:
+            new = check_fingerprints(out, plan)
+        except Exception as exc:
+            invalidate_sheet(out, exc)
+            raise
         tools = dict(models=models or hands.Models(args.models))
         try:
             for item in plan["pictures"]:
@@ -715,14 +734,23 @@ def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=No
     out = hand_edit.private_folder(args.out)
     with hand_edit.folder_lock(out):
         budget = Budget(out, args.max_usd)
-        for ledger in budget.ledgers():
+        try:
+            ledgers = budget.ledgers()
+        except Exception as exc:
+            invalidate_sheet(out, exc)
+            raise
+        for ledger in ledgers:
             # A drawing without an answer is not here: the image API answers for the same key (see draw.py).
             open_ = [k for k, rs in ledger.attempts().items()
                      if rs[-1]["event"] == "unknown" or (k != "draw" and rs[-1]["event"] == "intent")]
             if open_:
                 print(f"STOP {Path(ledger.path).parent.name} {open_[0]}: outcome unknown. Check fal billing by hand.")
                 return 3
-        new = check_fingerprints(out, plan)
+        try:
+            new = check_fingerprints(out, plan)
+        except Exception as exc:
+            invalidate_sheet(out, exc)
+            raise
         budget.check()
         budget.check_actual()
         tools = dict(models=models or hands.Models(args.models), budget=budget, draw=drawing or {},
@@ -815,12 +843,16 @@ def label_locked(out, args):
     try:
         folder = picture_folder(out, args.name)
     except Stop as exc:
-        if str(exc) != "no such picture":
+        if str(exc) == "no such picture":
+            refresh_sheet_quietly(out)
+        else:
             invalidate_sheet(out, exc)
         raise
     result_path = folder / "result.json"
     if not os.path.lexists(result_path):
-        raise Stop("no such picture")
+        exc = Stop(f"label: {args.name}: result.json missing")
+        invalidate_sheet(out, exc)
+        raise exc
     try:
         result = load_json_dict(result_path, f"label: {args.name} result.json")
         if type(result.get("name")) is not str or not NAME.fullmatch(result["name"]) or result["name"] != args.name:
@@ -829,7 +861,16 @@ def label_locked(out, args):
         if not isinstance(known, dict):
             raise Stop(f"label: {args.name} result.json is invalid")
         path = folder / "person.json"
-        seen = load_json_dict(path, f"label: {args.name} person.json") if os.path.lexists(path) else {}
+        if os.path.lexists(path):
+            prev_person_bytes = read_regular(path, f"label: {args.name} person.json", limit=JSON_LIMIT)
+            try:
+                seen = json.loads(prev_person_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                raise Stop(f"label: {args.name} person.json is invalid") from None
+            if not isinstance(seen, dict):
+                raise Stop(f"label: {args.name} person.json is invalid")
+        else:
+            prev_person_bytes, seen = None, {}
     except Exception as exc:
         invalidate_sheet(out, exc)
         raise
@@ -845,19 +886,35 @@ def label_locked(out, args):
             seen[key] = value
         else:
             raise Stop(f"label: {pair!r} is not part=ok|broken or final=accept|reject")
+    # Validate the whole output folder and render sheet.html BEFORE mutating person.json.
+    page = render_sheet_bytes(out, person_overrides={args.name: seen})
     hand_edit.save(folder, "person.json", json.dumps(seen, sort_keys=True).encode(), overwrite=True)
-    build_sheet(out)
+    try:
+        hand_edit.save(out, "sheet.html", page, overwrite=True)
+    except Exception as exc:
+        try:
+            if prev_person_bytes is None:
+                path.unlink()
+            else:
+                hand_edit.save(folder, "person.json", prev_person_bytes, overwrite=True)
+        except OSError:
+            pass
+        invalidate_sheet(out, exc)
+        raise
     print(f"PASS label {args.name} {len(seen.keys() - {'final_sha256'})}")
     return 0
 
 
-def scores(out):
+def scores(out, person_overrides=None):
     """Per kind: the first AI verdict on the original picture against the person's label."""
+    overrides = person_overrides or {}
     try:
         table = {}
         for r, folder in result_entries(out):
             path = folder / "person.json"
             person = load_json_dict(path, f"{r['name']}: person.json") if os.path.lexists(path) else {}
+            if r["name"] in overrides:
+                person = overrides[r["name"]]
             for pid, part in r["parts"].items():
                 if pid not in person or not part["before"]:
                     continue
@@ -887,7 +944,7 @@ def invalidate_sheet(out, exc):
     reason = str(exc) if isinstance(exc, Stop) else type(exc).__name__
     sheet_path = Path(out) / "sheet.html"
     try:
-        if os.path.lexists(sheet_path) and sheet_path.is_symlink():
+        if os.path.lexists(sheet_path):
             sheet_path.unlink()
         hand_edit.save(out, "sheet.html", review_sheet.render_error(reason).encode(), overwrite=True)
     except Exception:
@@ -897,18 +954,25 @@ def invalidate_sheet(out, exc):
             pass
 
 
-def build_sheet(out):
+def render_sheet_bytes(out, person_overrides=None):
     import review_sheet
     try:
-        sheet_path = Path(out) / "sheet.html"
-        if os.path.lexists(sheet_path) and sheet_path.is_symlink():
-            raise Stop("sheet.html is a symlink")
+        check_single_file(Path(out) / "sheet.html", "sheet.html")
         rows = result_entries(out)
-        page = review_sheet.render(rows, scores(out)).encode()
+        return review_sheet.render(rows, scores(out, person_overrides=person_overrides),
+                                   person_overrides=person_overrides).encode()
     except Exception as exc:
         invalidate_sheet(out, exc)
         raise
-    hand_edit.save(out, "sheet.html", page, overwrite=True)
+
+
+def build_sheet(out):
+    page = render_sheet_bytes(out)
+    try:
+        hand_edit.save(out, "sheet.html", page, overwrite=True)
+    except Exception as exc:
+        invalidate_sheet(out, exc)
+        raise
 
 
 def cmd_sheet(args):

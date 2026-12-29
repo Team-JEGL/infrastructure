@@ -46,8 +46,9 @@ def read_regular(path, what, limit=None):
     except OSError:
         raise Stop(f"{what} is not a regular file") from None
     with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-            raise Stop(f"{what} is not a regular file")
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Stop(f"{what} is not a single regular file")
         data = f.read() if limit is None else f.read(limit + 1)
     if limit is not None and len(data) > limit:
         raise Stop(f"{what} too large")
@@ -76,7 +77,7 @@ def figure(image, caption, size=900):
             f"<figcaption>{e(caption)}</figcaption></figure>")
 
 
-def picture(result, folder):
+def picture(result, folder, person_override=None):
     folder = Path(folder)
     if not os.path.lexists(folder) or folder.is_symlink() or not folder.is_dir():
         raise Stop(f"{folder.name}: picture directory is invalid")
@@ -120,6 +121,8 @@ def picture(result, folder):
         raise Stop(f"{name}: original.png differs from final.png")
     person_path = folder / "person.json"
     person = load_json_dict(person_path, f"{name}: person.json") if os.path.lexists(person_path) else {}
+    if person_override is not None:
+        person = person_override
     boxes = original.copy()
     if result["parts"]:
         boxes = hands.overlay_boxes(original, [dict(id=p["id"], box=p["box"], score=p["score"], target=p["stop"] is None)
@@ -164,7 +167,8 @@ def picture(result, folder):
     return "".join(out) + "</table></section>"
 
 
-def render(rows, table):
+def render(rows, table, person_overrides=None):
+    overrides = person_overrides or {}
     order = {"person": 0, "looked": 1, "fixed": 2, "clean": 3}
     rows = sorted(rows, key=lambda r: (order[r[0]["status"]], r[0]["name"]))
     score = "".join(f"<li>{KIND[k]}: " + ", ".join(f"{COUNT[c]} {n}" for c, n in row.items()) + "</li>"
@@ -182,7 +186,7 @@ table{{width:100%;border-collapse:collapse;margin-top:12px}}td,th{{border-top:1p
 </style></head><body><h1>그림 검수 시트</h1>
 <p>비공개입니다. AI 판정은 틀릴 수 있습니다. "문제를 찾지 못함"도 마지막에는 사람이 봅니다.</p>
 <ul>{score or "<li>사람 판정이 아직 없어 AI 정확도를 알 수 없습니다.</li>"}</ul>
-{"".join(picture(r, folder) for r, folder in rows)}
+{"".join(picture(r, folder, overrides.get(r["name"])) for r, folder in rows)}
 </body></html>
 """
 

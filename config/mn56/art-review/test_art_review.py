@@ -10,6 +10,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import stat
 import struct
 import subprocess
 import sys
@@ -1269,6 +1270,165 @@ class Flow(unittest.TestCase):
         self.assertIn("false_alarm=1", out_score)
         self.assertIn("missed=1", out_score)
         self.assertIn("사람 판정: 사용<", (self.out / "sheet.html").read_text())
+
+    def test_label_atomicity_hardlinks_and_early_failure_invalidation(self):
+        good = {"parts": {"hand-1": OK}, "whole": OK}
+        broken = {"parts": {"hand-1": bad("melted")}, "whole": OK}
+
+        def setup_two(edited=False, label_p01=None, label_p02=("hand-1=broken", "final=accept")):
+            base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            self.out = base / "out"
+            outside = base / "outside"
+            outside.mkdir()
+            answers = [broken, compare(OK), good] if edited else [good, good]
+            self.assertEqual(self.run_(FakeFal(answers), self.item("p01"), self.item("p02")), 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                if label_p01:
+                    self.assertEqual(art_review.main(["label", "--out", str(self.out), "p01", *label_p01]), 0)
+                if label_p02:
+                    self.assertEqual(art_review.main(["label", "--out", str(self.out), "p02", *label_p02]), 0)
+            return outside
+
+        def assert_no_stale_approval():
+            sheet_path = self.out / "sheet.html"
+            if os.path.lexists(sheet_path):
+                info = sheet_path.lstat()
+                self.assertFalse(stat.S_ISLNK(info.st_mode))
+                self.assertEqual(info.st_nlink, 1)
+                self.assertEqual(info.st_mode & 0o077, 0)
+                html = sheet_path.read_text()
+                self.assertNotIn("사람 판정: 사용", html)
+                self.assertNotIn("사람 판정: 사용 안 함", html)
+
+        def run_cli(*argv):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = art_review.main(list(argv))
+            return rc, buf.getvalue()
+
+        # 1A. Sibling p02 corrupted -> labeling unlabeled p01 fails, leaves NO p01/person.json,
+        #     invalidates sheet.html, and failed approval does NOT resurrect after p02 recovers.
+        with self.subTest(case="sibling_invalid_new_label"):
+            setup_two(label_p01=None)
+            p02_result_orig = (self.out / "p02" / "result.json").read_bytes()
+            r2 = self.result("p02")
+            r2["name"] = "p01"
+            (self.out / "p02" / "result.json").write_text(json.dumps(r2))
+            self.assertEqual(run_cli("label", "--out", str(self.out), "p01", "final=accept")[0], 1)
+            self.assertFalse(os.path.lexists(self.out / "p01" / "person.json"))
+            assert_no_stale_approval()
+            (self.out / "p02" / "result.json").write_bytes(p02_result_orig)
+            self.assertEqual(run_cli("sheet", "--out", str(self.out))[0], 0)
+            html = (self.out / "sheet.html").read_text()
+            self.assertEqual(html.count("사람 판정: 사용<"), 1)      # only p02, NOT p01
+
+        # 1B. Sibling p02 corrupted -> labeling previously labeled p01 preserves existing valid label.
+        with self.subTest(case="sibling_invalid_preserve_existing"):
+            setup_two(label_p01=("hand-1=ok", "final=reject"))
+            p01_person_before = (self.out / "p01" / "person.json").read_bytes()
+            p02_orig_before = (self.out / "p02" / "original.png").read_bytes()
+            (self.out / "p02" / "original.png").write_bytes(png(picture(seed=9)))
+            self.assertEqual(run_cli("label", "--out", str(self.out), "p01", "final=accept")[0], 1)
+            self.assertEqual((self.out / "p01" / "person.json").read_bytes(), p01_person_before)
+            assert_no_stale_approval()
+            (self.out / "p02" / "original.png").write_bytes(p02_orig_before)
+            self.assertEqual(run_cli("sheet", "--out", str(self.out))[0], 0)
+            html = (self.out / "sheet.html").read_text()
+            self.assertIn("사람 판정: 사용 안 함<", html)
+            self.assertEqual(html.count("사람 판정: 사용<"), 1)      # only p02; p01 stayed reject
+
+        # 1C. Sheet write failure after person.json write must roll back person.json (both new and existing).
+        for initial in (None, ("hand-1=ok", "final=reject")):
+            with self.subTest(rollback_initial=initial):
+                setup_two(label_p01=initial)
+                prev = (self.out / "p01" / "person.json").read_bytes() if initial else None
+                real_save = hand_edit.save
+
+                def fail_sheet_save(folder, name, data, overwrite=False):
+                    if name == "sheet.html" and "검증에 실패".encode() not in data:
+                        raise OSError("simulated disk error")
+                    return real_save(folder, name, data, overwrite=overwrite)
+                hand_edit.save = fail_sheet_save
+                try:
+                    self.assertEqual(run_cli("label", "--out", str(self.out), "p01", "final=accept")[0], 1)
+                finally:
+                    hand_edit.save = real_save
+                if prev is None:
+                    self.assertFalse(os.path.lexists(self.out / "p01" / "person.json"))
+                else:
+                    self.assertEqual((self.out / "p01" / "person.json").read_bytes(), prev)
+                assert_no_stale_approval()
+                self.assertEqual(run_cli("sheet", "--out", str(self.out))[0], 0)
+                self.assertEqual((self.out / "sheet.html").read_text().count("사람 판정: 사용<"), 1)
+
+        # 2. Multi-hardlink trusted output files must be rejected without mutating external files.
+        hardlink_files = ("result.json", "person.json", "source.json", "original.png",
+                          "final.png", "candidate-1.png", "sheet.html", "ledger.jsonl", "plan.sha256")
+        for fname in hardlink_files:
+            with self.subTest(hardlink=fname):
+                outside = setup_two(edited=(fname == "candidate-1.png"), label_p01=("hand-1=ok", "final=accept"))
+                target = (self.out / fname) if fname == "sheet.html" else (self.out / "p01" / fname)
+                ext = outside / fname
+                ext.write_bytes(target.read_bytes())
+                ext_before = ext.read_bytes()
+                target.unlink()
+                os.link(ext, target)
+                self.assertEqual(ext.stat().st_nlink, 2)
+                if fname in ("ledger.jsonl", "plan.sha256"):
+                    fal = FakeFal([])
+                    with self.assertRaises(Stop):
+                        self.run_(fal, self.item("p01"), self.item("p02"))
+                    self.assertEqual(fal.log, [])
+                    assert_no_stale_approval()
+                else:
+                    self.assertEqual(run_cli("sheet", "--out", str(self.out))[0], 1)
+                    assert_no_stale_approval()
+                self.assertEqual(ext.read_bytes(), ext_before)
+                if fname in ("result.json", "person.json"):
+                    outside = setup_two(label_p01=("hand-1=ok", "final=accept"))
+                    target = self.out / "p01" / fname
+                    ext = outside / fname
+                    ext.write_bytes(target.read_bytes())
+                    ext_before = ext.read_bytes()
+                    target.unlink()
+                    os.link(ext, target)
+                    self.assertEqual(run_cli("score", "--out", str(self.out))[0], 1)
+                    assert_no_stale_approval()
+                    self.assertEqual(ext.read_bytes(), ext_before)
+                if fname in ("result.json", "person.json", "source.json", "original.png", "final.png", "sheet.html"):
+                    outside = setup_two(label_p01=("hand-1=ok", "final=accept"))
+                    target = (self.out / fname) if fname == "sheet.html" else (self.out / "p01" / fname)
+                    ext = outside / fname
+                    ext.write_bytes(target.read_bytes())
+                    ext_before = ext.read_bytes()
+                    target.unlink()
+                    os.link(ext, target)
+                    self.assertEqual(run_cli("label", "--out", str(self.out), "p01", "final=reject")[0], 1)
+                    assert_no_stale_approval()
+                    self.assertEqual(ext.read_bytes(), ext_before)
+
+        # 3. Early failures (missing result.json, deleted picture dir) must clear previous sheet.html approval.
+        for cmd in ("label", "sheet", "score"):
+            with self.subTest(missing_result=cmd):
+                setup_two(label_p01=("hand-1=ok", "final=accept"), label_p02=None)
+                self.assertIn("사람 판정: 사용<", (self.out / "sheet.html").read_text())
+                (self.out / "p01" / "result.json").unlink()
+                if cmd == "label":
+                    rc, _ = run_cli("label", "--out", str(self.out), "p01", "final=reject")
+                else:
+                    rc, _ = run_cli(cmd, "--out", str(self.out))
+                self.assertEqual(rc, 1)
+                assert_no_stale_approval()
+
+        # Deleted p01 directory + label p01 -> fails and removes p01's old approval from disk sheet.html.
+        with self.subTest(case="deleted_picture_dir"):
+            setup_two(label_p01=("hand-1=ok", "final=accept"), label_p02=None)
+            self.assertIn("사람 판정: 사용<", (self.out / "sheet.html").read_text())
+            for p in sorted((self.out / "p01").rglob("*"), reverse=True):
+                p.unlink()
+            (self.out / "p01").rmdir()
+            self.assertEqual(run_cli("label", "--out", str(self.out), "p01", "final=reject")[0], 1)
+            assert_no_stale_approval()
 
     def test_bad_plans(self):
         good = self.item()
