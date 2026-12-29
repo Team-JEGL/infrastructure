@@ -13,6 +13,7 @@ Commands
 Exit codes: 0 done, 1 refused/failed, 2 pending (run again later), 3 a paid call has no known outcome (stop).
 """
 import argparse
+import contextlib
 import hashlib
 import http.client
 import json
@@ -21,6 +22,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "hand-edit")]
@@ -32,6 +34,7 @@ import draw  # noqa: E402
 import pngmeta  # noqa: E402
 import reviewer  # noqa: E402
 import sheet  # noqa: E402
+from review_files import JSON_LIMIT, check_single_file, is_sha256, load_json_dict, present, read_regular  # noqa: E402
 
 # Hard ceilings independent of the command line.
 MAX_PICTURES = 10
@@ -45,52 +48,8 @@ DRAW_USD = 0.105
 SIZES = ("square_hd", "square", "portrait_4_3", "portrait_16_9", "landscape_4_3", "landscape_16_9")
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 FILE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
-SHA256 = re.compile(r"[0-9a-f]{64}")
-JSON_LIMIT = 1_048_576
 STORED = ("image_sha256", "seed", "generation", "loras")
 TOKEN_ENV = "/etc/ggyaal-illustrator/image-token.env"
-
-
-def is_sha256(value):
-    return type(value) is str and bool(SHA256.fullmatch(value))
-
-
-def read_regular(path, what, limit=None, err=Stop):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        raise err(f"{what} missing") from None
-    except OSError:
-        raise err(f"{what} is not a regular file") from None
-    with os.fdopen(fd, "rb") as f:
-        info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise err(f"{what} is not a single regular file")
-        data = f.read() if limit is None else f.read(limit + 1)
-    if limit is not None and len(data) > limit:
-        raise err(f"{what} too large")
-    return data
-
-
-def check_single_file(path, what, err=Stop):
-    if not os.path.lexists(path):
-        return
-    try:
-        info = Path(path).lstat()
-    except OSError:
-        raise err(f"{what} is not a single regular file") from None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise err(f"{what} is not a single regular file")
-
-
-def load_json_dict(path, what, err=Stop):
-    try:
-        data = json.loads(read_regular(path, what, limit=JSON_LIMIT, err=err).decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        raise err(f"{what} is invalid") from None
-    if not isinstance(data, dict):
-        raise err(f"{what} is invalid")
-    return data
 
 
 def images_digest(images):
@@ -184,13 +143,13 @@ def check_fingerprints(out, plan):
     new = []
     for item in plan["pictures"]:
         folder = Path(out) / item["name"]
-        if os.path.lexists(folder) and folder.is_symlink():
+        if present(folder) and folder.is_symlink():
             raise Stop(f"{item['name']}: symlink is not allowed in output folder")
         path = folder / "plan.sha256"
-        if os.path.lexists(path):
+        if present(path):
             if read_regular(path, f"{item['name']}: plan.sha256", limit=128) != fingerprint(plan, item).encode():
                 raise Stop(f"{item['name']}: the plan changed since the first run; use a new --out folder")
-        elif os.path.lexists(folder / "ledger.jsonl") or os.path.lexists(folder / "source.json"):
+        elif present(folder / "ledger.jsonl") or present(folder / "source.json"):
             raise Stop(f"{item['name']}: records without a plan fingerprint; use a new --out folder")
         else:
             new.append(item)
@@ -248,7 +207,7 @@ class Budget:
             if not stat.S_ISDIR(info.st_mode):
                 continue
             ledger_path = child / "ledger.jsonl"
-            if not os.path.lexists(ledger_path):
+            if not present(ledger_path):
                 continue
             check_single_file(ledger_path, f"{child.name}: ledger.jsonl")
             out.append(fal_edit.Ledger(str(child)))
@@ -377,7 +336,7 @@ class Picture:
         """(png bytes, facts). Draws through the image API once when the plan has no image."""
         facts_path = self.dir / "source.json"
         drawn = [r for r in self.ledger.attempts().get("draw", []) if r["event"] == "result"]
-        if os.path.lexists(facts_path):
+        if present(facts_path):
             facts = load_json_dict(facts_path, f"{self.item['name']}: source.json", Halt)
             if bool(facts.get("drawn")) == ("image" in self.item) or bool(facts.get("drawn")) != bool(drawn):
                 raise Stop(f"{self.item['name']}: the folder holds another kind of picture; use a new --out folder")
@@ -630,7 +589,7 @@ def picture_folder(out, name):
     out_path = Path(out)
     out_real = out_path.resolve(strict=True)
     folder = out_path / name
-    if not os.path.lexists(folder):
+    if not present(folder):
         raise Stop("no such picture")
     if folder.is_symlink():
         raise Stop(f"{name}: symlink is not allowed in output folder")
@@ -643,6 +602,8 @@ def result_entries(out):
     """[(result, folder)] for every picture folder in out. Validates directory name,
     containment inside out, regular files (no symlinks), and result['name'] == folder.name."""
     out_path = Path(out)
+    if present(out_path / JOURNAL):
+        raise Stop("unfinished label transaction: run sheet to recover")
     out_real = out_path.resolve(strict=True)
     entries = []
     for child in sorted(out_path.iterdir(), key=lambda p: p.name):
@@ -655,10 +616,12 @@ def result_entries(out):
         if stat.S_ISLNK(info.st_mode):
             raise Stop(f"{child.name}: symlink is not allowed in output folder")
         if not stat.S_ISDIR(info.st_mode):
+            if NAME.fullmatch(child.name):
+                raise Stop(f"{child.name}: picture directory is invalid")
             continue
         result_path = child / "result.json"
-        if not os.path.lexists(result_path):
-            if os.path.lexists(child / "person.json") or os.path.lexists(child / "final.png"):
+        if not present(result_path):
+            if any(present(child / name) for name in ("person.json", "final.png", "original.png", "source.json")):
                 raise Stop(f"{child.name}: result.json missing")
             continue
         if not NAME.fullmatch(child.name):
@@ -802,127 +765,167 @@ def cmd_label(args):
         return label_locked(out, args)
 
 
-def verify_final_for_label(folder, name, result):
-    if result.get("status") == "looked":
-        raise Stop(f"label: {name} has no final picture that matches result.json")
-    digest = result.get("final_sha256")
-    if not is_sha256(digest):
-        raise Stop(f"label: {name} has no final picture that matches result.json")
-    final_data = read_regular(folder / "final.png", f"label: {name} final.png", limit=hand_edit.IMAGE_LIMIT)
-    final_digest = hashlib.sha256(final_data).hexdigest()
-    if final_digest != digest:
-        raise Stop(f"label: {name} has no final picture that matches result.json")
-    orig_data = read_regular(folder / "original.png", f"label: {name} original.png", limit=hand_edit.IMAGE_LIMIT)
-    orig_digest = hashlib.sha256(orig_data).hexdigest()
-    source_path = folder / "source.json"
-    orig_verified = False
-    if os.path.lexists(source_path):
-        source = load_json_dict(source_path, f"label: {name} source.json")
-        if not is_sha256(source.get("image_sha256")) or orig_digest != source["image_sha256"]:
-            raise Stop(f"label: {name} original.png differs from source.json")
-        orig_verified = True
-    if "original_sha256" in result:
-        if not is_sha256(result["original_sha256"]) or orig_digest != result["original_sha256"]:
-            raise Stop(f"label: {name} original.png differs from result.json")
-        orig_verified = True
-    if not orig_verified:
-        raise Stop(f"label: {name} has no recorded original hash")
-    if not result.get("edited") and orig_digest != final_digest:
-        raise Stop(f"label: {name} original.png differs from final.png")
-    return digest
+JOURNAL = ".label-undo"
 
 
-def refresh_sheet_quietly(out):
+def sync_directory(folder):
+    fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        build_sheet(out)
-    except Exception:
-        pass
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def staged(path, data):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".review-")
+    tmp = Path(name)
+    try:
+        try:
+            remaining = memoryview(data)
+            while remaining:
+                written = os.write(fd, remaining)
+                if not written:
+                    raise OSError("short write")
+                remaining = remaining[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        yield tmp
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            # A private, unreferenced scratch file never constitutes a verdict.
+            print("WARN temporary review file cleanup failed", file=sys.stderr)
+
+
+def publish(tmp, path):
+    os.replace(tmp, path)
+    sync_directory(path.parent)
+
+
+def save_atomic(path, data):
+    with staged(path, data) as tmp:
+        publish(tmp, path)
+
+
+def undo_record(name, previous):
+    body = name.encode() + b"\n" + (previous or b"")
+    return hashlib.sha256(body).digest() + body
+
+
+def recover_label(out):
+    journal = out / JOURNAL
+    if not present(journal):
+        return
+    record = read_regular(journal, JOURNAL, JSON_LIMIT + 128)
+    body = record[32:]
+    name, sep, previous = body.partition(b"\n")
+    if not sep or hashlib.sha256(body).digest() != record[:32]:
+        raise Stop("damaged label recovery record")
+    path = picture_folder(out, name.decode("ascii")) / "person.json"
+    check_single_file(path, "person.json")
+    # Idempotent even if interrupted after restoration but before journal removal.
+    if previous:
+        save_atomic(path, previous)
+    else:
+        path.unlink(missing_ok=True)
+        sync_directory(path.parent)
+    journal.unlink()
+    sync_directory(out)
+
+
+def commit_label(out, folder, previous, data, page):
+    person, sheet_path, journal = folder / "person.json", out / "sheet.html", out / JOURNAL
+    record = undo_record(folder.name, previous)
+    # Reserve a second copy before publication. Re-arming after a failed
+    # directory sync must not depend on allocating or writing another file.
+    with (staged(person, data) as new_person, staged(sheet_path, page) as new_page,
+          staged(journal, record) as spare):
+        save_atomic(journal, record)
+        try:
+            publish(new_person, person)
+            publish(new_page, sheet_path)
+            journal.unlink()
+            sync_directory(out)
+        except Exception:
+            try:
+                if not present(journal):
+                    # The unlink succeeded but its directory sync failed.
+                    publish(spare, journal)
+                recover_label(out)
+            except Exception:
+                # If restoration itself failed, also take the attempted verdict
+                # out of circulation. Never move a restored prior verdict.
+                if (data != previous and present(person)
+                        and read_regular(person, "person.json", JSON_LIMIT) == data):
+                    os.replace(person, new_person)
+                    sync_directory(folder)
+                raise
+            raise
 
 
 def label_locked(out, args):
     try:
-        folder = picture_folder(out, args.name)
-    except Stop as exc:
-        if str(exc) == "no such picture":
-            refresh_sheet_quietly(out)
-        else:
-            invalidate_sheet(out, exc)
-        raise
-    result_path = folder / "result.json"
-    if not os.path.lexists(result_path):
-        exc = Stop(f"label: {args.name}: result.json missing")
-        invalidate_sheet(out, exc)
-        raise exc
-    try:
-        result = load_json_dict(result_path, f"label: {args.name} result.json")
-        if type(result.get("name")) is not str or not NAME.fullmatch(result["name"]) or result["name"] != args.name:
-            raise Stop(f"label: {args.name}: result.json name does not match directory")
-        known = result["parts"]
-        if not isinstance(known, dict):
-            raise Stop(f"label: {args.name} result.json is invalid")
-        path = folder / "person.json"
-        if os.path.lexists(path):
-            prev_person_bytes = read_regular(path, f"label: {args.name} person.json", limit=JSON_LIMIT)
-            try:
-                seen = json.loads(prev_person_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                raise Stop(f"label: {args.name} person.json is invalid") from None
-            if not isinstance(seen, dict):
-                raise Stop(f"label: {args.name} person.json is invalid")
-        else:
-            prev_person_bytes, seen = None, {}
+        return apply_label(out, args)
     except Exception as exc:
         invalidate_sheet(out, exc)
         raise
+
+
+def apply_label(out, args):
+    folder = picture_folder(out, args.name)
+    result = load_json_dict(folder / "result.json", f"label: {args.name} result.json")
+    if result.get("name") != args.name:
+        raise Stop("result.json name does not match directory")
+    known = result["parts"]
+    path = folder / "person.json"
+    prev_person_bytes = read_regular(path, "person.json", JSON_LIMIT) if present(path) else None
+    seen = json.loads(prev_person_bytes.decode()) if prev_person_bytes is not None else {}
     for pair in args.pairs:
         key, _, value = pair.partition("=")
         if (key == "final" and value in ("accept", "reject")) or (key in known and value in ("ok", "broken")):
             if key == "final":                  # the word is about this file only, see review_sheet.py
-                try:
-                    seen["final_sha256"] = verify_final_for_label(folder, args.name, result)
-                except Exception:
-                    refresh_sheet_quietly(out)
-                    raise
+                if result.get("status") == "looked" or not is_sha256(result.get("final_sha256")):
+                    raise Stop(f"label: {args.name} has no final picture that matches result.json")
+                # validated_review checks the actual files against these hashes before commit.
+                seen["final_sha256"] = result["final_sha256"]
             seen[key] = value
         else:
-            raise Stop(f"label: {pair!r} is not part=ok|broken or final=accept|reject")
+            build_sheet(out)
+            print(f"STOP label: {pair!r} is not part=ok|broken or final=accept|reject")
+            return 1
     # Validate the whole output folder and render sheet.html BEFORE mutating person.json.
-    page = render_sheet_bytes(out, person_overrides={args.name: seen})
-    hand_edit.save(folder, "person.json", json.dumps(seen, sort_keys=True).encode(), overwrite=True)
-    try:
-        hand_edit.save(out, "sheet.html", page, overwrite=True)
-    except Exception as exc:
-        try:
-            if prev_person_bytes is None:
-                path.unlink()
-            else:
-                hand_edit.save(folder, "person.json", prev_person_bytes, overwrite=True)
-        except OSError:
-            pass
-        invalidate_sheet(out, exc)
-        raise
+    page, _ = validated_review(out, {args.name: seen})
+    data = json.dumps(seen, sort_keys=True).encode()
+    if len(data) > JSON_LIMIT:
+        raise Stop("person.json too large")
+    commit_label(out, folder, prev_person_bytes, data, page)
     print(f"PASS label {args.name} {len(seen.keys() - {'final_sha256'})}")
     return 0
 
 
-def scores(out, person_overrides=None):
-    """Per kind: the first AI verdict on the original picture against the person's label."""
-    overrides = person_overrides or {}
+def score_rows(rows, overrides):
+    table = {}
+    for r, folder in rows:
+        path = folder / "person.json"
+        person = load_json_dict(path, f"{r['name']}: person.json") if present(path) else {}
+        if r["name"] in overrides:
+            person = overrides[r["name"]]
+        for pid, part in r["parts"].items():
+            if pid not in person or not part["before"]:
+                continue
+            row = table.setdefault(part["kind"], dict(caught=0, missed=0, false_alarm=0, agreed_ok=0, unsure=0))
+            ai, truth = part["before"]["verdict"], person[pid]
+            row["unsure" if ai == "unsure" else {("broken", "broken"): "caught", ("ok", "broken"): "missed",
+                ("broken", "ok"): "false_alarm", ("ok", "ok"): "agreed_ok"}[ai, truth]] += 1
+    return table
+
+
+def scores(out):
     try:
-        table = {}
-        for r, folder in result_entries(out):
-            path = folder / "person.json"
-            person = load_json_dict(path, f"{r['name']}: person.json") if os.path.lexists(path) else {}
-            if r["name"] in overrides:
-                person = overrides[r["name"]]
-            for pid, part in r["parts"].items():
-                if pid not in person or not part["before"]:
-                    continue
-                row = table.setdefault(part["kind"], dict(caught=0, missed=0, false_alarm=0, agreed_ok=0, unsure=0))
-                ai, truth = part["before"]["verdict"], person[pid]
-                row["unsure" if ai == "unsure" else {("broken", "broken"): "caught", ("ok", "broken"): "missed",
-                    ("broken", "ok"): "false_alarm", ("ok", "ok"): "agreed_ok"}[ai, truth]] += 1
-        return table
+        return validated_review(out)[1]
     except Exception as exc:
         invalidate_sheet(out, exc)
         raise
@@ -944,32 +947,24 @@ def invalidate_sheet(out, exc):
     reason = str(exc) if isinstance(exc, Stop) else type(exc).__name__
     sheet_path = Path(out) / "sheet.html"
     try:
-        if os.path.lexists(sheet_path):
-            sheet_path.unlink()
-        hand_edit.save(out, "sheet.html", review_sheet.render_error(reason).encode(), overwrite=True)
+        save_atomic(sheet_path, review_sheet.render_error(reason).encode())
     except Exception:
-        try:
-            sheet_path.unlink()
-        except OSError:
-            pass
+        sheet_path.unlink(missing_ok=True)
+        sync_directory(out)
 
 
-def render_sheet_bytes(out, person_overrides=None):
+def validated_review(out, overrides=None):
     import review_sheet
-    try:
-        check_single_file(Path(out) / "sheet.html", "sheet.html")
-        rows = result_entries(out)
-        return review_sheet.render(rows, scores(out, person_overrides=person_overrides),
-                                   person_overrides=person_overrides).encode()
-    except Exception as exc:
-        invalidate_sheet(out, exc)
-        raise
+    check_single_file(Path(out) / "sheet.html", "sheet.html")
+    rows = result_entries(out)
+    table = score_rows(rows, overrides or {})
+    return review_sheet.render(rows, table, person_overrides=overrides).encode(), table
 
 
 def build_sheet(out):
-    page = render_sheet_bytes(out)
     try:
-        hand_edit.save(out, "sheet.html", page, overwrite=True)
+        page, _ = validated_review(out)
+        save_atomic(Path(out) / "sheet.html", page)
     except Exception as exc:
         invalidate_sheet(out, exc)
         raise
@@ -978,6 +973,11 @@ def build_sheet(out):
 def cmd_sheet(args):
     out = hand_edit.private_folder(args.out)
     with hand_edit.folder_lock(out):
+        try:
+            recover_label(out)
+        except Exception as exc:
+            invalidate_sheet(out, exc)
+            raise
         build_sheet(out)
     print("PASS sheet")
     return 0

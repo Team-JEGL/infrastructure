@@ -2,6 +2,7 @@
 post-processing, face boxes, masks, compositing, money, resume and the sheet run for real."""
 import base64
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 from urllib.parse import urlsplit
 import zlib
 
@@ -1236,7 +1238,7 @@ class Flow(unittest.TestCase):
                     rc, _ = run_cli("sheet", "--out", str(self.out))
                     self.assertEqual(rc, 1)
                     assert_no_stale_approval()
-                    if fname in ("result.json", "person.json"):
+                    if fname in ("result.json", "person.json", "source.json", "original.png", "final.png"):
                         setup_two_approved(edited=False)
                         fp = self.out / "p01" / fname
                         fp.unlink()
@@ -1342,17 +1344,14 @@ class Flow(unittest.TestCase):
             with self.subTest(rollback_initial=initial):
                 setup_two(label_p01=initial)
                 prev = (self.out / "p01" / "person.json").read_bytes() if initial else None
-                real_save = hand_edit.save
+                replace = os.replace
 
-                def fail_sheet_save(folder, name, data, overwrite=False):
-                    if name == "sheet.html" and "검증에 실패".encode() not in data:
-                        raise OSError("simulated disk error")
-                    return real_save(folder, name, data, overwrite=overwrite)
-                hand_edit.save = fail_sheet_save
-                try:
+                def fail_sheet_save(src, dst):
+                    if dst.name == "sheet.html":
+                        raise OSError(errno.ENOSPC, "simulated disk error")
+                    return replace(src, dst)
+                with mock.patch.object(os, "replace", fail_sheet_save):
                     self.assertEqual(run_cli("label", "--out", str(self.out), "p01", "final=accept")[0], 1)
-                finally:
-                    hand_edit.save = real_save
                 if prev is None:
                     self.assertFalse(os.path.lexists(self.out / "p01" / "person.json"))
                 else:
@@ -1384,7 +1383,7 @@ class Flow(unittest.TestCase):
                     self.assertEqual(run_cli("sheet", "--out", str(self.out))[0], 1)
                     assert_no_stale_approval()
                 self.assertEqual(ext.read_bytes(), ext_before)
-                if fname in ("result.json", "person.json"):
+                if fname in ("result.json", "person.json", "source.json", "original.png", "final.png"):
                     outside = setup_two(label_p01=("hand-1=ok", "final=accept"))
                     target = self.out / "p01" / fname
                     ext = outside / fname
@@ -1429,6 +1428,111 @@ class Flow(unittest.TestCase):
             (self.out / "p01").rmdir()
             self.assertEqual(run_cli("label", "--out", str(self.out), "p01", "final=reject")[0], 1)
             assert_no_stale_approval()
+
+    def test_missing_or_corrupt_review_inputs_fail_all_commands(self):
+        self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+        folder = self.out / "p01"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(art_review.main(["label", "--out", str(self.out), "p01", "final=accept"]), 0)
+            page = self.out / "sheet.html"
+            approved = page.read_bytes()
+            for name, broken in (("final.png", None), ("final.png", b"broken"), ("original.png", None),
+                                 ("source.json", None), ("person.json", b'{"final":"invalid"}'),
+                                 ("person.json", b'{"final":"reject","final":"accept"}'),
+                                 (art_review.JOURNAL, b"corrupt")):
+                path = (self.out if name == art_review.JOURNAL else folder) / name
+                old = path.read_bytes() if path.exists() else None
+                if broken is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(broken)
+                for command in ("sheet", "score", "label"):
+                    with self.subTest(name=name, broken=broken, command=command):
+                        page.write_bytes(approved)
+                        args = ["p01", "final=reject"] if command == "label" else []
+                        self.assertEqual(art_review.main([command, "--out", str(self.out), *args]), 1)
+                        self.assertNotIn("사람 판정:", page.read_text())
+                        self.assertEqual(path.read_bytes() if path.exists() else None, broken)
+                if old is not None:
+                    path.write_bytes(old)
+                else:
+                    path.unlink()
+
+    def test_label_io_faults_and_restart(self):
+        self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+        person = self.out / "p01" / "person.json"
+        page = self.out / "sheet.html"
+        journal = self.out / art_review.JOURNAL
+
+        def cli(command, *args):
+            with contextlib.redirect_stdout(io.StringIO()):
+                return art_review.main([command, "--out", str(self.out), *args])
+
+        def inject(fn, nth, code):
+            calls = 0
+
+            def faulty(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == nth:
+                    raise OSError(code, "injected")
+                return fn(*args, **kwargs)
+            return faulty
+
+        for initial in (None, "accept", "reject"):
+            person.unlink(missing_ok=True)
+            if initial:
+                self.assertEqual(cli("label", "p01", "hand-1=ok", "final=" + initial), 0)
+            previous = person.read_bytes() if initial else None
+            value = "final=reject" if initial == "accept" else "final=accept"
+            for code in (errno.ENOSPC, errno.EIO):
+                # person, page, spare, undo file, then directory syncs for undo, person, page, commit.
+                for op, count in (("write", 4), ("fsync", 8), ("replace", 3)):
+                    for nth in range(1, count + 1):
+                        with self.subTest(initial=initial, code=code, op=op, nth=nth):
+                            with mock.patch.object(os, op, inject(getattr(os, op), nth, code)):
+                                self.assertEqual(cli("label", "p01", value), 1)
+                            self.assertEqual(person.read_bytes() if person.exists() else None, previous)
+                            self.assertFalse(page.exists() and "사람 판정:" in page.read_text())
+                            self.assertEqual(cli("sheet"), 0)
+                            self.assertEqual("사람 판정: 사용<" in page.read_text(), initial == "accept")
+                            self.assertEqual("사람 판정: 사용 안 함<" in page.read_text(), initial == "reject")
+                            self.assertFalse(journal.exists())
+                            self.assertFalse(list(self.out.rglob(".review-*")))
+
+                # Fail publication and then restoration. A new process must see the barrier.
+                replace, unlink = os.replace, os.unlink
+
+                def fail_replace(src, dst):
+                    if dst == page or (dst == person and src.read_bytes() == previous):
+                        raise OSError(code, "injected")
+                    return replace(src, dst)
+
+                def fail_unlink(path, **kwargs):
+                    if path == person:
+                        raise OSError(code, "injected")
+                    return unlink(path, **kwargs)
+
+                with self.subTest(initial=initial, recovery=code):
+                    with mock.patch.object(os, "replace", fail_replace), mock.patch.object(os, "unlink", fail_unlink):
+                        self.assertEqual(cli("label", "p01", value), 1)
+                        self.assertFalse(person.exists())
+                        self.assertEqual(cli("sheet"), 1)
+                    self.assertTrue(journal.exists())
+                    for op in (("write", "fsync") if initial else ("fsync",)):
+                        with mock.patch.object(os, op, inject(getattr(os, op), 1, code)):
+                            self.assertEqual(cli("sheet"), 1)
+                        self.assertTrue(journal.exists())
+                    self.assertFalse(page.exists() and "사람 판정:" in page.read_text())
+                    for command, args, expected in (("score", [], 1), ("label", ["p01", value], 1), ("sheet", [], 0)):
+                        run = subprocess.run([sys.executable, "-B", str(HERE / "art_review.py"), command,
+                                              "--out", str(self.out), *args], capture_output=True, timeout=30)
+                        self.assertEqual(run.returncode, expected, run.stdout)
+                        if expected:
+                            self.assertIn(b"unfinished label transaction", run.stdout)
+                    self.assertEqual(person.read_bytes() if person.exists() else None, previous)
+                    self.assertEqual("사람 판정: 사용<" in page.read_text(), initial == "accept")
+                    self.assertFalse(journal.exists())
 
     def test_bad_plans(self):
         good = self.item()

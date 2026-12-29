@@ -1,13 +1,11 @@
 """One private page: what the AI said, before and after, and where a person should look first."""
 import hashlib
 import html
-import json
-import os
 from pathlib import Path
 import re
-import stat
 
 from fal_edit import Stop
+from review_files import is_sha256, load_json_dict, present, read_regular
 import hands
 import parts as parts_
 import sheet
@@ -29,40 +27,7 @@ KIND = {"hand": "손", "face": "얼굴"}
 COUNT = dict(caught="맞게 찾음", missed="놓침", false_alarm="잘못 지적함", agreed_ok="맞게 넘어감", unsure="모르겠다고 함")
 e = html.escape
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
-SHA256 = re.compile(r"[0-9a-f]{64}")
-JSON_LIMIT = 1_048_576
 IMAGE_LIMIT = 16 * 1024 * 1024
-
-
-def is_sha256(value):
-    return type(value) is str and bool(SHA256.fullmatch(value))
-
-
-def read_regular(path, what, limit=None):
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        raise Stop(f"{what} missing") from None
-    except OSError:
-        raise Stop(f"{what} is not a regular file") from None
-    with os.fdopen(fd, "rb") as f:
-        info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise Stop(f"{what} is not a single regular file")
-        data = f.read() if limit is None else f.read(limit + 1)
-    if limit is not None and len(data) > limit:
-        raise Stop(f"{what} too large")
-    return data
-
-
-def load_json_dict(path, what):
-    try:
-        data = json.loads(read_regular(path, what, limit=JSON_LIMIT).decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        raise Stop(f"{what} is invalid") from None
-    if not isinstance(data, dict):
-        raise Stop(f"{what} is invalid")
-    return data
 
 
 def words(judgement):
@@ -79,32 +44,28 @@ def figure(image, caption, size=900):
 
 def picture(result, folder, person_override=None):
     folder = Path(folder)
-    if not os.path.lexists(folder) or folder.is_symlink() or not folder.is_dir():
+    if not present(folder) or folder.is_symlink() or not folder.is_dir():
         raise Stop(f"{folder.name}: picture directory is invalid")
     name = result.get("name")
     if type(name) is not str or not NAME.fullmatch(name) or name != folder.name:
         raise Stop(f"{folder.name}: result.json name does not match directory")
 
-    def load(fname):
+    def load(fname, optional):
         path = folder / fname
-        if not os.path.lexists(path):
+        if optional and not present(path):
             return None
         return parts_.decode(read_regular(path, f"{name}: {fname}", limit=IMAGE_LIMIT))
 
     orig_data = read_regular(folder / "original.png", f"{name}: original.png", limit=IMAGE_LIMIT)
     orig_digest = hashlib.sha256(orig_data).hexdigest()
     original = parts_.decode(orig_data)
-    orig_verified = False
-    source_path = folder / "source.json"
-    if os.path.lexists(source_path):
-        source = load_json_dict(source_path, f"{name}: source.json")
-        if not is_sha256(source.get("image_sha256")) or orig_digest != source["image_sha256"]:
-            raise Stop(f"{name}: original.png differs from source.json")
-        orig_verified = True
-    if "original_sha256" in result:
-        if not is_sha256(result["original_sha256"]) or orig_digest != result["original_sha256"]:
-            raise Stop(f"{name}: original.png differs from result.json")
-        orig_verified = True
+    source = load_json_dict(folder / "source.json", f"{name}: source.json")
+    if orig_digest != source.get("image_sha256"):
+        raise Stop(f"{name}: original.png differs from source.json")
+    if "original_sha256" in result and orig_digest != result["original_sha256"]:
+        raise Stop(f"{name}: original.png differs from result.json")
+    if type(result["edited"]) is not bool or not isinstance(result["parts"], dict):
+        raise Stop(f"{name}: result.json is invalid")
     final, final_digest = None, None
     final_path = folder / "final.png"
     if "final_sha256" in result:
@@ -115,12 +76,26 @@ def picture(result, folder, person_override=None):
         if final_digest != result["final_sha256"]:
             raise Stop(f"{name}: final.png differs from result.json")
         final = parts_.decode(data)
-    elif result["status"] != "looked" and os.path.lexists(final_path):
-        final_digest = hashlib.sha256(read_regular(final_path, f"{name}: final.png", limit=IMAGE_LIMIT)).hexdigest()
+    elif result["status"] != "looked" or present(final_path):
+        data = read_regular(final_path, f"{name}: final.png", limit=IMAGE_LIMIT)
+        parts_.decode(data)
+        final_digest = hashlib.sha256(data).hexdigest()
     if result["status"] != "looked" and not result["edited"] and final_digest is not None and orig_digest != final_digest:
         raise Stop(f"{name}: original.png differs from final.png")
     person_path = folder / "person.json"
-    person = load_json_dict(person_path, f"{name}: person.json") if os.path.lexists(person_path) else {}
+    person = load_json_dict(person_path, f"{name}: person.json") if present(person_path) else {}
+    for labels in (person, person_override):
+        if labels is None:
+            continue
+        for key, value in labels.items():
+            if key == "final":
+                valid = value in ("accept", "reject")
+            elif key == "final_sha256":
+                valid = "final" in labels and (value in (None, "") or is_sha256(value))
+            else:
+                valid = key in result["parts"] and value in ("ok", "broken")
+            if not valid:
+                raise Stop(f"{name}: person.json is invalid")
     if person_override is not None:
         person = person_override
     boxes = original.copy()
@@ -136,7 +111,7 @@ def picture(result, folder, person_override=None):
         out.append("<p>이 파일에는 AI 그림 표시가 없습니다.</p>")
     if not any(p["kind"] == "hand" for p in result["parts"].values()):
         out.append("<p>손을 찾지 못했습니다. 손이 보이는 그림이면 직접 봐 주세요.</p>")
-    valid_final = (result["status"] != "looked" and orig_verified
+    valid_final = (result["status"] != "looked"
                    and is_sha256(result.get("final_sha256"))
                    and final_digest == result["final_sha256"]
                    and is_sha256(person.get("final_sha256"))
@@ -156,7 +131,7 @@ def picture(result, folder, person_override=None):
             step = edit.get("step")
             if type(step) is not int or step < 1:
                 raise Stop(f"{name}: result.json edits invalid")
-            candidate = load(f"candidate-{step}.png")
+            candidate = load(f"candidate-{step}.png", edit.get("why") in ("damaged_edit", "edit_failed"))
             if candidate:
                 views += figure(parts_.view(candidate, p["box"]), f"다시 그림 {step} · "
                                 + ("씀" if edit["kept"] else "안 씀"), 360)
