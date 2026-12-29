@@ -79,8 +79,11 @@ def picture(token, batch, item, call=post, get=fetch, sleep=time.sleep, clock=ti
         sleep(POLL_SECONDS)
     if type(answer.get("id")) is not str or not JOB.fullmatch(answer["id"]):
         raise Stop("image API returned an unexpected job id")
-    meta = answer["metadata"]
-    png = get(answer["url"])
-    generation = {k: meta["generation"][k] for k in ("num_inference_steps", "guidance_scale", "acceleration")}
-    return png, dict(image_sha256=hashlib.sha256(png).hexdigest(), seed=meta["seed"], generation=generation,
-                     loras=loras(meta["lora_version"]), job=answer["id"])
+    try:
+        meta, url = answer["metadata"], answer["url"]
+        generation = {k: meta["generation"][k] for k in ("num_inference_steps", "guidance_scale", "acceleration")}
+        facts = dict(seed=meta["seed"], generation=generation, loras=loras(meta["lora_version"]), job=answer["id"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise Stop("image API answer lacks the facts of the picture") from None
+    png = get(url)
+    return png, dict(facts, image_sha256=hashlib.sha256(png).hexdigest())

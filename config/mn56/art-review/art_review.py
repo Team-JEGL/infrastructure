@@ -38,9 +38,10 @@ MAX_PICTURES = 10
 MAX_BATCH_USD = 1.00
 MAX_PICTURE_USD = 0.20
 MAX_EDITS = 2                 # per picture
-# https://fal.ai/models/fal-ai/flux-2/lora/llms.txt (2026-12-29): $0.021 per megapixel, more for LoRAs over 2 GB
-# in total (2-3 GB x1.5). One preset picture is at most 1024x1024; counted as 2 MP.
-DRAW_USD = 0.042
+# https://fal.ai/models/fal-ai/flux-2/lora/llms.txt (2026-12-29): $0.021 per megapixel, up to x2.5 for LoRAs over
+# 2 GB in total. One preset picture is at most 1024x1024; counted as 2 MP. Never lowered afterwards: the image API
+# answers with LoRA names, and nothing ties a name to a file of a known size.
+DRAW_USD = 0.105
 SIZES = ("square_hd", "square", "portrait_4_3", "portrait_16_9", "landscape_4_3", "landscape_16_9")
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 STORED = ("image_sha256", "seed", "generation", "loras")
@@ -64,11 +65,6 @@ def ascii_text(value, limit, what, empty=False):
             value and not value.isprintable()):
         raise Stop(f"plan: {what}")
     return value
-
-
-def surcharge(loras):
-    """The price factor for the largest possible LoRA files: illustrator keeps at most 1 GB per version."""
-    return 1 if len(loras) <= 2 else 1.5    # at most 3 LoRAs; "over 2GB" starts with the third
 
 
 def load_plan(path):
@@ -166,7 +162,7 @@ def spent(records):
     usd, actual = {}, {}
     for r in records:
         if r.get("event") == "intent":
-            usd[r["k"]] = r["usd_estimate"]
+            usd[r["k"]] = max(r["usd_estimate"], DRAW_USD) if r["k"] == "draw" else r["usd_estimate"]
         if r.get("event") == "result" and type(r.get("usd_actual")) is float:
             actual[r["k"]] = r["usd_actual"]
     return round(sum(max(v, actual.get(k, 0)) for k, v in usd.items()), 6)
@@ -294,13 +290,12 @@ class Picture:
                 raise Stop(f"{self.item['name']}: image sha256 differs from the plan")
             facts = {k: self.item[k] for k in STORED}
         else:
-            usd = round(DRAW_USD * surcharge(self.item["loras"]), 6)
             if self.ledger.attempts().get("draw"):
                 self.tools["budget"].check()
-            elif not self.tools["budget"].allows(self.ledger, usd):
+            elif not self.tools["budget"].allows(self.ledger, DRAW_USD):
                 raise NoBudget
             else:
-                self.ledger.add(k="draw", event="intent", usd_estimate=usd)
+                self.ledger.add(k="draw", event="intent", usd_estimate=DRAW_USD)
             try:
                 png, facts = draw.picture(self.tools["token"], self.plan["batch"], self.item,
                                           **self.tools.get("draw", {}))
@@ -343,6 +338,8 @@ class Picture:
         if data is None:
             return None
         kept = json.loads(data)
+        if not isinstance(kept, dict) or set(kept) != {"answer", "cost"}:
+            raise Halt(f"{self.item['name']}: {step}.json was saved by an older version; use a new --out folder")
         if kept["cost"] is not None and kept["cost"] > usd:
             raise Halt(f"review cost ${kept['cost']:.4f}, above the ${usd:.4f} estimate; update reviewers.json first")
         return kept["answer"]
@@ -361,7 +358,8 @@ class Picture:
         client = self.tools["client"]
         if self.tools.get("unit") is None and step not in self.ledger.attempts():
             self.tools["unit"] = client.price()
-        usd = round(fal_edit.estimate(self.tools.get("unit") or 0, size) * surcharge(plan["loras"]), 6)
+        # No LoRA surcharge: hand-edit names the files itself, two at most, and illustrator stores at most 1 GB each.
+        usd = fal_edit.estimate(self.tools.get("unit") or 0, size)
 
         def submit():
             return client.submit(fal_edit.payload(plan, hand_edit.png_bytes(image.crop(box)), size, seed,

@@ -402,12 +402,83 @@ class Flow(unittest.TestCase):
         item = dict(name="new", prompt="a baker with a tray", image_size="square_hd",
                     loras=ONE + [dict(version="v0002", scale=0.3)])
         self.assertEqual(self.run_(fal, item, drawing=drawing), 0)
-        self.assertEqual(self.result("new")["status"], "fixed")
+        # The drawing is counted at its dearest, so a redraw no longer fits under the cap of one picture.
+        self.assertEqual((self.result("new")["reasons"], fal.edits), (["budget", "part_broken"], []))
         self.assertEqual({k for k, _ in calls}, {"art-review:t1:new"})
-        self.assertEqual([x["scale"] for x in fal.edits[0]["loras"]], [1.0, 0.3])
         self.assertIn("1 to draw", self.confirmed[0])
         self.assertEqual(self.run_(FakeFal([]), item, drawing=drawing), 0)
         self.assertEqual(len(calls), 2)
+        # The same file can be repaired as a stored picture, with the LoRAs it was drawn with.
+        facts = json.loads((self.out / "new" / "source.json").read_text())
+        stored = dict(self.item("again"), **{k: facts[k] for k in art_review.STORED})
+        self.out = self.dir / "second"
+        fal = FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}, compare(OK)])
+        self.assertEqual(self.run_(fal, stored), 0)
+        self.assertEqual(self.result("again")["status"], "fixed")
+        self.assertEqual([x["scale"] for x in fal.edits[0]["loras"]], [1.0, 0.3])
+
+    def test_drawing_is_counted_at_its_dearest(self):
+        """Whatever the image API answers, 0.105 stays counted: 0.12 leaves no room for a review."""
+        item, good = dict(name="a-new", prompt="x", loras=ONE), {"parts": {"hand-1": OK}, "whole": OK}
+        three = self.drawn("v0001:1+v0002:0.3+v0003:0.5")
+        no_facts = 200, dict(id=JOB, state="stored", url="u")
+        answers = dict(same=self.drawn(), other=three, no_facts=no_facts, no_version=self.drawn(None),
+                       refused=(503, {"error": "unavailable"}), lost=None)
+        for name, answer in answers.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                self.out = Path(d) / "out"
+                calls = []
+
+                def api(*a):
+                    calls.append(a)
+                    if answer is None:
+                        raise ConnectionResetError
+                    return answer
+                drawing = dict(call=api, get=lambda url: self.data, sleep=lambda s: None)
+                ledger = fal_edit.Ledger(str(self.out / "a-new"))
+                for _ in range(2):              # the first run, then resuming it
+                    fal = FakeFal([good, good])
+                    try:
+                        self.run_(fal, item, self.item("b-stored"), usd=0.12, drawing=drawing)
+                    except art_review.Halt:
+                        self.assertEqual(name, "other")
+                    self.assertEqual(fal.log, [])
+                    self.assertEqual(art_review.spent(ledger.records()), 0.105)
+                self.assertEqual(len([r for r in ledger.records() if r["event"] == "intent"]), 1)
+                if answer is None:              # answered at last: still counted, still no room
+                    answer = self.drawn()
+                    fal = FakeFal([good, good])
+                    self.assertEqual(self.run_(fal, item, self.item("b-stored"), usd=0.12, drawing=drawing), 0)
+                    self.assertEqual((fal.log, self.result("a-new")["reasons"]), ([], ["budget"]))
+        self.out = self.dir / "low"
+        calls.clear()
+        self.assertEqual(self.run_(FakeFal([]), item, usd=0.104, drawing=drawing), 1)
+        self.assertEqual(calls, [])
+
+    def test_drawing_recorded_with_an_older_estimate(self):
+        drawing = dict(call=lambda *a: self.drawn(), get=lambda url: self.data)
+        item = dict(name="new", prompt="x", loras=ONE)
+        self.assertEqual(self.run_(FakeFal([]), item, usd=0.11, drawing=drawing), 0)
+        path = self.out / "new" / "ledger.jsonl"
+        path.write_text(path.read_text().replace("0.105", "0.042"))
+        fal = FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])
+        self.assertEqual(self.run_(fal, item, usd=0.12, drawing=drawing), 0)
+        self.assertEqual((fal.log, self.result("new")["reasons"]), ([], ["budget"]))
+
+    def test_older_review_file_is_named(self):
+        self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+        data = json.dumps({"output": "{}", "usage": {"cost": 0.01}}).encode()
+        (self.out / "p01" / "review.json").write_bytes(data)
+        path = self.out / "p01" / "ledger.jsonl"
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        for r in records:
+            if r["event"] == "result":
+                r["sha256"] = hashlib.sha256(data).hexdigest()
+        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        fal = FakeFal([])
+        with self.assertRaisesRegex(art_review.Halt, "review.json.*older version.*new --out folder"):
+            self.run_(fal)
+        self.assertEqual(fal.log, [])
 
     def test_image_api_refusal_leaves_the_rest_running(self):
         drawing = dict(call=lambda *a: (429, {"error": "daily_limit"}), sleep=lambda s: None)
@@ -697,7 +768,7 @@ class Pieces(unittest.TestCase):
         self.assertLessEqual(len(reviewer.SYSTEM) + len(reviewer.review_prompt(longest, "s" * 300, "h" * 120)),
                              reviewer.TEXT_TOKENS)
         self.assertGreaterEqual(reviewer.IMAGE_TOKENS, 2240)
-        self.assertEqual([art_review.surcharge([{}] * n) for n in (1, 2, 3)], [1, 1, 1.5])
+        self.assertEqual(art_review.DRAW_USD, round(2 * 0.021 * 2.5, 6))
         self.assertEqual(reviewer.cost({"usage": {"cost": 150}}), 150.0)
 
     def test_ticket(self):
