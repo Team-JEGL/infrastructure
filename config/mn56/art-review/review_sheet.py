@@ -2,6 +2,7 @@
 import hashlib
 import html
 import json
+import re
 
 from fal_edit import Stop
 import hands
@@ -24,6 +25,11 @@ ISSUE = {"extra_finger": "손가락이 더 있음", "missing_finger": "손가락
 KIND = {"hand": "손", "face": "얼굴"}
 COUNT = dict(caught="맞게 찾음", missed="놓침", false_alarm="잘못 지적함", agreed_ok="맞게 넘어감", unsure="모르겠다고 함")
 e = html.escape
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def is_sha256(value):
+    return type(value) is str and bool(SHA256.fullmatch(value))
 
 
 def words(judgement):
@@ -42,12 +48,39 @@ def picture(result, folder):
     def load(name):
         path = folder / name
         return parts_.decode(path.read_bytes()) if path.exists() else None
-    original, final = load("original.png"), None
+    try:
+        orig_data = (folder / "original.png").read_bytes()
+    except OSError:
+        raise Stop(f"{result['name']}: original.png missing") from None
+    orig_digest = hashlib.sha256(orig_data).hexdigest()
+    original = parts_.decode(orig_data)
+    orig_verified = False
+    source_path = folder / "source.json"
+    if source_path.exists():
+        source = json.loads(source_path.read_text())
+        if not is_sha256(source.get("image_sha256")) or orig_digest != source["image_sha256"]:
+            raise Stop(f"{result['name']}: original.png differs from source.json")
+        orig_verified = True
+    if "original_sha256" in result:
+        if not is_sha256(result["original_sha256"]) or orig_digest != result["original_sha256"]:
+            raise Stop(f"{result['name']}: original.png differs from result.json")
+        orig_verified = True
+    final, final_digest = None, None
     if "final_sha256" in result:
-        data = (folder / "final.png").read_bytes()
-        if hashlib.sha256(data).hexdigest() != result["final_sha256"]:
+        if not is_sha256(result["final_sha256"]):
+            raise Stop(f"{result['name']}: final.png differs from result.json")
+        try:
+            data = (folder / "final.png").read_bytes()
+        except OSError:
+            raise Stop(f"{result['name']}: final.png differs from result.json") from None
+        final_digest = hashlib.sha256(data).hexdigest()
+        if final_digest != result["final_sha256"]:
             raise Stop(f"{result['name']}: final.png differs from result.json")
         final = parts_.decode(data)
+    elif result["status"] != "looked" and (folder / "final.png").exists():
+        final_digest = hashlib.sha256((folder / "final.png").read_bytes()).hexdigest()
+    if result["status"] != "looked" and not result["edited"] and final_digest is not None and orig_digest != final_digest:
+        raise Stop(f"{result['name']}: original.png differs from final.png")
     person = json.loads((folder / "person.json").read_text()) if (folder / "person.json").exists() else {}
     boxes = original.copy()
     if result["parts"]:
@@ -62,7 +95,13 @@ def picture(result, folder):
         out.append("<p>이 파일에는 AI 그림 표시가 없습니다.</p>")
     if not any(p["kind"] == "hand" for p in result["parts"].values()):
         out.append("<p>손을 찾지 못했습니다. 손이 보이는 그림이면 직접 봐 주세요.</p>")
-    if "final" in person and person.get("final_sha256") != result.get("final_sha256"):
+    valid_final = (result["status"] != "looked" and orig_verified
+                   and is_sha256(result.get("final_sha256"))
+                   and final_digest == result["final_sha256"]
+                   and is_sha256(person.get("final_sha256"))
+                   and person["final_sha256"] == final_digest
+                   and person.get("final") in ("accept", "reject"))
+    if "final" in person and not valid_final:
         out.append("<p>사람이 본 뒤 마지막 그림이 바뀌었습니다. 이전 판정은 쓰지 않으니 다시 봐 주세요.</p>")
     elif "final" in person:
         out.append(f"<p>사람 판정: {'사용' if person['final'] == 'accept' else '사용 안 함'}</p>")

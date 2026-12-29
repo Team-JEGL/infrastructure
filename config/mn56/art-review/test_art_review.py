@@ -803,6 +803,169 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.run_(fal), 0)
         self.assertEqual((self.result()["reasons"], fal.log), (["empty_picture"], []))
 
+    def test_new_picture_empty_loras_refused_even_if_hand_edit_allows_empty(self):
+        real_check = fal_edit.check_plan
+
+        def allow_empty(plan):
+            if plan.get("loras") == []:
+                return real_check(dict(plan, loras=ONE))
+            return real_check(plan)
+        fal_edit.check_plan = allow_empty
+        self.addCleanup(setattr, fal_edit, "check_plan", real_check)
+        calls = []
+        drawing = dict(call=lambda *a: calls.append(a) or self.drawn(), get=lambda url: self.data)
+        item = dict(name="new", prompt="a girl holding a lantern", loras=[])
+        fal = FakeFal([])
+        with self.assertRaises(Stop):
+            self.run_(fal, item, drawing=drawing)
+        self.assertEqual((calls, fal.log, self.confirmed), ([], [], []))
+        # Even bypassing load_plan, Picture.source() must refuse before calling draw.picture.
+        plan = dict(batch="t1", reviewer=MODEL, trigger="trig", pictures=[item])
+        pic = art_review.Picture(self.out, plan, dict(item, image_size="square_hd", subject="", hands="five fingers"),
+                                 dict(budget=art_review.Budget(self.out, 1.0), token=TOKEN, draw=drawing))
+        with self.assertRaises(Stop):
+            pic.source()
+        self.assertEqual(calls, [])
+
+    def test_missing_hash_or_image_mismatch_never_shows_old_approval(self):
+        def label(*pairs):
+            with contextlib.redirect_stdout(io.StringIO()):
+                return art_review.main(["label", "--out", str(self.out), "p01", *pairs])
+
+        def rebuild():
+            text = io.StringIO()
+            with contextlib.redirect_stdout(text):
+                code = art_review.main(["sheet", "--out", str(self.out)])
+            return code, text.getvalue()
+
+        # 1. Looked-at picture (no final_sha256) with legacy or null-hash person.json must not show approval.
+        args = types.SimpleNamespace(plan=self.plan(self.item()), models=None, out=str(self.out))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(art_review.cmd_look(args, models=FakeModels([self.HAND])), 0)
+        for payload in ({"final": "accept"}, {"final": "accept", "final_sha256": None},
+                        {"final": "accept", "final_sha256": ""}):
+            (self.out / "p01" / "person.json").write_text(json.dumps(payload))
+            art_review.build_sheet(self.out)
+            html = (self.out / "sheet.html").read_text()
+            self.assertNotIn("사람 판정: 사용<", html)
+            self.assertIn("다시 봐 주세요", html)
+
+        # 2. Reviewed picture whose result.json lacks final_sha256 (older format) with legacy person.json.
+        with tempfile.TemporaryDirectory() as d:
+            self.out = Path(d) / "out"
+            self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+            r = self.result()
+            r.pop("final_sha256", None)
+            (self.out / "p01" / "result.json").write_text(json.dumps(r))
+            (self.out / "p01" / "person.json").write_text('{"final": "accept"}')
+            art_review.build_sheet(self.out)
+            html = (self.out / "sheet.html").read_text()
+            self.assertNotIn("사람 판정: 사용<", html)
+            self.assertIn("다시 봐 주세요", html)
+            self.assertEqual(label("final=accept"), 1)
+            self.assertEqual((self.out / "p01" / "person.json").read_text(), '{"final": "accept"}')
+
+        # 3. Unedited picture: original.png tampered or final.png != original.png or final.png missing.
+        other = png(picture(seed=9))
+        other_sha = hashlib.sha256(other).hexdigest()
+        with tempfile.TemporaryDirectory() as d:
+            self.out = Path(d) / "out"
+            self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+            self.assertEqual(label("final=accept"), 0)
+            (self.out / "p01" / "original.png").write_bytes(other)
+            self.assertEqual(rebuild()[0], 1)
+            self.assertEqual(label("final=reject"), 1)
+            self.assertEqual(json.loads((self.out / "p01" / "person.json").read_text())["final"], "accept")
+
+        with tempfile.TemporaryDirectory() as d:
+            self.out = Path(d) / "out"
+            self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+            self.assertEqual(label("final=accept"), 0)
+            # Even if final.png, result.json and person.json agree on another image, unedited final must match original.
+            (self.out / "p01" / "final.png").write_bytes(other)
+            r = self.result()
+            r["final_sha256"] = other_sha
+            (self.out / "p01" / "result.json").write_text(json.dumps(r))
+            (self.out / "p01" / "person.json").write_text(json.dumps({"final": "accept", "final_sha256": other_sha}))
+            self.assertEqual(rebuild()[0], 1)
+            self.assertEqual(label("final=reject"), 1)
+
+        with tempfile.TemporaryDirectory() as d:
+            self.out = Path(d) / "out"
+            self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+            (self.out / "p01" / "final.png").unlink()
+            code, out_text = rebuild()
+            self.assertEqual(code, 1)
+            self.assertIn("final.png", out_text)
+
+        # 4. Edited picture: original.png tampered while final.png still matches result.json.
+        with tempfile.TemporaryDirectory() as d:
+            self.out = Path(d) / "out"
+            self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}, compare(OK)])), 0)
+            self.assertEqual(label("final=accept"), 0)
+            (self.out / "p01" / "original.png").write_bytes(other)
+            self.assertEqual(rebuild()[0], 1)
+            self.assertEqual(label("final=reject"), 1)
+            self.assertEqual(json.loads((self.out / "p01" / "person.json").read_text())["final"], "accept")
+
+    def test_edit_reuse_stops_when_location_mask_or_input_changes(self):
+        broken = {"parts": {"hand-1": bad("melted")}, "whole": OK}
+
+        def setup_done():
+            self.out = Path(self.enterContext(tempfile.TemporaryDirectory())) / "out"
+            self.assertEqual(self.run_(FakeFal([broken, compare(OK)])), 0)
+            return self.final()
+
+        # 1. Location changed for the same part id ("hand-1"): must halt, no paid calls, final.png untouched.
+        first = setup_done()
+        fal = FakeFal([])
+        with self.assertRaises(art_review.Halt):
+            self.run_(fal, models=FakeModels([((420, 600, 520, 700), 0.9)]))
+        self.assertEqual((fal.log, self.final()), ([], first))
+
+        # 2. Same part id and box (review views identical), but mask changed (different arm pose): edit-1 must halt.
+        first = setup_done()
+        real_look = parts.look
+        self.addCleanup(setattr, parts, "look", real_look)
+        parts.look = lambda models, img: (
+            real_look(models, img)[0], real_look(models, img)[1], [((300.0, 500.0), (450.0, 650.0))]
+        )
+        fal = FakeFal([])
+        with self.assertRaises(art_review.Halt):
+            self.run_(fal)
+        self.assertEqual((fal.log, self.final()), ([], first))
+        parts.look = real_look
+
+        # 3. Same part id, box and mask, but input pixels changed before redraw: edit-1 must halt.
+        first = setup_done()
+        plan = art_review.load_plan(self.plan(self.item()))
+        item = plan["pictures"][0]
+        facts = json.loads((self.out / "p01" / "source.json").read_text())
+        fal = FakeFal([])
+        pic = art_review.Picture(self.out, plan, item,
+                                 dict(budget=art_review.Budget(self.out, 1.0), client=reviewer.Client(KEY, fal), r2=R2))
+        part = dict(id="hand-1", kind="hand", box=list(self.HAND[0]), score=0.9, stop=None)
+        modified = self.image.copy()
+        px = modified.getpixel((450, 650))
+        modified.putpixel((450, 650), (px[0] ^ 0xFF, px[1], px[2]))
+        with self.assertRaises(art_review.Halt):
+            pic.redraw("edit-1", 1, modified, facts, part, ["melted"], [])
+        self.assertEqual((fal.log, self.final()), ([], first))
+
+        # 4. Same part id, box, mask and input, but crop box changed directly in ledger: edit-1 must halt.
+        first = setup_done()
+        ledger_path = self.out / "p01" / "ledger.jsonl"
+        rows = [json.loads(line) for line in ledger_path.read_text().splitlines()]
+        for row in rows:
+            if row.get("k") == "edit-1" and row.get("event") == "intent":
+                for k in ("box", "part_box", "input_sha256"):
+                    row.pop(k, None)
+        ledger_path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        fal = FakeFal([])
+        with self.assertRaises(art_review.Halt):
+            self.run_(fal)
+        self.assertEqual((fal.log, self.final()), ([], first))
+
     def test_bad_plans(self):
         good = self.item()
         for item in (dict(good, prompt="한글"), dict(good, seed=-1), dict(good, name="../x"), dict(good, extra=1),

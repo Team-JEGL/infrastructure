@@ -44,8 +44,22 @@ MAX_EDITS = 2                 # per picture
 DRAW_USD = 0.105
 SIZES = ("square_hd", "square", "portrait_4_3", "portrait_16_9", "landscape_4_3", "landscape_16_9")
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 STORED = ("image_sha256", "seed", "generation", "loras")
 TOKEN_ENV = "/etc/ggyaal-illustrator/image-token.env"
+
+
+def is_sha256(value):
+    return type(value) is str and bool(SHA256.fullmatch(value))
+
+
+def images_digest(images):
+    h = hashlib.sha256()
+    for im in images:
+        rgb = im.convert("RGB")
+        h.update(f"{rgb.size[0]}x{rgb.size[1]}:".encode())
+        h.update(rgb.tobytes())
+    return h.hexdigest()
 
 
 class Pending(Exception):
@@ -101,6 +115,8 @@ def load_plan(path):
             item.setdefault("image_size", "square_hd")
             if item["image_size"] not in SIZES:
                 raise Stop(f"plan: {item['name']}: image_size")
+            if not isinstance(item["loras"], list) or not item["loras"]:
+                raise Stop(f"plan: {item['name']}: loras")
             # What the image API is expected to draw with. Checked here, before anything is paid.
             fal_edit.check_plan(edit_plan(plan, item, dict(
                 image_sha256="0" * 64, seed=0, loras=item["loras"],
@@ -234,12 +250,14 @@ class Picture:
         reserve is money that must still be there afterwards, so an edit is never bought without its check."""
         records = self.ledger.attempts().get(step, [])
         last = records[-1]["event"] if records else None
+        if last in ("intent", "unknown"):
+            raise Unknown(step)
+        if records and (records[0].get("event") != "intent" or any(records[0].get(k) != v for k, v in facts.items())):
+            raise Halt(f"{self.item['name']} {step}: recorded inputs differ; use a new --out folder")
         if last == "result":
             return self.saved(records[-1])
         if last in ("unsent", "rejected", "failed", "unsafe"):
             return None
-        if last in ("intent", "unknown"):
-            raise Unknown(step)
         client = self.tools["client"]
         if last is None:
             if not self.tools["budget"].allows(self.ledger, usd + reserve):
@@ -304,6 +322,8 @@ class Picture:
                 raise Stop(f"{self.item['name']}: image sha256 differs from the plan")
             facts = {k: self.item[k] for k in STORED}
         else:
+            if not isinstance(self.item.get("loras"), list) or not self.item["loras"]:
+                raise Stop(f"plan: {self.item['name']}: loras")
             if self.ledger.attempts().get("draw"):
                 self.tools["budget"].check()
             elif not self.tools["budget"].allows(self.ledger, DRAW_USD):
@@ -348,7 +368,8 @@ class Picture:
         data = self.paid(step, usd, lambda: self.tools["client"].submit_review(
             reviewer.body(self.plan["reviewer"], prompt, uris)), keep,
             dict(model=self.plan["reviewer"], images=len(images),
-                 prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest()))
+                 prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                 images_sha256=images_digest(images)))
         if data is None:
             return None
         kept = json.loads(data)
@@ -384,8 +405,13 @@ class Picture:
             if type(flags) is not list or len(flags) != 1 or flags[0] is not False:
                 return None                     # not downloaded
             return step + ".png", client.download(output)[0], {}
+        input_sha256 = hashlib.sha256(image.crop(box).convert("RGB").tobytes()).hexdigest()
+        image_sha256 = hashlib.sha256(image.convert("RGB").tobytes()).hexdigest()
+        prompt_sha256 = hashlib.sha256(fal_edit.edit_prompt(plan).encode()).hexdigest()
         data = self.paid(step, usd, submit, keep,
-                         dict(part=part["id"], seed=seed, size=list(size), mask_sha256=record["sha256"]),
+                         dict(part=part["id"], part_box=list(part["box"]), box=list(box), seed=seed, size=list(size),
+                              mask_sha256=record["sha256"], input_sha256=input_sha256, image_sha256=image_sha256,
+                              prompt_sha256=prompt_sha256),
                          reserve=reviewer.estimate(reviewer.table()[self.plan["reviewer"]], 2))
         if data is None:
             return None
@@ -413,7 +439,8 @@ class Picture:
             image = parts.decode(png)
         except ValueError as exc:
             raise Stop(f"{self.item['name']}: {exc}") from None
-        result = dict(name=self.item["name"], size=list(image.size), marked=pngmeta.marked(png), parts={},
+        result = dict(name=self.item["name"], size=list(image.size), marked=pngmeta.marked(png),
+                      original_sha256=hashlib.sha256(png).hexdigest(), parts={},
                       whole=None, edits=[], reasons=[], edited=False)
         found, left_out, arms = [], [], []
         if parts.flat(image):
@@ -581,7 +608,7 @@ def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=No
         budget.check()
         budget.check_actual()
         tools = dict(models=models or hands.Models(args.models), budget=budget, draw=drawing or {},
-                     r2=fal_edit.r2_credentials(args.r2_env))
+                     r2=fal_edit.r2_credentials(args.r2_env) if any(p["loras"] for p in plan["pictures"]) else None)
         if any("image" not in p for p in plan["pictures"]):
             tools["token"] = fal_edit.read_env(args.token_env, ("IMAGE_TOKEN",))["IMAGE_TOKEN"]
         tools["client"] = client_factory(fal_edit.edit_key(args.edit_env))
@@ -629,6 +656,40 @@ def cmd_label(args):
         return label_locked(out, args)
 
 
+def verify_final_for_label(folder, name, result):
+    if result.get("status") == "looked":
+        raise Stop(f"label: {name} has no final picture that matches result.json")
+    digest = result.get("final_sha256")
+    if not is_sha256(digest):
+        raise Stop(f"label: {name} has no final picture that matches result.json")
+    try:
+        final_digest = hashlib.sha256((folder / "final.png").read_bytes()).hexdigest()
+    except OSError:
+        raise Stop(f"label: {name} has no final picture that matches result.json") from None
+    if final_digest != digest:
+        raise Stop(f"label: {name} has no final picture that matches result.json")
+    try:
+        orig_digest = hashlib.sha256((folder / "original.png").read_bytes()).hexdigest()
+    except OSError:
+        raise Stop(f"label: {name} original.png is missing") from None
+    source_path = folder / "source.json"
+    orig_verified = False
+    if source_path.exists():
+        source = json.loads(source_path.read_text())
+        if not is_sha256(source.get("image_sha256")) or orig_digest != source["image_sha256"]:
+            raise Stop(f"label: {name} original.png differs from source.json")
+        orig_verified = True
+    if "original_sha256" in result:
+        if not is_sha256(result["original_sha256"]) or orig_digest != result["original_sha256"]:
+            raise Stop(f"label: {name} original.png differs from result.json")
+        orig_verified = True
+    if not orig_verified:
+        raise Stop(f"label: {name} has no recorded original hash")
+    if not result.get("edited") and orig_digest != final_digest:
+        raise Stop(f"label: {name} original.png differs from final.png")
+    return digest
+
+
 def label_locked(out, args):
     folder = out / args.name
     if not NAME.fullmatch(args.name) or not (folder / "result.json").exists():
@@ -640,13 +701,9 @@ def label_locked(out, args):
     for pair in args.pairs:
         key, _, value = pair.partition("=")
         if (key == "final" and value in ("accept", "reject")) or (key in known and value in ("ok", "broken")):
-            seen[key] = value
             if key == "final":                  # the word is about this file only, see review_sheet.py
-                final = folder / "final.png"
-                digest = result.get("final_sha256")
-                if not digest or not final.exists() or hashlib.sha256(final.read_bytes()).hexdigest() != digest:
-                    raise Stop(f"label: {args.name} has no final picture that matches result.json")
-                seen["final_sha256"] = digest
+                seen["final_sha256"] = verify_final_for_label(folder, args.name, result)
+            seen[key] = value
         else:
             raise Stop(f"label: {pair!r} is not part=ok|broken or final=accept|reject")
     hand_edit.save(folder, "person.json", json.dumps(seen, sort_keys=True).encode(), overwrite=True)
