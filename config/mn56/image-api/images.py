@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from providers import GENERATION, MODEL, SIZES, generation, lora_label, parse_loras
+from providers import GENERATION, LORA_LABEL, LORA_SCALE, MODEL, SIZES, generation, lora_label, parse_loras
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 # lora_version of an IMAGE_LORAS blend, e.g. v0001:0.8+v0002:0.4.
@@ -65,10 +65,13 @@ def _text(value, limit, *, required):
 class FreeRequest:
     prompt: str
     image_size: str = "square_hd"
+    look: str | None = None
 
     mode = "free"
 
     def __post_init__(self):
+        if self.look is not None and (not isinstance(self.look, str) or not LORA_LABEL.fullmatch(self.look)):
+            raise Rejected("invalid")
         if (
             _text(self.prompt, PROMPT_BYTES, required=True) != self.prompt
             or not isinstance(self.image_size, str)
@@ -84,10 +87,13 @@ class FreeRequest:
 class TemplateRequest:
     template: str
     text: str = ""
+    look: str | None = None
 
     mode = "template"
 
     def __post_init__(self):
+        if self.look is not None and (not isinstance(self.look, str) or not LORA_LABEL.fullmatch(self.look)):
+            raise Rejected("invalid")
         if (
             not isinstance(self.template, str)
             or not IDENT.fullmatch(self.template)
@@ -103,16 +109,20 @@ def parse(body):
     """Strictly parse a JSON object. Unknown keys (model, price, bucket...) fail."""
     if not isinstance(body, dict):
         raise Rejected("invalid")
+    if "look" in body and body["look"] is None:
+        raise Rejected("invalid")
     mode = body.get("mode", "free")
-    if mode == "free" and set(body) <= {"mode", "prompt", "image_size"}:
+    if mode == "free" and set(body) <= {"mode", "prompt", "image_size", "look"}:
         return FreeRequest(
             _text(body.get("prompt"), PROMPT_BYTES, required=True),
             body.get("image_size", "square_hd"),
+            body.get("look"),
         )
-    if mode == "template" and set(body) <= {"mode", "template", "text"}:
+    if mode == "template" and set(body) <= {"mode", "template", "text", "look"}:
         return TemplateRequest(
             body.get("template"),
             _text(body.get("text", ""), TEXT_BYTES, required=False),
+            body.get("look"),
         )
     raise Rejected("invalid")
 
@@ -120,6 +130,8 @@ def parse(body):
 def digest(request):
     """Idempotency fingerprint of what the caller asked, not of server choices."""
     fields = {"mode": request.mode, **request.__dict__}
+    if request.look is None:
+        del fields["look"]
     canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -255,6 +267,29 @@ def lora_version(env):
     return label if configured in ("", label) else ""
 
 
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def load_looks(raw, defaults):
+    # A subset of the existing files cannot increase the size surcharge.
+    data = json.loads(raw or "{}", object_pairs_hook=unique_object)
+    if not isinstance(data, dict):
+        raise ValueError
+    for name, weights in data.items():
+        if (not LORA_LABEL.fullmatch(name) or name in ("none", "default")
+                or not isinstance(weights, dict) or not weights):
+            raise ValueError
+        for version, scale in weights.items():
+            if (not version or version not in defaults or type(scale) not in (int, float)
+                    or not LORA_SCALE.fullmatch(str(scale)) or not 0 < scale <= 2):
+                raise ValueError
+    return data
+
+
 @dataclass(frozen=True)
 class Plan:
     prompt: str
@@ -262,6 +297,7 @@ class Plan:
     seed: object
     meta: dict = field(default_factory=dict)
     params: dict = field(default_factory=lambda: dict(GENERATION))
+    selection: tuple | None = None
 
 
 @dataclass
@@ -277,6 +313,8 @@ class Policy:
     daily_caller: int = 0
     daily_total: int = 0
     generation: dict = field(default_factory=lambda: dict(GENERATION))
+
+    looks: dict = field(default_factory=dict)
 
     @classmethod
     def from_env(cls, env):
@@ -296,9 +334,15 @@ class Policy:
             int(env.get("IMAGE_DAILY_TOTAL", 0)),
             generation(env),
         )
+        policy.looks = load_looks(env.get("IMAGE_LOOKS"), policy.default_loras())
         if policy.daily_caller < 0 or policy.daily_total < 0:
             raise ValueError
         return policy
+
+    def default_loras(self):
+        if BLEND_VERSION.fullmatch(self.lora_version):
+            return {v: float(s) for v, s in (part.split(":") for part in self.lora_version.split("+"))}
+        return {self.lora_version: 1}
 
     def ready(self):
         return bool(
@@ -325,6 +369,15 @@ class Policy:
         """Choose seed and composition once per job; stored for every retry."""
         if type(request) not in (FreeRequest, TemplateRequest):
             raise Rejected("invalid")
+        defaults = self.default_loras()
+        selection = None
+        weights = defaults
+        if request.look is not None:
+            weights = {} if request.look == "none" else self.looks.get(request.look)
+            if weights is None:
+                raise Rejected("unknown_look")
+            versions = list(defaults)
+            selection = tuple((versions.index(v), scale) for v, scale in weights.items())
         seed = secrets.randbelow(2**31)
         if type(request) is TemplateRequest:
             template = self.templates.get(request.template)
@@ -346,18 +399,22 @@ class Policy:
             "mode": request.mode,
             "model": MODEL,
             "style_id": self.style_id,
-            "lora_version": self.lora_version,
+            "look": request.look or "default",
+            "loras": [{"version": v, "scale": scale} for v, scale in weights.items()],
+            "lora_version": self.lora_version if selection is None else (
+                "+".join(f"{v}:{scale:g}" for v, scale in weights.items()) or "none"
+            ),
             "seed": seed,
             "template_id": template_id,
             "template_version": self.templates_version if template_id else None,
             "composition": composition,
             "generation": dict(self.generation),
         }
-        prompt = ", ".join([self.trigger, *(p for p in parts if p)])
+        prompt = ", ".join(p for p in [self.trigger if weights else "", *parts] if p)
         # Template conditions/picks + user text can form a blocked combination.
         if self.blocklist.blocks(prompt):
             raise Rejected("blocked")
-        return Plan(prompt, size, seed, meta, dict(self.generation))
+        return Plan(prompt, size, seed, meta, dict(self.generation), selection)
 
     @staticmethod
     def finish(png, meta):
@@ -374,6 +431,8 @@ class Policy:
             "mode": meta["mode"],
             "style-id": meta["style_id"],
             "lora-version": meta["lora_version"],
+            **({"look": meta["look"], "loras": json.dumps(meta["loras"])}
+               if "look" in meta else {}),
             "seed": str(meta["seed"]),
             "template-id": meta["template_id"] or "none",
         }

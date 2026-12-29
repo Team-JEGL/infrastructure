@@ -233,7 +233,7 @@ class Fal:
             QUEUE + self.model,
             {
                 "prompt": plan.prompt,
-                "loras": self.lora_list(),
+                "loras": self.lora_list(plan.selection),
                 "image_size": plan.image_size,
                 "seed": plan.seed,
                 "enable_safety_checker": True,
@@ -243,14 +243,13 @@ class Fal:
             },
         ))
 
-    def lora_list(self):
+    def lora_list(self, selection=None):
         # Fresh presigned URLs per submit, never stored on the object.
-        if self.loras:
-            return [
-                {"path": self.signer(key), "scale": scale}
-                for _, scale, key in parse_loras(self.loras)
-            ]
-        return [{"path": self.weights or self.signer(self.lora_key), "scale": 1}]
+        sources = parse_loras(self.loras) if self.loras else [("", 1, self.lora_key)]
+        if selection is None:
+            selection = enumerate(scale for _, scale, _ in sources)
+        return [{"path": self.weights or self.signer(sources[index][2]), "scale": scale}
+                for index, scale in selection]
 
     def result(self, ticket):
         # Only URLs fal returned for this request, re-checked after the DB round trip.

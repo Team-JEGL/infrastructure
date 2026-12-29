@@ -290,7 +290,7 @@ def run_locked(out, args, confirm, fal_factory):
     record = write_prep(out, prep, sha)
     size = tuple(record["crop_size"])
     key = fal_edit.edit_key(args.edit_env)                        # FAL_EDIT_KEY only
-    creds = fal_edit.r2_credentials(args.r2_env)
+    creds = fal_edit.r2_credentials(args.r2_env) if plan["loras"] else None
     fal = fal_factory(key)
     unit = fal.price()                                            # free pricing GET
     usd = fal_edit.estimate(unit, size)

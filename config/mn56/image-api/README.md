@@ -29,6 +29,22 @@ Idempotency-Key: <stable-operation-id>
 - 자유 프롬프트(free): prompt는 UTF-8 8000바이트 이하, image_size는 fal 프리셋(square_hd, square, portrait_4_3, portrait_16_9, landscape_4_3, landscape_16_9) 중 하나이고 생략하면 square_hd다. mode가 없는 기존 {"prompt":...} 본문도 free로 처리한다.
 - 템플릿(template): template은 설정 파일의 템플릿 ID이고, text는 선택 입력인 자유 문장 칸(UTF-8 2000바이트 이하)이다. 크기와 고정 조건은 템플릿이 정한다. 구도는 템플릿의 시점·포즈·거리·빛 후보에서 서버가 고른다.
 
+### 그림별 화풍 선택
+
+두 모드 모두 `look`을 생략하면 기존 설정과 멱등 지문을 유지한다. 예전 작업의 재시도는 저장된 메타데이터를 그대로 반환한다. 새 작업은 생략 시 `look: "default"`로 기록한다. 같은 키로 선택을 바꾸면 409다. 등록하지 않은 이름은 제출 전 400 `unknown_look`으로 거부한다.
+
+기본 LoRA 설정은 그대로 두고 운영자가 선택 환경 변수 `IMAGE_LOOKS`에 JSON을 넣는다. 다음은 기본 조합에 v0001과 v0002가 있을 때의 예다.
+
+```sh
+IMAGE_LOOKS='{"sample-a":{"v0001":0.75},"sample-b":{"v0001":1,"v0002":0.4}}'
+```
+
+- 이름은 영문·숫자·밑줄·점·하이픈 1~32자다. `none`은 내장 이름이고 `default`는 기록 전용이다. 단일 가중치는 `IMAGE_LORA_VERSION`을 사용한다.
+- 각 화풍은 기본 파일 중 하나 이상을 버전별로 한 번만 쓰며 강도는 0 초과 2 이하, 소수 두 자리까지다. 새 파일, 중복 키, 빈 조합, 예약 이름은 시작 시 거부한다. 합계 파일 크기가 늘지 않아 기존 할증 규칙과 비용 상한을 유지한다.
+- 요청은 `{"prompt":"꽃병","look":"sample-a"}`처럼 이름만 보낸다. `{"mode":"template","template":"IMG-01","look":"none"}`은 같은 모델에 트리거 없이 `loras: []`를 보낸다. LoRA 없는 생성은 실제 호출로 확인하지 않았다.
+- 응답·PNG·DB와 R2 객체 메타데이터에 `look`과 `loras`(버전·강도 목록, none은 빈 배열)를 남긴다. R2의 목록은 JSON 문자열이다. 주소는 남기지 않는다.
+- 강도만 바꾸면 같은 그림체의 세기만 달라질 수 있다. 화풍을 구분하려면 화풍별 고정 문구도 준비해 템플릿 조건이나 프롬프트에 넣는다. 이름 선택만으로 문구가 추가되지는 않는다.
+
 키는 영숫자와 _.:- 로 된 1~128자다. 키는 호출자 단위로 영속 보관한다. 모델·LoRA·시드·가격·버킷 재정의나 정의되지 않은 필드는 400이다. 멱등 지문은 호출자가 보낸 요청(mode와 입력값)으로 계산하므로, 같은 키로 재시도하면 처음 고른 시드와 구도를 그대로 쓴다. 200 응답은 id, state=stored, path=illustrations/<id>.png, url, expires_in=300, ai_generated=true, metadata(mode, model, style_id, lora_version, seed, template_id, template_version, composition, generation, training_use=prohibited)를 담는다. generation은 fal에 실제로 보낸 num_inference_steps, guidance_scale, acceleration, enable_prompt_expansion 값이다. 서명 URL은 소지자가 접근할 수 있어 공유와 로그 기록을 금한다.
 
 **url은 내부용이다.** 응답의 url(5분 서명 GET)은 Asset 서비스가 새 그림을 가져갈 때만 쓴다. 응답에도 url_use=asset_ingest_only로 표시한다. 사이트 화면에 넣거나 사용자·브라우저·외부에 전달하지 않는다. 사이트 표시용 공개 제공(공개 버킷, CDN, 공개 도메인)은 이 서비스 범위가 아니다. 별도 설계 작업에서 다루며, 그때까지 R2 버킷은 비공개로 둔다.
@@ -37,9 +53,9 @@ Idempotency-Key: <stable-operation-id>
 
 1. 금지 요청 검사: 사용자 입력(prompt 또는 text)과, 템플릿·트리거를 합친 최종 프롬프트를 검사한다. 먼저 NFKD와 대소문자 접기를 하고 결합 기호와 한글 채움 문자(U+115F, U+1160, U+3164, U+FFA0)를 지운다. 그다음 두 형태를 만든다. 하나는 NFC로 음절을 재조합한 뒤 문자·숫자만 남긴 것이고, 다른 하나는 문자·숫자만 남긴 뒤 NFC를 적용해 띄어 쓴 자모를 다시 붙인 것이다. 이 두 형태 중 하나에서 금지 목록의 단어(terms)와 동시 출현 조합(combinations)을 찾는다. 걸리면 400 blocked이며 원장·fal 호출이 없고 로그에는 호출자 이름만 남는다. 전각 문자, 악센트·결합 기호, 띄어쓰기·구두점·폭 없는 문자 끼우기, 띄어 쓴 호환 자모(ㄴ ㅜ ㄷ ㅡ), 금지어 뒤에 붙인 받침 자모(누드 ㄳ), 보이지 않는 한글 채움 문자는 잡는다. 템플릿 조건과 자유 문장이 합쳐져 조합 금지어가 되는 경우도 최종 프롬프트 검사에서 막는다. FreeRequest·TemplateRequest는 생성 시점에 스스로 검증하므로 parse()를 거치지 않는 진입점(MCP 등)도 크기·길이 제한을 우회할 수 없다. 철자 바꾸기·은어·외국어 우회는 규칙으로 막지 못하므로 2단계가 필요하다.
 2. 예산 예약(기존 403)과 하루 한도(429 daily_limit): 한국 시간 날짜 기준으로 호출자별(IMAGE_DAILY_PER_CALLER)과 전체(IMAGE_DAILY_TOTAL) 새 작업 수를 센다. 같은 키 재시도는 새 작업이 아니다. 실패·unsafe·제출 불명 작업도 예약이 남으므로 센다. 두 값 모두 기본 0이라 설정 전에는 새 생성이 닫혀 있다. 호출자는 서비스 토큰 단위다. 꺌 사용자 한 명 단위 한도는 백엔드가 맡는다.
-3. 생성: fal-ai/flux-2/lora에 같은 그림체 LoRA(scale 1), 서버가 고른 시드, enable_safety_checker=true로 한 번만 제출한다. 프롬프트 맨 앞에 학습 트리거 단어(IMAGE_LORA_TRIGGER)를 붙인다.
+3. 생성: fal-ai/flux-2/lora에 선택한 LoRA(기본 단일 강도 1), 서버가 고른 시드, enable_safety_checker=true로 한 번만 제출한다. none을 제외하고 프롬프트 맨 앞에 학습 트리거 단어(IMAGE_LORA_TRIGGER)를 붙인다.
 4. fal 안전 검사: 결과의 has_nsfw_concepts가 정확히 [false]가 아니면(true이거나 값이 없으면) 422 unsafe로 끝내고 저장하지 않는다. 예약은 유지한다.
-5. AI 그림 표시와 메타데이터: PNG의 IHDR 바로 뒤에 iTXt 두 개를 넣는다. XMP(IPTC DigitalSourceType=trainedAlgorithmicMedia)와 MN56-Metadata(JSON)다. 같은 값이 SQLite jobs.meta에 남고, R2 객체 메타데이터에는 ASCII 값만(ai-generated, training-use, mode, style-id, lora-version, seed, template-id) 들어간다. 자유 문장과 구도 후보 문구는 R2 메타데이터에 넣지 않는다. 화면의 "AI 그림" 표시는 응답의 ai_generated를 보고 꺌 프런트엔드가 붙인다. 이미지 픽셀에 워터마크를 넣지는 않는다.
+5. AI 그림 표시와 메타데이터: PNG의 IHDR 바로 뒤에 iTXt 두 개를 넣는다. XMP(IPTC DigitalSourceType=trainedAlgorithmicMedia)와 MN56-Metadata(JSON)다. 같은 값이 SQLite jobs.meta에 남고, R2 객체 메타데이터에는 ASCII 값만(ai-generated, training-use, mode, style-id, lora-version, look, loras, seed, template-id) 들어간다. 자유 문장과 구도 후보 문구는 R2 메타데이터에 넣지 않는다. 화면의 "AI 그림" 표시는 응답의 ai_generated를 보고 꺌 프런트엔드가 붙인다. 이미지 픽셀에 워터마크를 넣지는 않는다.
 
 - 202 busy/queued는 수 초 후 같은 요청을 반복한다. 이 API는 호출이 진행을 구동하므로 완료까지 폴링해야 한다. URL 재발급도 같은 POST를 사용한다.
 - 503 queued는 제출 응답에서 받아 jobs.fal_queue에 저장한 status_url/response_url로만 조회한다. 두 URL은 https://queue.fal.run(포트·사용자 정보·쿼리 없음)의 /fal-ai/flux-2…/requests/<request_id> 형식이어야 하고, 저장할 때와 조회할 때 모두 검사한다. fal 키가 이 URL로 가므로 다른 호스트는 조회하지 않는다. URL이 없거나 형식이 틀린 행은 경로를 짐작해 만들지 않고 503 queued로 남는다(이 변경 전에 제출된 queued 작업이 해당한다). 배포 전에 MN56 jobs.db에 fal_queue가 비어 있는 queued 행(이전 trial.py 행 포함)이 있는지 확인하고, 있으면 운영자가 fal 요청 이력과 대조해 처리한다. 반복 실패나 만료 시 운영자가 해당 ID로 확인한다. 503 storage_pending은 SQLite에 보관한 PNG만 사용한다. HEAD에서 길이와 sha256 메타데이터가 맞으면 PUT을 생략한다. 불일치 시 덮어쓰지 않는다. 503 stored는 서명만 재시도한다.
