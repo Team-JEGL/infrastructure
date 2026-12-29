@@ -93,7 +93,8 @@ done
 ## 로그인 (`auth.ggyaal.com`)
 
 `config/web/auth.conf`가 아래 요청만 Auth로 보낸다. 메서드와 원본 경로가 대소문자까지 정확히
-일치해야 하며 나머지는 404다. 형식이 잘못된 요청은 nginx가 400으로 끝낸다.
+일치해야 한다. 직접 로그인 후 돌아오는 `GET /`은 nginx가 쿼리를 버리고
+`https://ggyaal.com/`으로 302 응답한다. 나머지는 404다. 형식이 잘못된 요청은 nginx가 400으로 끝낸다.
 
 |요청|용도|
 |---|---|
@@ -138,7 +139,7 @@ done
 
 ### 로그
 
-같은 접근 로그에 `auth-authorize`, `auth-login`, `auth-style`, `auth-other`로 구분해 남긴다. 주소, 쿼리,
+같은 접근 로그에 `auth-authorize`, `auth-login`, `auth-style`, `auth-home`, `auth-other`로 구분해 남긴다. 주소, 쿼리,
 쿠키, 본문은 남기지 않는다. 형식은 [web-edge.md](web-edge.md#원본-장애-진단과-로그-관리)와 같다.
 
 ## 기동과 재생성
