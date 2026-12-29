@@ -153,14 +153,16 @@ done
 nginx만 재시작하면 cloudflared가 이전 네트워크 네임스페이스에 남아 접속이 끊긴다.
 설정·인증서·이미지 교체 또는 수동 복구 시에는 승인과 운영 의도를 확인하고 위 두 번째 명령으로
 둘을 함께 재생성한다. PC나 Docker 재시작 뒤에도 둘의 실행 상태와 외부 접속을 확인한다.
-중지된 컨테이너는 자동 복구 대상에서 제외하므로 필요한 경우 운영자가 직접 기동한다.
+자동 복구를 승인한 경우 중지되거나 사라진 컨테이너도 복구 대상이다.
 
 ### 선택 사항 — 자동 복구
 
 로컬 Docker를 쓰는 Linux 호스트에서 root로 실행한다. /opt/infrastructure에 신뢰할 수 있는
 체크아웃과 OPS.env를 두고 /etc/launch/edge-recovery.env에 `RELEASE=/절대/릴리스/경로`를
 기록한다(위 release.env의 부모, 홈 디렉터리 밖). root만 수정할 수 있게 한다.
-호스트에 Compose v2, nsenter, curl, flock, timeout이 필요하다. 설치 예시는 다음과 같다.
+비밀 디렉터리는 OPS.env의 LAUNCH_SECRET_DIR을 사용한다. 호스트에 Compose v2, nsenter,
+curl, flock, timeout이 필요하다. **활성화 전** 서비스의 [Unit] 드롭인에 `OnFailure=`로
+운영 중인 경보 단위를 연결하고 수신을 확인한다. 설치 예시는 다음과 같다.
 
 ```sh
 sudo install -m 0644 docs/systemd/launch-edge-recover.{service,timer} /etc/systemd/system/
@@ -170,12 +172,21 @@ sudo install -m 0600 /dev/null /etc/launch/edge-recovery.enabled
 sudo systemctl enable --now launch-edge-recover.timer
 ```
 
-승인 파일은 재부팅 뒤에도 남는다. 토큰 보유나 Compose 프로필만으로 운영자의 연결 승인을
-추정하지 않는다. **철회·정비 전** 먼저 타이머를 멈추고 진행 중인 서비스가 끝난 것을 확인한 뒤
-승인 파일을 지우고 컨테이너를 중지한다. 파일 삭제만으로 실행 중인 터널이 종료되지는 않는다.
+승인 파일은 재부팅 뒤에도 두 컨테이너가 실행 중이어야 한다는 뜻이다. 토큰이나 프로필만으로
+이 의도를 추정하지 않는다. root 소유의 일반 파일만 허용하고 링크와 그룹·기타 사용자 쓰기
+권한을 거부한다. 상위 디렉터리도 root만 수정할 수 있게 한다.
 
-부팅 2분 후부터 실행 종료 1분 뒤마다 검사한다. 두 컨테이너가 모두 실행 중일 때만
-/proc의 네트워크 네임스페이스와 그 안의 원본 GET / 응답(200, 닫힘 503)을 확인한다.
+**철회·중지·배포·비밀 변경 전** `sudo systemctl stop launch-edge-recover.timer`로 타이머를
+멈추고 진행 중인 서비스가 끝난 것을 확인한다. 컨테이너를 내리기 전에 승인 파일부터 지운다.
+파일 삭제만으로 실행 중인 터널이 종료되지는 않는다. PR #102의 설치와 되돌리기 양쪽 모두
+`/etc/launch/edge-recovery.env`의 `RELEASE`도 실제 적용할 릴리스 디렉터리로 변경한다.
+기동과 승인 상태를 확인한 뒤에만 위 절차로 승인 파일을 복원하고 타이머를 다시 시작한다.
+
+부팅 2분 후부터 실행 종료 1분 뒤마다 검사한다. Docker 서비스가 비활성이면 소켓을 호출하지
+않고 건너뛴다. 승인 상태에서 컨테이너가 없거나 멈춰 있으면 `EDGE_INACTIVE`를 기록하고
+해당 회차는 복구에 성공해도 1로 끝낸다. 재부팅이나 재생성 실패로 남은 중지 상태도 다음
+점검에서 같은 제한 안에 재시도한다. 둘 다 실행 중이면 /proc의 네트워크 네임스페이스와
+그 안의 원본 GET / 응답(200, 닫힘 503)을 확인한다.
 3초 간격 두 번 실패하면 잠금 안에서 같은 컨테이너인지와 장애 지속 여부를 다시 검사하고
 둘만 재생성한다. Docker 조회 오류는 복구하지 않고 실패로 알린다. 실패한 시도도 포함해
 최근 1시간에 3회 시도했으면 추가 복구 없이 실패한다. `journalctl -u launch-edge-recover.service`에서

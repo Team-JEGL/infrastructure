@@ -1,14 +1,12 @@
 [Unit]
 Description=Check launch nginx and tunnel network namespace
 After=docker.service
-Wants=docker.service
 ConditionPathExists=/etc/launch/edge-recovery.enabled
 
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/infrastructure
 EnvironmentFile=/etc/launch/edge-recovery.env
-Environment=LAUNCH_SECRET_DIR=/etc/launch
 StateDirectory=launch-edge-recover
 StateDirectoryMode=0700
 UMask=0077
@@ -17,5 +15,6 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-TimeoutStartSec=5min
+TimeoutStartSec=15min
+ExecCondition=/usr/bin/systemctl is-active --quiet docker.service
 ExecStart=/usr/bin/bash scripts/launch-edge-recover.sh

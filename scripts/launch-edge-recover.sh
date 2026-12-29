@@ -3,7 +3,14 @@ set -euo pipefail
 umask 077
 state=${STATE_DIRECTORY:?}
 approval=${EDGE_APPROVAL:-/etc/launch/edge-recovery.enabled}
-[[ -f $approval ]] || exit 0
+check_approval() {
+  local metadata
+  if [[ ! -e $approval && ! -L $approval ]]; then exit 0; fi
+  [[ -f $approval && ! -L $approval ]] || exit 1
+  metadata=$(stat -c '%u %a' -- "$approval")
+  [[ $metadata =~ ^0\ [0-7]{1,2}[0145][0145]$ ]] || exit 1
+}
+check_approval
 if (( $# )); then
   # CI passes the complete Compose command including the stand-in override.
   app=("$@")
@@ -15,35 +22,45 @@ admin=()
 if (( EUID != 0 )); then admin=(sudo -n); fi
 bounded() { timeout -k 3 10 "$@" </dev/null; }
 
-# Exit the entire check on absent/stopped containers or inspection errors.
-inactive=0
-snapshot() {
-  local service id info
+# Never contact docker.socket while the daemon is down.
+docker_active() { bounded systemctl is-active --quiet docker.service; }
+docker_active || exit 0
+query() {
+  docker_active || return 1
+  bounded "$@"
+}
+result=0
+probe() {
+  local service id info pid inactive=no
+  local -a nets=()
+  healthy=no
   ids=()
-  nets=()
   for service in nginx cloudflared; do
-    id=$(bounded "${app[@]}" ps -aq "$service")
-    [[ -n $id ]] || exit "$inactive"
+    id=$(query "${app[@]}" ps -aq "$service")
+    ids+=("${id:-missing}")
+    if [[ -z $id ]]; then inactive=yes; continue; fi
     [[ $id =~ ^[a-f0-9]+$ ]] || exit 1
-    info=$(bounded docker inspect -f '{{.State.Status}} {{.State.Pid}}' "$id")
+    info=$(query docker inspect -f '{{.State.Status}} {{.State.Pid}}' "$id")
     case $info in
       running\ *) ;;
-      exited\ *|paused\ *|created\ *|restarting\ *|dead\ *|removing\ *) exit "$inactive" ;;
+      exited\ *|paused\ *|created\ *|restarting\ *|dead\ *|removing\ *) inactive=yes; continue ;;
       *) exit 1 ;;
     esac
     pid=${info#* }
     [[ $pid =~ ^[1-9][0-9]*$ ]] || exit 1
-    ids+=("$id")
     nets+=("$(bounded "${admin[@]}" readlink "/proc/$pid/ns/net")")
     [[ -n ${nets[-1]} ]] || exit 1
   done
-}
-probe() {
-  snapshot
-  healthy=no
+  if [[ $inactive == yes ]]; then
+    if (( result == 0 )); then echo EDGE_INACTIVE >&2; fi
+    result=1
+    return 0
+  fi
   if [[ ${nets[0]} != "${nets[1]}" ]]; then return 0; fi
   local status rc
-  if status=$(bounded "${admin[@]}" nsenter -t "$pid" -n curl -s --noproxy '*' --max-time 5     -H 'Host: ggyaal.com' -H 'X-Forwarded-Proto: https' -H 'CF-Ray: probe'     -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/); then
+  if status=$(bounded "${admin[@]}" nsenter -t "$pid" -n curl -s --noproxy '*' --max-time 5 \
+    -H 'Host: ggyaal.com' -H 'X-Forwarded-Proto: https' -H 'CF-Ray: probe' \
+    -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/); then
     case $status in
       200|503) healthy=yes ;;
       [1-5][0-9][0-9]) ;;
@@ -59,16 +76,18 @@ probe
 first="${ids[*]}"
 sleep 3
 probe
-[[ $healthy == no && ${ids[*]} == "$first" ]] || exit 0
+[[ $healthy == no && ${ids[*]} == "$first" ]] || exit "$result"
 exec 9>"$state/lock"
-flock -n -E 75 9 || { rc=$?; if (( rc == 75 )); then exit 0; fi; exit "$rc"; }
+flock -n -E 75 9 || { rc=$?; if (( rc == 75 )); then exit "$result"; fi; exit "$rc"; }
 probe
-[[ $healthy == no && ${ids[*]} == "$first" && -f $approval ]] || exit 0
+[[ $healthy == no && ${ids[*]} == "$first" ]] || exit "$result"
+check_approval
 now=$(date +%s)
 recent=()
-if [[ -f $state/attempts ]]; then
-  while read -r stamp; do
-    [[ $stamp =~ ^[0-9]+$ ]] || exit 1
+if [[ -e $state/attempts || -L $state/attempts ]]; then
+  [[ -f $state/attempts && ! -L $state/attempts && -s $state/attempts ]] || exit 1
+  while IFS= read -r stamp || [[ -n $stamp ]]; do
+    [[ $stamp =~ ^[1-9][0-9]{0,10}$ ]] || exit 1
     if (( stamp > now - 3600 )); then recent+=("$stamp"); fi
   done <"$state/attempts"
 fi
@@ -78,8 +97,9 @@ if (( ${#recent[@]} >= 3 )); then
 fi
 printf '%s\n' "${recent[@]}" "$now" >"$state/attempts.new"
 mv "$state/attempts.new" "$state/attempts"
-[[ -f $approval ]] || exit 0
+docker_active
+check_approval
 timeout -k 5 120 "${app[@]}" up -d --no-deps --wait --wait-timeout 100 --force-recreate nginx cloudflared </dev/null
-inactive=1
 probe
 [[ $healthy == yes ]]
+exit "$result"

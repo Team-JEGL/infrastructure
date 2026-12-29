@@ -14,6 +14,8 @@ static_check() {
   bash scripts/launch-monitor-test.sh
   python3 scripts/launch-jwks-test.py
   bash scripts/launch-web-test.sh
+  bash scripts/launch-edge-mock.sh
+  systemd-analyze verify docs/systemd/launch-edge-recover.{service,timer}
   local config variable error
   export LAUNCH_SECRET_DIR=/nonexistent/secrets LAUNCH_RELEASE_DIR=/nonexistent/release LAUNCH_MAIL_FROM=no-reply@example.test
   export LAUNCH_MONITOR_DIR=/nonexistent/monitor KAFKA_CLUSTER_ID=check KAFKA_CONFIG_DIR=/nonexistent/config KAFKA_SECRET_DIR=/nonexistent/kafka
