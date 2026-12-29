@@ -129,6 +129,8 @@ def presign_get(host, path, access_key, secret_key, expires, now=None, region="a
 
 def lora_list(loras, creds, now=None):
     """[{path, scale}] in plan order. URLs live only in the request body."""
+    if loras == []:
+        return []
     host = f"{creds['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
     return [{"path": presign_get(host, f"/{creds['R2_BUCKET']}/" + LORA_KEY.format(item["version"]),
                                  creds["R2_ACCESS_KEY_ID"], creds["R2_SECRET_ACCESS_KEY"], LORA_TTL, now),
@@ -158,7 +160,7 @@ def check_plan(plan):
             or g["acceleration"] not in ("none", "regular", "high")):
         raise Stop("plan: generation")
     loras = plan["loras"]
-    if (not isinstance(loras, list) or not 1 <= len(loras) <= 3
+    if (not isinstance(loras, list) or len(loras) > 3
             or len({i.get("version") for i in loras if isinstance(i, dict)}) != len(loras)):
         raise Stop("plan: loras")
     for item in loras:
@@ -172,6 +174,8 @@ def check_plan(plan):
 
 def edit_prompt(plan):
     """Same prompt as the generation (trigger first) plus the hand correction."""
+    if plan.get("loras") == []:
+        return f"{plan['prompt']}, {plan.get('fix', DEFAULT_FIX)}"
     return f"{plan['trigger']}, {plan['prompt']}, {plan.get('fix', DEFAULT_FIX)}"
 
 
