@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Checks the first-release definition in compose.launch.yaml.
 #   launch-check.sh static                        configuration only, no containers
-#   launch-check.sh flow|tls|jwks|restart|edge RELEASE_DIR  disposable stack, GitHub Actions only
+#   launch-check.sh flow|tls|jwks|restart|edge|signup RELEASE_DIR  disposable stack, GitHub Actions only
 # The stack uses the production files unchanged. Only secrets, the mail provider (a local receiver
 # under the name api.resend.com) and the project and network names differ.
 set -Eeuo pipefail
 umask 077
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-mode=${1:?Supply static, flow, tls, jwks, restart or edge}
+mode=${1:?Supply static, flow, tls, jwks, restart, edge or signup}
 files=(-f compose.launch-data.yaml -f compose.launch.yaml)
 
 static_check() {
@@ -109,7 +109,7 @@ CLIENTS
 }
 if [[ $mode == static ]]; then static_check; exit; fi
 
-[[ $mode =~ ^(flow|tls|jwks|restart|edge)$ ]] || { echo "Unknown mode: $mode" >&2; exit 2; }
+[[ $mode =~ ^(flow|tls|jwks|restart|edge|signup)$ ]] || { echo "Unknown mode: $mode" >&2; exit 2; }
 [[ ${GITHUB_ACTIONS:-} == true ]] || { echo 'Container checks run in GitHub Actions only.' >&2; exit 2; }
 LAUNCH_RELEASE_DIR=$(realpath -- "${2:?Supply the release directory}")
 export LAUNCH_RELEASE_DIR
@@ -887,8 +887,7 @@ check_client_certificates() { # For web-bff, or for the service in $mtls_server
   "${compose[@]}" exec -T nginx test -r /etc/nginx/web-bff-client.key
 }
 
-# A second nginx with the production site file, where only the port, the log and one more allowed
-# path differ. The closed verification route is the one that shows which address web-bff counts.
+# A second nginx with the production site files, where only the port and the log differ.
 start_open_edge() {
   # shellcheck disable=SC2016 # Expanded in the container.
   # The issuer copy also takes the name that it expects from Auth out of a test header.
@@ -897,28 +896,28 @@ start_open_edge() {
       -e "s#proxy_ssl_name auth.ggyaal.com;#proxy_ssl_name \$http_x_test_name;#" /launch/auth.conf >/tmp/open-auth.conf
     grep -q "http_x_test_name" /tmp/open-auth.conf
     sed -e "s/127[.]0[.]0[.]1:8080/127.0.0.1:8081/" -e "s#/var/log/nginx/web-edge.log#/tmp/open.log#" \
-      -e "s#me/profile)#me/profile|email-verifications)#" /launch/ggyaal.conf >/tmp/open-site.conf
-    grep -q "|email-verifications)" /tmp/open-site.conf
+      /launch/ggyaal.conf >/tmp/open-site.conf
     sed -e "s#/launch/ggyaal.conf#/tmp/open-site.conf#" -e "s#/launch/auth.conf#/tmp/open-auth.conf#" -e "s#/tmp/nginx.pid#/tmp/open.pid#" \
       -e "s#/dev/stderr#/tmp/open-error.log#" /launch/edge.conf >/tmp/open.conf
     nginx -c /tmp/open.conf'
 }
 visitor_session() { # Sets the cookie and token of a new anonymous session.
-  edge 8081 /api/v1/session -D - >"$work/visitor"
+  edge 8080 /api/v1/session -D - >"$work/visitor"
   cookie=$(grep -io '__Host-session=[^;]*' "$work/visitor")
   csrf=$(tr -d '\r' <"$work/visitor" | sed '1,/^$/d' | jq -er .csrfToken)
 }
 verification() { # EXPECTED VISITOR [CURL ARGS]
   local expected=$1 visitor=$2 status
   shift 2
-  status=$(edge 8081 /api/v1/email-verifications -X POST -H "Cookie: $cookie" -H "X-CSRF-Token: $csrf" \
+  status=$(edge 8080 /api/v1/email-verifications -X POST -H "Cookie: $cookie" -H "X-CSRF-Token: $csrf" \
     -H 'Origin: https://ggyaal.com' -H 'Content-Type: application/json' -o /dev/null -w '%{http_code}' \
     --data '{"token":"synthetic-invalid-token"}' "$@")
   expect_status "$expected" "$status" "verification for $visitor $*"
 }
 check_visitor_address() {
   local cookie csrf
-  start_open_edge
+  # The verification route shows which address web-bff counts.
+  bash scripts/launch-web.sh signup verify-only
   visitor_session
   for _ in 1 2 3; do verification 400 8.8.8.8; done
   verification 429 8.8.8.8
@@ -938,6 +937,8 @@ check_visitor_address() {
       -o /dev/null -w '%{http_code}' https://web-bff.internal:29081/api/v1/email-verifications)
     if [[ $address == 9.9.9.4 ]]; then expect_status 429 "$status" 'untrusted peer'; else expect_status 400 "$status" 'untrusted peer'; fi
   done
+  bash scripts/launch-web.sh signup close
+  verification 404 1.1.1.1
 }
 check_closed_routes() {
   local path image=/api/v1/profiles/00000000-0000-7000-8000-000000000001/image
@@ -988,6 +989,9 @@ auth_edge() { # EXPECTED nginx|auth TARGET [CURL ARGS]: keeps the cookie in op_c
     [[ $(grep -i "^${name%%:*}:" "$work/answer.headers" | tr '[:upper:]' '[:lower:]') == "$name" ]] ||
       { echo "auth $target: unexpected ${name%%:*}" >&2; return 1; }
   done
+}
+no_cookie() { # nginx answers the landing page itself, so the last answer must not touch the session.
+  if grep -i '^set-cookie' "$work/answer.headers" >/dev/null; then echo 'The landing redirect sets a cookie' >&2; return 1; fi
 }
 open_login() { # A new browser on the login page
   op_cookie=
@@ -1068,6 +1072,7 @@ check_auth_login() {
   [[ $redirected == "$issuer/" || $redirected == "$issuer/?"* ]]
   auth_edge 302 nginx "${redirected#"$issuer"}"
   [[ $redirected == https://ggyaal.com/ ]]
+  no_cookie
   edge_status 200 /
   step 'PASS direct login lands on the site home page'
 }
@@ -1141,6 +1146,7 @@ check_auth_routes() {
   for path in / '/?continue' '/?next=//evil.example' '/?continue=https://evil.example/private-landing-query'; do
     auth_edge 302 nginx "$path" -H 'X-Forwarded-Host: evil.example'
     [[ $redirected == https://ggyaal.com/ ]]
+    no_cookie
   done
   echo private-landing-query >>"$work/private"
   auth_edge 404 nginx / -X POST
@@ -1229,6 +1235,7 @@ check_auth_privacy() {
   [[ $status == 1 ]] || { echo 'A code, state, cookie, address or password appears in a log' >&2; return 1; }
 }
 check_auth() {
+  start_open_edge
   auth_accounts
   check_auth_login
   check_auth_lock
@@ -1403,6 +1410,165 @@ run_edge() {
   edge_status 200 /api/v1/session
   auth_edge 200 auth /login
   step 'PASS nginx and the tunnel recover after a Docker restart'
+}
+
+signup_call() { # EXPECTED nginx|CODE PATH [CURL ARGS]: body on stdin, uses cookie, csrf, origin and type
+  local expected=$1 code=$2 path=$3 answer status
+  shift 3
+  answer=$(edge 8080 "/api/v1/$path" -X POST -H "Cookie: $cookie" -H "X-CSRF-Token: $csrf" -H "Origin: ${origin-https://ggyaal.com}" \
+    -H "Content-Type: ${type-application/json}" -w '\n%{http_code}' --data-binary @- "$@")
+  status=${answer##*$'\n'}
+  expect_status "$expected" "$status" "sign-up $path $*"
+  answer=${answer%$'\n'*}
+  # The body tells who answered: a page of nginx, or the code or status of web-bff.
+  if [[ $code == nginx ]]; then
+    [[ $answer == *'<center>nginx</center>'* ]]
+  elif [[ $code == empty ]]; then
+    [[ -z $answer ]]
+  else
+    jq -e --arg code "$code" '(.code // .status) == $code' <<<"$answer" >/dev/null
+  fi || { echo "sign-up $path $*: HTTP $status did not come from $code" >&2; return 1; }
+}
+check_signup_routes() { # The production site file with the real web-bff and Auth
+  local cookie csrf email=signup-http@example.test key header
+  # Starts the last group with a letter, so that the upper-case spelling differs.
+  key="01900000-0000-7000-8000-a$(openssl rand -hex 6 | cut -c2-)"
+  header="Idempotency-Key: $key"
+  openssl rand -hex 24 | tr -d '\n' >"$work/password"
+  jq -cn --arg email "$email" --rawfile password "$work/password" '{email: $email, password: $password, locale: "ko-KR"}' >"$work/account.json"
+  echo '{"token":"synthetic-invalid-token"}' >"$work/invalid.json"
+  visitor_session
+  signup_call 404 nginx registrations -H "$header" <"$work/account.json"
+  signup_call 404 nginx email-verifications <"$work/invalid.json"
+  step 'PASS both sign-up routes are closed by default'
+
+  bash scripts/launch-web.sh signup open
+  origin=https://evil.example signup_call 403 BFF_ORIGIN_NOT_ALLOWED registrations -H "$header" <"$work/account.json"
+  origin=https://evil.example signup_call 403 BFF_ORIGIN_NOT_ALLOWED email-verifications <"$work/invalid.json"
+  csrf=wrong signup_call 403 BFF_CSRF_INVALID registrations -H "$header" <"$work/account.json"
+  csrf=wrong signup_call 403 BFF_CSRF_INVALID email-verifications <"$work/invalid.json"
+  type=text/plain signup_call 400 VALIDATION_FAILED registrations -H "$header" <"$work/account.json"
+  type=text/plain signup_call 400 VALIDATION_FAILED email-verifications <"$work/invalid.json"
+  signup_call 400 nginx registrations <"$work/account.json"
+  signup_call 400 nginx registrations -H "$header" -H "$header" <"$work/account.json"
+  signup_call 400 nginx registrations -H "${header^^}" <"$work/account.json"
+  for size in 5000 9000; do head -c "$size" /dev/zero | tr '\0' a >"$work/$size"; done
+  signup_call 400 VALIDATION_FAILED registrations -H "$header" <"$work/5000"
+  signup_call 413 nginx registrations -H "$header" <"$work/9000"
+  signup_call 413 nginx email-verifications <"$work/9000"
+  signup_call 404 nginx registrations -X PUT -H "$header" <"$work/account.json"
+  signup_call 404 nginx registrations/ -H "$header" <"$work/account.json"
+  signup_call 404 nginx accounts -H "$header" <"$work/account.json"
+  sql_is auth_db 'SELECT count(*) FROM account' 0
+  step 'PASS nginx and web-bff refuse foreign origins, missing tokens, wrong types, keys, sizes and methods'
+
+  signup_call 202 VERIFICATION_PENDING registrations -H "$header" <"$work/account.json"
+  # The same key is answered without another mail. mail_token accepts exactly one.
+  signup_call 202 VERIFICATION_PENDING registrations -H "$header" <"$work/account.json"
+  e2e_wait "verification mail for $email" mail_token "$email" >"$work/token"
+  jq -cn --rawfile token "$work/token" '{token: ($token | rtrimstr("\n"))}' >"$work/token.json"
+  bash scripts/launch-web.sh signup verify-only
+  signup_call 404 nginx registrations -H "$header" <"$work/account.json"
+  signup_call 204 empty email-verifications <"$work/token.json"
+  signup_call 400 AUTH_VERIFICATION_TOKEN_INVALID email-verifications <"$work/token.json"
+  mail_token "$email" >/dev/null
+  sql_is auth_db 'SELECT count(*) FROM account WHERE activated_at IS NOT NULL' 1
+  step 'PASS with registration closed, a mail sent before still verifies its address once'
+
+  bash scripts/launch-web.sh signup open
+  bash scripts/launch-web.sh close
+  signup_call 503 nginx registrations -H "$header" <"$work/account.json"
+  signup_call 503 nginx email-verifications <"$work/invalid.json"
+  bash scripts/launch-web.sh rollback
+  signup_call 404 nginx registrations -H "$header" <"$work/account.json"
+  signup_call 400 AUTH_VERIFICATION_TOKEN_INVALID email-verifications <"$work/invalid.json"
+  step 'PASS closing the site closes both, and registration stays closed afterwards'
+  # For check_no_leaks. The browser check replaces the token file.
+  cp "$work/token" "$src/first-verification.secret"
+  { cat "$work/token" "$work/password"; printf '\n%s\n' "$email" "$key" "${cookie#*=}" "$csrf"; } >>"$work/private"
+}
+# TLS for the browser, as Cloudflare provides it. It runs next to nginx and passes requests on like
+# the tunnel. Its own log keeps whole URLs, to show what a provider in front of nginx would see.
+start_tls_edge() {
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=ggyaal.com -addext 'subjectAltName=DNS:ggyaal.com,DNS:auth.ggyaal.com' \
+    -keyout "$work/browser.key" -out "$work/browser.crt" 2>/dev/null
+  cat "$work/browser.key" "$work/browser.crt" | "${compose[@]}" exec -T nginx sh -ec 'umask 077; cat >/tmp/tls.pem'
+  "${compose[@]}" exec -T nginx sh -ec 'cat >/tmp/tls.conf; nginx -c /tmp/tls.conf' <<'NGINX'
+pid /tmp/tls.pid;
+error_log /tmp/tls-error.log;
+events {}
+http {
+    client_body_temp_path /tmp/tls-body;
+    proxy_temp_path /tmp/tls-proxy;
+    fastcgi_temp_path /tmp/tls-fastcgi;
+    uwsgi_temp_path /tmp/tls-uwsgi;
+    scgi_temp_path /tmp/tls-scgi;
+    log_format full '$request_method $host$request_uri $status referer=$http_referer';
+    access_log /tmp/tls-access.log full;
+    server {
+        listen 443 ssl;
+        ssl_certificate /tmp/tls.pem;
+        ssl_certificate_key /tmp/tls.pem;
+        location / {
+            proxy_set_header Host $http_host;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header CF-Ray check;
+            proxy_set_header CF-Connecting-IP 8.8.4.4;
+            proxy_pass http://127.0.0.1:8080;
+        }
+    }
+}
+NGINX
+}
+check_signup_browser() {
+  local email=signup-browser@example.test account
+  bash scripts/launch-web.sh signup open
+  start_tls_edge
+  EDGE_ADDRESS=$(edge_address nginx) MAIL_ADDRESS=$(address mail-receiver) MAIL_CA=$src/ca.crt \
+    ACCOUNT_EMAIL=$email PASSWORD_FILE=$work/password TOKEN_FILE=$work/token \
+    timeout 240 node scripts/launch-signup-browser.mjs "$LAUNCH_BROWSER_DIR/playwright-core"
+  account=$(e2e_sql auth_db -c "SELECT id FROM account WHERE email = '$email' AND activated_at IS NOT NULL")
+  [[ -n $account ]]
+  sql_is user_db "SELECT count(*) FROM profile WHERE bio = 'edited in the browser'" 1
+  { cat "$work/token"; echo "$email"; } >>"$work/private"
+  "${compose[@]}" exec -T nginx cat /tmp/tls-access.log >"$work/tls-access.log"
+  # The first request of the link carries the token. No later URL or Referer does.
+  grep -F -f "$work/token" "$work/tls-access.log" >"$work/token-requests"
+  [[ $(wc -l <"$work/token-requests") == 1 && $(cut -d' ' -f1,3- "$work/token-requests") == 'GET 200 referer=-' ]] ||
+    { echo 'The verification token was sent in another URL or Referer' >&2; return 1; }
+  step 'PASS the token is in one request URL only, that of the link itself'
+}
+check_signup_privacy() {
+  local status=0
+  e2e_wait 'verification in the access log' logged nginx ' 204 204 [0-9.]+ [0-9.]+ POST email-verification ok$'
+  logged nginx ' 202 202 [0-9.]+ [0-9.]+ POST registration ok$'
+  logged nginx ' 404 - - [0-9.]+ POST registration ok$'
+  logged nginx ' 400 - - [0-9.]+ POST registration ok$'
+  logged nginx ' 200 - - [0-9.]+ GET verification ok$'
+  # An empty line would match everything.
+  sed -i '/^$/d' "$work/private"
+  # Standard output is the access log, standard error the error log.
+  "${compose[@]}" logs --no-color nginx >"$work/output" 2>&1
+  grep -Fq -f "$work/private" "$work/output" || status=$?
+  [[ $status == 1 ]] || { echo 'A token, address, key, cookie or password appears in the log of nginx' >&2; return 1; }
+  # No service may log a token or password either.
+  check_no_leaks
+}
+run_signup() {
+  local revision=${LAUNCH_BROWSER_REVISION:?Set the platform-web revision}
+  LAUNCH_BROWSER_DIR=$(realpath -e -- "${LAUNCH_BROWSER_DIR:?Set the directory with dist and playwright-core}")
+  start_all
+  export COMPOSE_PROFILES=tunnel
+  up_edge
+  bash scripts/launch-web.sh add "$LAUNCH_BROWSER_DIR/dist" "$revision"
+  bash scripts/launch-web.sh approve "$revision"
+  bash scripts/launch-web.sh switch "$revision"
+  edge_status 200 /signup
+  check_signup_routes
+  check_signup_browser
+  step 'PASS sign-up, mail, verification, login, profile edit and logout with the real site in Chrome'
+  check_signup_privacy
+  step 'PASS no token, address, key, cookie or password in the logs of nginx, no token in any log'
 }
 
 timeout 240 "${kafka[@]}" pull --quiet

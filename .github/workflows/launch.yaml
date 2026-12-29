@@ -22,6 +22,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # The site that the sign-up check uses. Public deployments choose their own revision.
+  PLATFORM_WEB_REVISION: 02ee6beb4b0e45df3c8c6c076bd4b76c2e47dcd0
+
 concurrency:
   group: launch-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -69,14 +73,40 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # The real site, and the browser driver from its lockfile. The browser is the Chrome of the runner.
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+      - name: Build the pinned site
+        run: |
+          git init -q site
+          cd site
+          timeout 90 git fetch --depth=1 https://github.com/Team-JEGL/platform-web.git "$PLATFORM_WEB_REVISION"
+          git checkout -q --detach FETCH_HEAD
+          timeout 180 npm ci --no-audit --no-fund
+          npm run build
+          mkdir "$RUNNER_TEMP/browser"
+          cp -RL dist node_modules/playwright-core "$RUNNER_TEMP/browser/"
+          du -sh "$RUNNER_TEMP"/browser/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: launch-browser
+          path: ${{ runner.temp }}/browser
+          if-no-files-found: error
+          retention-days: 3
+
   check:
-    needs: build
+    needs: [build, web]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        mode: [flow, tls, jwks, restart, edge]
+        mode: [flow, tls, jwks, restart, edge, signup]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,9 +120,16 @@ jobs:
           pattern: launch-jar-*
           merge-multiple: true
           path: ${{ runner.temp }}/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.mode == 'signup'
+        with:
+          name: launch-browser
+          path: ${{ runner.temp }}/browser
       - name: Pin the release
         run: bash scripts/launch-release.sh "$RUNNER_TEMP/release"
       - name: Check ${{ matrix.mode }}
         env:
           MODE: ${{ matrix.mode }}
+          LAUNCH_BROWSER_DIR: ${{ runner.temp }}/browser
+          LAUNCH_BROWSER_REVISION: ${{ env.PLATFORM_WEB_REVISION }}
         run: bash scripts/launch-check.sh "$MODE" "$RUNNER_TEMP/release"

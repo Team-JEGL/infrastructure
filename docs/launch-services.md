@@ -2,7 +2,7 @@
 
 [데이터 구성](launch-data.md) 위에서 auth-service, user-service, notification-service,
 web-bff를 실행한다. 호스트 포트는 게시하지 않는다. nginx, 터널, 정적 파일은
-[외부 접속 구성](launch-edge.md)에 있다. 가입 경로 공개는 다음 단계다.
+[외부 접속 구성](launch-edge.md)에 있다. 가입과 이메일 인증 경로는 기본으로 닫혀 있다.
 
 |파일|역할|
 |---|---|
