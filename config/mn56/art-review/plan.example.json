@@ -1,6 +1,6 @@
 {
   "batch": "example-1",
-  "reviewer": "google/gemini-3.7-flash",
+  "reviewer": "google/gemini-3.8-flash",
   "trigger": "the_lora_trigger",
   "pictures": [
     {

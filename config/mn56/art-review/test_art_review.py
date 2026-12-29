@@ -41,7 +41,7 @@ import reviewer  # noqa: E402
 
 KEY = "fal-edit-SECRET-" + "x" * 24
 TOKEN = "image-token-SECRET-" + "t" * 24
-MODEL = "google/gemini-3.7-flash"
+MODEL = "google/gemini-3.8-flash"
 R2 = dict(R2_ACCOUNT_ID="0123456789abcdef0123456789abcdef", R2_ACCESS_KEY_ID="AKIDTEST",
           R2_SECRET_ACCESS_KEY="r2-SECRET-zzzz", R2_BUCKET="test-bucket")
 JOB = "0123456789abcdef" * 2
@@ -255,10 +255,13 @@ class Flow(unittest.TestCase):
 
     def test_letters_do_not_reveal_the_edit(self):
         items = [self.item(f"p{n:02}") for n in range(8)]
-        answers = [x for _ in items for x in ({"parts": {"hand-1": bad("melted")}, "whole": OK}, compare(OK))]
-        self.assertEqual(self.run_(FakeFal(answers), *items), 0)
+        # Eight reviews plus eight edit/compare pairs would exceed one batch.
+        for index, batch in enumerate((items[:4], items[4:])):
+            self.out = self.dir / f"batch-{index}"
+            answers = [x for _ in batch for x in ({"parts": {"hand-1": bad("melted")}, "whole": OK}, compare(OK))]
+            self.assertEqual(self.run_(FakeFal(answers), *batch), 0)
+            self.assertEqual({self.result(i["name"])["status"] for i in batch}, {"fixed"})
         self.assertEqual(set(compare.letters), {"A", "B"})
-        self.assertEqual({self.result(i["name"])["status"] for i in items}, {"fixed"})
 
     def test_other_problems_go_to_a_person(self):
         cases = ({"parts": {"hand-1": OK}, "whole": bad("extra_limb")}, "whole_broken"), \
@@ -390,7 +393,9 @@ class Flow(unittest.TestCase):
         reviewer.table = lambda: other_model
         with self.assertRaises(art_review.Halt):
             art_review.Budget(self.out, 1.0).check_actual()
-        reviewer.table = lambda: {MODEL: dict(real[MODEL], output_usd_per_m=75)}
+        # The corrected estimate must cover $0.15 and still fit the $0.25 cap.
+        reviewer.table = lambda: {MODEL: dict(real[MODEL], output_usd_per_m=45)}
+        self.assertTrue(.15 < reviewer.estimate(reviewer.table()[MODEL], 2) < art_review.MAX_PICTURE_USD)
         fal = FakeFal([good])
         self.assertEqual(self.run_(fal, other, first), 0)
         self.assertEqual(len(fal.reviews), 1)
@@ -404,11 +409,11 @@ class Flow(unittest.TestCase):
 
         def sheet():
             return (self.out / "sheet.html").read_text()
-        self.assertEqual(self.run_(FakeFal([broken]), usd=0.04), 0)
+        self.assertEqual(self.run_(FakeFal([broken]), usd=0.05), 0)
         before = self.result()["final_sha256"]
         self.assertEqual(label("hand-1=broken", "final=accept"), 0)
         self.assertIn("사람 판정: 사용<", sheet())
-        self.assertEqual(self.run_(FakeFal([]), usd=0.04), 0)              # the same file keeps its label
+        self.assertEqual(self.run_(FakeFal([]), usd=0.05), 0)              # the same file keeps its label
         self.assertIn("사람 판정: 사용<", sheet())
         self.assertEqual(self.run_(FakeFal([compare(OK)])), 0)
         self.assertNotEqual(self.result()["final_sha256"], before)
@@ -454,6 +459,122 @@ class Flow(unittest.TestCase):
         fal = FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}, compare(OK)])
         self.assertEqual(self.run_(fal), 0)
         self.assertEqual((self.result()["status"], len(fal.edits)), ("fixed", 1))
+
+    def test_look_contract_and_resume(self):
+        item = dict(name="new", prompt="sketch", look="sample-a", loras=[dict(version="v0002", scale=0.65)])
+        calls = []
+
+        def api(token, key, body):
+            calls.append((key, body))
+            if len(calls) == 1:
+                return 202, {"id": JOB}
+            status, reply = self.drawn("v0002:0.65")
+            reply["metadata"].update(look="sample-a", loras=item["loras"])
+            return status, reply
+
+        drawing = dict(call=api, get=lambda url: self.data, sleep=lambda _: None)
+        good = {"parts": {"hand-1": OK}, "whole": OK}
+        fal = FakeFal([good])
+        self.assertEqual(self.run_(fal, item, drawing=drawing), 0)
+        self.assertEqual(calls, [("art-review:t1:new", dict(mode="free", prompt="sketch",
+                                                           image_size="square_hd", look="sample-a"))] * 2)
+        self.assertEqual(self.run_(FakeFal([]), item, drawing=drawing), 0)
+        with self.assertRaises(Stop):
+            self.run_(FakeFal([]), dict(item, look="other"), drawing=drawing)
+        source = self.out / "new" / "source.json"
+        facts = json.loads(source.read_bytes())
+        self.assertEqual((facts["look"], facts["loras"]), ("sample-a", item["loras"]))
+        source.write_text(json.dumps(dict(facts, look="other")))
+        with self.assertRaises(art_review.Halt):
+            self.run_(FakeFal([]), item, drawing=drawing)
+        self.assertEqual(len(calls), 2)
+
+    def test_invalid_style_never_submits_even_late_in_batch(self):
+        item = dict(name="new", prompt="a", loras=ONE)
+        call = mock.Mock(side_effect=AssertionError)
+        fal = FakeFal([])
+        for change in (dict(look=None), dict(look=""), dict(look="default"), dict(look="../x"),
+                       dict(look="x" * 33), dict(look="none"), dict(look="named", loras=[]),
+                       dict(loras=[]), dict(loras=None), dict(loras=[None]), dict(loras=ONE * 2),
+                       *(dict(loras=[dict(version="v0001", scale=s)]) for s in
+                         (True, 0, -1, 0.001, 2.1, "1", float("nan"), float("inf")))):
+            with self.subTest(change=change), self.assertRaises(Stop):
+                self.run_(fal, self.item(), dict(item, **change), drawing=dict(call=call))
+        call.assert_not_called()
+        self.assertEqual((self.confirmed, fal.log), ([], []))
+        with self.assertRaises(Stop):
+            art_review.load_plan(self.plan(item, reviewer="google/gemini-3.7-flash"))
+        with self.assertRaises(Stop):
+            art_review.load_plan(self.plan(dict(item, redraw=True)))
+
+    def test_explicit_none_requires_compatible_editor(self):
+        item = dict(name="new", prompt="plain", look="none", loras=[])
+        status, reply = self.drawn("none")
+        reply["metadata"].update(look="none", loras=[])
+        call = mock.Mock(return_value=(status, reply))
+        fal = FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}, compare(OK)])
+        drawing = dict(call=call, get=lambda url: self.data)
+        with mock.patch.object(fal_edit, "r2_credentials", side_effect=AssertionError):
+            try:
+                source = dict(self.item(), loras=[])
+                fal_edit.check_plan(art_review.edit_plan({"trigger": "trig"}, source, source))
+            except Stop:
+                with self.assertRaises(Stop):
+                    self.run_(fal, item, drawing=drawing)
+                call.assert_not_called()
+                self.assertEqual((self.confirmed, fal.log), ([], []))
+                return
+            self.assertEqual(self.run_(fal, item, drawing=drawing), 0)
+        self.assertEqual(call.call_args.args[2]["look"], "none")
+        self.assertEqual(fal.edits[0]["loras"], [])
+        self.assertTrue(fal.edits[0]["prompt"].startswith("plain, "))
+        self.assertEqual(self.result("new")["status"], "fixed")
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(self.run_(FakeFal([]), item, drawing=drawing), 0)
+        self.assertEqual(call.call_count, 1)
+
+    def test_metadata_is_not_a_style_hint(self):
+        item = dict(name="new", prompt="x", image_size="square_hd", look="ink", loras=ONE)
+        status, reply = self.drawn()
+        base = dict(reply["metadata"], look="ink", loras=ONE)
+        get = mock.Mock(side_effect=AssertionError)
+        for meta in (reply["metadata"], {k: v for k, v in base.items() if k != "look"},
+                     {k: v for k, v in base.items() if k != "loras"}, dict(base, look="other"),
+                     dict(base, lora_version="none"), dict(base, lora_version="v0002"),
+                     *(dict(base, loras=value) for value in (None, [], ONE * 2, "[]", [dict(ONE[0], scale=True)],
+                       [dict(ONE[0], scale=0.9)], [dict(ONE[0], path="unexpected")]))):
+            with self.subTest(meta=meta), self.assertRaises(draw.StyleMismatch):
+                draw.picture("fake", "batch", item, call=lambda *_: (status, dict(reply, metadata=meta)), get=get)
+        get.assert_not_called()
+        self.assertEqual(draw.loras("none"), [])
+        self.assertEqual(draw.response_style(dict(loras=ONE), dict(base, look="default")), ONE)
+        self.assertEqual(draw.response_style(dict(look="none", loras=[]),
+                                             dict(look="none", loras=[], lora_version="none")), [])
+
+    def test_reasoning_budget_and_fresh_drawing_quote(self):
+        price = reviewer.table()[MODEL]
+        body = reviewer.body(MODEL, "test", ["data:image/jpeg;base64,AA=="])
+        self.assertIs(body["reasoning"], True)
+        self.assertEqual(body["max_tokens"], 3072)
+        self.assertEqual(body["max_tokens"], reviewer.ANSWER_TOKENS + reviewer.REASONING_TOKENS)
+        self.assertFalse(body["enable_web_search"])
+        costs = [reviewer.estimate(price, n) for n in range(1, 8)]
+        self.assertEqual(costs, [0.041457, 0.046077, 0.050697, 0.055317, 0.059937, 0.064557, 0.069177])
+        self.assertEqual((art_review.MAX_BATCH_USD, art_review.MAX_PICTURE_USD, art_review.MAX_EDITS), (1, .25, 2))
+        self.assertAlmostEqual(art_review.DRAW_USD + costs[-1], .174177)
+        self.assertAlmostEqual(2 * (art_review.DRAW_USD + costs[-1] + .084 + costs[1]), .608508)
+        self.assertGreater(2 * (art_review.DRAW_USD + costs[0]), art_review.MAX_PICTURE_USD)
+        # The whole-picture defect ends with a person. No new seed or second job.
+        call = mock.Mock(return_value=self.drawn())
+        fal = FakeFal([{"parts": {"hand-1": OK}, "whole": bad("extra_limb")}])
+        self.assertEqual(self.run_(fal, dict(name="new", prompt="x", loras=ONE),
+                                   drawing=dict(call=call, get=lambda _: self.data)), 0)
+        self.assertEqual((call.call_count, len(fal.reviews), fal.edits), (1, 1, []))
+        self.assertEqual(self.result("new")["status"], "person")
+        broken = {"parts": {"hand-1": bad("melted")}, "whole": OK}
+        fal = FakeFal([broken, compare(OK, better="same"), compare(OK, better="same")])
+        self.assertEqual(self.run_(fal, self.item(), drawing=dict(call=call)), 0)
+        self.assertEqual((len(fal.edits), call.call_count, self.result()["status"]), (2, 1, "person"))
 
     def test_draws_then_reviews(self):
         calls = []
@@ -524,7 +645,7 @@ class Flow(unittest.TestCase):
                     try:
                         self.run_(fal, item, self.item("b-stored"), usd=0.12, drawing=drawing)
                     except art_review.Halt:
-                        self.assertEqual(name, "other")
+                        self.assertIn(name, ("other", "no_version", "no_facts"))
                     self.assertEqual(fal.log, [])
                     self.assertEqual(art_review.spent(ledger.records()), 0.105)
                 self.assertEqual(len([r for r in ledger.records() if r["event"] == "intent"]), 1)

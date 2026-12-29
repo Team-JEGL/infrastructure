@@ -34,7 +34,7 @@ import draw  # noqa: E402
 import pngmeta  # noqa: E402
 import reviewer  # noqa: E402
 import sheet  # noqa: E402
-from review_files import JSON_LIMIT, check_single_file, is_sha256, load_json_dict, present, read_regular  # noqa: E402
+from review_files import JSON_LIMIT, check_single_file, is_sha256, load_json_dict, present, read_regular, unique_keys  # noqa: E402
 
 # Hard ceilings independent of the command line.
 MAX_PICTURES = 10
@@ -85,12 +85,15 @@ def load_plan(path):
         data = f.read(262145)
     if len(data) > 262144:
         raise Stop("plan too large")
-    plan = json.loads(data)
+    try:
+        plan = json.loads(data, object_pairs_hook=unique_keys)
+    except ValueError:
+        raise Stop("plan: invalid JSON or duplicate key") from None
     if not isinstance(plan, dict) or set(plan) != {"batch", "reviewer", "trigger", "pictures"}:
         raise Stop("plan: wrong fields")
     if type(plan["batch"]) is not str or not NAME.fullmatch(plan["batch"]):
         raise Stop("plan: batch")
-    if plan["reviewer"] not in reviewer.table():
+    if type(plan["reviewer"]) is not str or plan["reviewer"] not in reviewer.table():
         raise Stop("plan: reviewer is not in reviewers.json")
     pictures = plan["pictures"]
     if not isinstance(pictures, list) or not 1 <= len(pictures) <= MAX_PICTURES:
@@ -100,11 +103,12 @@ def load_plan(path):
         if not isinstance(item, dict) or not NAME.fullmatch(str(item.get("name"))) or item["name"] in names:
             raise Stop("plan: picture name")
         names.add(item["name"])
-        common = {"name", "prompt", "subject", "hands"}
+        common = {"name", "prompt", "subject", "hands", "look"}
         stored = {"image", *STORED}
         if not {"name", "prompt"} <= set(item) or not (
                 {"loras"} <= set(item) <= common | {"image_size", "loras"} or stored <= set(item) <= common | stored):
             raise Stop(f"plan: {item['name']}: wrong fields")
+        draw.check_style(item)
         ascii_text(item["prompt"], 600, f"{item['name']}: prompt")
         item["subject"] = ascii_text(item.get("subject", ""), 300, f"{item['name']}: subject", empty=True)
         item["hands"] = ascii_text(item.get("hands", reviewer.HANDS_DEFAULT), 120, f"{item['name']}: hands")
@@ -114,8 +118,6 @@ def load_plan(path):
             item.setdefault("image_size", "square_hd")
             if item["image_size"] not in SIZES:
                 raise Stop(f"plan: {item['name']}: image_size")
-            if not isinstance(item["loras"], list) or not item["loras"]:
-                raise Stop(f"plan: {item['name']}: loras")
             # What the image API is expected to draw with. Checked here, before anything is paid.
             fal_edit.check_plan(edit_plan(plan, item, dict(
                 image_sha256="0" * 64, seed=0, loras=item["loras"],
@@ -352,8 +354,9 @@ class Picture:
                 raise Stop(f"{self.item['name']}: image sha256 differs from the plan")
             facts = {k: self.item[k] for k in STORED}
         else:
-            if not isinstance(self.item.get("loras"), list) or not self.item["loras"]:
-                raise Stop(f"plan: {self.item['name']}: loras")
+            draw.check_style(self.item)
+            if any(r["event"] == "style_mismatch" for r in self.ledger.attempts().get("draw", [])):
+                raise Halt("recorded image API LoRA mismatch; nothing sent")
             if self.ledger.attempts().get("draw"):
                 self.tools["budget"].check()
             elif not self.tools["budget"].allows(self.ledger, DRAW_USD):
@@ -363,6 +366,9 @@ class Picture:
             try:
                 png, facts = draw.picture(self.tools["token"], self.plan["batch"], self.item,
                                           **self.tools.get("draw", {}))
+            except draw.StyleMismatch as exc:
+                self.ledger.add(k="draw", event="style_mismatch")
+                raise Halt(str(exc)) from None
             except draw.Unknown:
                 self.ledger.add(k="draw", event="unknown")
                 raise Unknown("draw") from None
@@ -463,7 +469,12 @@ class Picture:
         """The result record, also saved as result.json, with final.png beside it."""
         import parts
         png, facts = self.source()
-        if facts["loras"] != self.item["loras"]:
+        try:
+            entries = draw.check_loras(facts.get("loras"))
+        except Stop as exc:
+            raise Halt(f"{self.item['name']}: invalid LoRAs in source.json") from exc
+        if (entries != self.item["loras"]
+                or (facts.get("drawn") and facts.get("look", "default") != self.item.get("look", "default"))):
             raise Halt(f"{self.item['name']}: drawn with other LoRAs than the plan says; nothing reviewed")
         fal_edit.check_plan(edit_plan(self.plan, self.item, facts))
         try:

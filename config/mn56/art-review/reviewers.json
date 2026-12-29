@@ -1,8 +1,8 @@
 {
-  "google/gemini-3.7-flash": {
-    "input_usd_per_m": 1.5,
-    "output_usd_per_m": 7.5,
+  "google/gemini-3.8-flash": {
+    "input_usd_per_m": 1.65,
+    "output_usd_per_m": 8.25,
     "checked": "2026-12-29",
-    "note": "OpenRouter list price without the 50% discount shown that day"
+    "note": "Twice the observed OpenRouter API rates, including internal reasoning at the output rate"
   }
 }

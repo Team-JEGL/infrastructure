@@ -4,6 +4,7 @@ It is a vision model behind fal's `openrouter/router/vision` queue endpoint. Its
 untrusted text: only the fixed verdict and issue words below are read and saved. It is never
 asked for coordinates, so it can only judge parts this program found itself.
 """
+from decimal import Decimal, ROUND_CEILING
 import json
 from pathlib import Path
 import re
@@ -16,11 +17,10 @@ ENDPOINT = "openrouter/router/vision"
 QUEUE_PATH = re.compile(r"/openrouter/router(?:/[a-z0-9-]+)*/requests/([a-zA-Z0-9_-]{1,128})(/status)?")
 TABLE = Path(__file__).resolve().parent / "reviewers.json"
 VERDICTS = ("ok", "broken", "unsure")
-MAX_TOKENS = 2000
-# The most a call is expected to cost. Pictures: 2240 tokens, Gemini's highest setting (1120 is the default),
-# https://ai.google.dev/gemini-api/docs/media-resolution (2026-12-29). Text: more than the characters of the
-# longest question. Answer: all of MAX_TOKENS. Plus 25% for fees. The provider counts, so this is no guarantee.
-IMAGE_TOKENS, TEXT_TOKENS, MARGIN = 2240, 2000, 1.25
+# One shared output limit, not separate provider-enforced quotas.
+ANSWER_TOKENS, REASONING_TOKENS = 1024, 2048
+MAX_TOKENS = ANSWER_TOKENS + REASONING_TOKENS
+IMAGE_TOKENS, TEXT_TOKENS, MARGIN = 2240, 2500, Decimal("1.25")
 
 # issue word -> the correction sent to the edit model when that word is reported.
 HAND = {
@@ -63,9 +63,9 @@ def table(path=TABLE):
 
 
 def estimate(price, images):
-    usd = ((TEXT_TOKENS + IMAGE_TOKENS * images) * price["input_usd_per_m"]
-           + MAX_TOKENS * price["output_usd_per_m"]) / 1e6
-    return round(usd * MARGIN, 6)
+    micro = ((TEXT_TOKENS + IMAGE_TOKENS * images) * Decimal(str(price["input_usd_per_m"]))
+             + MAX_TOKENS * Decimal(str(price["output_usd_per_m"])))
+    return int((micro * MARGIN).to_integral_value(rounding=ROUND_CEILING)) / 1e6
 
 
 # --- questions ----------------------------------------------------------------------------
@@ -103,7 +103,7 @@ def compare_prompt(kind, subject, hands_note):
 
 def body(model, prompt, images):
     return {"model": model, "system_prompt": SYSTEM, "prompt": prompt, "image_urls": images,
-            "temperature": 0, "max_tokens": MAX_TOKENS, "reasoning": False,
+            "temperature": 0, "max_tokens": MAX_TOKENS, "reasoning": True,
             "enable_web_search": False, "enable_safety_checker": True}
 
 
