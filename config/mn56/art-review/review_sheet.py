@@ -144,3 +144,17 @@ table{{width:100%;border-collapse:collapse;margin-top:12px}}td,th{{border-top:1p
 {"".join(picture(r, folder) for r, folder in rows)}
 </body></html>
 """
+
+
+def render_error(reason):
+    return f"""<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<meta name="robots" content="noindex,nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<title>그림 검수 시트</title><style>
+body{{font-family:system-ui,sans-serif;margin:16px;background:#111;color:#eee}}
+</style></head><body><h1>그림 검수 시트</h1>
+<p>검증에 실패해 검수 시트를 만들지 못했습니다. 이전 승인·판정 표시는 쓸 수 없으니 파일과 기록을 확인해 주세요.</p>
+<p>사유: {e(reason)}</p>
+</body></html>
+"""

@@ -245,15 +245,23 @@ class Picture:
     def save(self, name, data):
         return hand_edit.save(self.dir, name, data, overwrite=True)
 
-    def paid(self, step, usd, submit, keep, facts, reserve=0):
+    def paid(self, step, usd, submit, keep, facts, reserve=0, legacy_ok=None):
         """The bytes of one paid result, or None if the provider refused or failed it. No retries.
         reserve is money that must still be there afterwards, so an edit is never bought without its check."""
         records = self.ledger.attempts().get(step, [])
         last = records[-1]["event"] if records else None
         if last in ("intent", "unknown"):
             raise Unknown(step)
-        if records and (records[0].get("event") != "intent" or any(records[0].get(k) != v for k, v in facts.items())):
-            raise Halt(f"{self.item['name']} {step}: recorded inputs differ; use a new --out folder")
+        if records:
+            intent = records[0]
+            if intent.get("event") != "intent":
+                raise Halt(f"{self.item['name']} {step}: recorded inputs differ; use a new --out folder")
+            for k, v in facts.items():
+                if k == "images_sha256" and k not in intent and legacy_ok is not None:
+                    if not legacy_ok():
+                        raise Halt(f"{self.item['name']} {step}: recorded inputs differ; use a new --out folder")
+                elif intent.get(k) != v:
+                    raise Halt(f"{self.item['name']} {step}: recorded inputs differ; use a new --out folder")
         if last == "result":
             return self.saved(records[-1])
         if last in ("unsent", "rejected", "failed", "unsafe"):
@@ -350,7 +358,54 @@ class Picture:
 
     # paid questions
 
-    def ask(self, step, prompt, images, parse):
+    def legacy_review_proven(self, image, found, png_sha256):
+        """True only when existing on-disk evidence proves a legacy review (without images_sha256)
+        used identical images: verified original.png and matching part boxes in result.json."""
+        if not found:
+            return True
+        path = self.dir / "result.json"
+        if not path.exists():
+            return False
+        try:
+            saved = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return False
+        if (not isinstance(saved, dict) or saved.get("name") != self.item["name"]
+                or saved.get("size") != list(image.size)):
+            return False
+        if "original_sha256" in saved and saved["original_sha256"] != png_sha256:
+            return False
+        saved_parts = saved.get("parts")
+        if not isinstance(saved_parts, dict) or set(saved_parts) != {p["id"] for p in found}:
+            return False
+        for part in found:
+            entry = saved_parts.get(part["id"])
+            if not isinstance(entry, dict) or entry.get("kind") != part["kind"] or entry.get("box") != part["box"]:
+                return False
+        return True
+
+    def legacy_compare_proven(self, k, part, before, after):
+        """True only when existing on-disk evidence proves a legacy compare-k (without images_sha256)
+        used the exact same part box and before/after images."""
+        import parts
+        cand_path = self.dir / f"candidate-{k}.png"
+        if not cand_path.exists():
+            return False
+        try:
+            cand = parts.decode(cand_path.read_bytes())
+        except (OSError, ValueError):
+            return False
+        if cand.tobytes() != after.convert("RGB").tobytes():
+            return False
+        edit_records = self.ledger.attempts().get(f"edit-{k}", [])
+        if not edit_records or edit_records[0].get("event") != "intent":
+            return False
+        edit_intent = edit_records[0]
+        return (edit_intent.get("part") == part["id"]
+                and edit_intent.get("part_box") == list(part["box"])
+                and edit_intent.get("image_sha256") == hashlib.sha256(before.convert("RGB").tobytes()).hexdigest())
+
+    def ask(self, step, prompt, images, parse, legacy_ok=None):
         """The parsed answer, or None when the AI gave nothing usable. Never asked twice."""
         price = reviewer.table()[self.plan["reviewer"]]
         usd = reviewer.estimate(price, len(images))
@@ -369,7 +424,8 @@ class Picture:
             reviewer.body(self.plan["reviewer"], prompt, uris)), keep,
             dict(model=self.plan["reviewer"], images=len(images),
                  prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
-                 images_sha256=images_digest(images)))
+                 images_sha256=images_digest(images)),
+            legacy_ok=legacy_ok)
         if data is None:
             return None
         kept = json.loads(data)
@@ -473,7 +529,8 @@ class Picture:
         try:
             answer = self.ask("review", reviewer.review_prompt(found, self.item["subject"], self.item["hands"]),
                               [whole] + [parts.view(image, p["box"]) for p in found],
-                              lambda text: reviewer.parse_review(text, found))
+                              lambda text: reviewer.parse_review(text, found),
+                              legacy_ok=lambda: self.legacy_review_proven(image, found, result["original_sha256"]))
         except NoBudget:
             result["reasons"].append("budget")
             return image
@@ -507,8 +564,12 @@ class Picture:
             if candidate is None:
                 result["edits"].append(dict(part=part["id"], step=k, kept=False, why="edit_failed", verdict=None))
                 continue
-            self.save(f"candidate-{k}.png", hand_edit.png_bytes(candidate))
-            verdict = self.compare(k, part, image, candidate)
+            if f"compare-{k}" in self.ledger.attempts():
+                verdict = self.compare(k, part, image, candidate)
+                self.save(f"candidate-{k}.png", hand_edit.png_bytes(candidate))
+            else:
+                self.save(f"candidate-{k}.png", hand_edit.png_bytes(candidate))
+                verdict = self.compare(k, part, image, candidate)
             kept = bool(verdict and verdict["same_style"] and verdict["better"] == "after"
                         and verdict["after"]["verdict"] != "broken")
             result["edits"].append(dict(part=part["id"], step=k, kept=kept,
@@ -527,7 +588,8 @@ class Picture:
         pair = [parts.view(after, part["box"]), parts.view(before, part["box"])]
         return self.ask(f"compare-{k}", reviewer.compare_prompt(part["kind"], self.item["subject"], self.item["hands"]),
                         pair if letter == "A" else pair[::-1],
-                        lambda text: reviewer.parse_compare(text, part["kind"], letter))
+                        lambda text: reviewer.parse_compare(text, part["kind"], letter),
+                        legacy_ok=lambda: self.legacy_compare_proven(k, part, before, after))
 
     @staticmethod
     def status(result):
@@ -557,19 +619,26 @@ def cmd_look(args, models=None):
     with hand_edit.folder_lock(out):
         new = check_fingerprints(out, plan)
         tools = dict(models=models or hands.Models(args.models))
-        for item in plan["pictures"]:
-            if "image" not in item and not (out / item["name"] / "source.json").exists():
-                print(f"SKIP {item['name']}: not drawn yet")
-                continue
-            if item in new:
-                save_fingerprint(out, plan, item)
-            picture = Picture(out, plan, item, tools)
-            if "review" in picture.ledger.attempts():
-                print(f"SKIP {item['name']}: already reviewed")
-                continue
-            r = picture.process()
-            print(f"PASS look {r['name']} parts={len(r['parts'])} "
-                  f"not redrawable={sum(bool(p['stop']) for p in r['parts'].values())} marked={r['marked']}")
+        try:
+            for item in plan["pictures"]:
+                if "image" not in item and not (out / item["name"] / "source.json").exists():
+                    print(f"SKIP {item['name']}: not drawn yet")
+                    continue
+                if item in new:
+                    save_fingerprint(out, plan, item)
+                picture = Picture(out, plan, item, tools)
+                if "review" in picture.ledger.attempts():
+                    print(f"SKIP {item['name']}: already reviewed")
+                    continue
+                r = picture.process()
+                print(f"PASS look {r['name']} parts={len(r['parts'])} "
+                      f"not redrawable={sum(bool(p['stop']) for p in r['parts'].values())} marked={r['marked']}")
+        except Exception:
+            try:
+                build_sheet(out)
+            except Exception:
+                pass
+            raise
         build_sheet(out)
     return 0
 
@@ -702,7 +771,14 @@ def label_locked(out, args):
         key, _, value = pair.partition("=")
         if (key == "final" and value in ("accept", "reject")) or (key in known and value in ("ok", "broken")):
             if key == "final":                  # the word is about this file only, see review_sheet.py
-                seen["final_sha256"] = verify_final_for_label(folder, args.name, result)
+                try:
+                    seen["final_sha256"] = verify_final_for_label(folder, args.name, result)
+                except Stop:
+                    try:
+                        build_sheet(out)
+                    except Exception:
+                        pass
+                    raise
             seen[key] = value
         else:
             raise Stop(f"label: {pair!r} is not part=ok|broken or final=accept|reject")
@@ -737,14 +813,33 @@ def cmd_score(args):
     return 0
 
 
+def invalidate_sheet(out, exc):
+    import review_sheet
+    reason = str(exc) if isinstance(exc, Stop) else type(exc).__name__
+    try:
+        hand_edit.save(out, "sheet.html", review_sheet.render_error(reason).encode(), overwrite=True)
+    except Exception:
+        try:
+            (Path(out) / "sheet.html").unlink()
+        except OSError:
+            pass
+
+
 def build_sheet(out):
     import review_sheet
-    rows = [(r, Path(out) / r["name"]) for r in results(out)]
-    hand_edit.save(out, "sheet.html", review_sheet.render(rows, scores(out)).encode(), overwrite=True)
+    try:
+        rows = [(r, Path(out) / r["name"]) for r in results(out)]
+        page = review_sheet.render(rows, scores(out)).encode()
+    except Exception as exc:
+        invalidate_sheet(out, exc)
+        raise
+    hand_edit.save(out, "sheet.html", page, overwrite=True)
 
 
 def cmd_sheet(args):
-    build_sheet(hand_edit.private_folder(args.out))
+    out = hand_edit.private_folder(args.out)
+    with hand_edit.folder_lock(out):
+        build_sheet(out)
     print("PASS sheet")
     return 0
 
