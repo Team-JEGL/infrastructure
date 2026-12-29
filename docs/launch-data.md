@@ -33,7 +33,7 @@ redis.key와 redis.acl은 Redis 실행 사용자, 앱 DB 암호는 postgres 실�
 
 ## Kafka 계약
 
-검토한 서비스 커밋은 auth-service 8693d24 (ActivationOutbox),
+검토한 서비스 커밋은 auth-service 2940bdf (ActivationOutbox),
 user-service 1d95d9c (ActivationConsumer, RewardGrowth, BadgeOwnership,
 TitleOwnership, ProfileOutbox), notification-service 3e52724 (EmailOutbox,
 EmailEventListener, WebNotificationEvents), web-bff 7a8731a (Kafka 사용 없음).
