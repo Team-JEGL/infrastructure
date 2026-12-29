@@ -204,6 +204,7 @@ services:
       APP_SHA256: "${LAUNCH_BFF_SHA256:?Load the release env file}"
       # Exactly the nginx address. Never a range: other peers must not name the visitor.
       BFF_TRUSTED_PROXIES: "${LAUNCH_EDGE_PREFIX:-172.29.253}.2"
+      BFF_REGISTRATION_TOTAL_LIMIT: "${BFF_REGISTRATION_TOTAL_LIMIT:-300}"
       SPRING_CONFIG_IMPORT: "file:/launch/config/common.properties,file:/launch/config/web-bff.properties,configtree:/run/secrets/config/"
     volumes:
       - *app-script

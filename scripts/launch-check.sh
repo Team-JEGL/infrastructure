@@ -28,7 +28,18 @@ static_check() {
     export "LAUNCH_${variable}_REVISION=check" "LAUNCH_${variable}_SHA256=check"
     required+=("LAUNCH_${variable}_REVISION" "LAUNCH_${variable}_SHA256")
   done
+  # Keep the shell from overriding the synthetic OPS.env inputs.
+  unset BFF_REGISTRATION_TOTAL_LIMIT
   config=$(docker compose --env-file /dev/null "${files[@]}" config --format json)
+  jq -e '.services["web-bff"].environment.BFF_REGISTRATION_TOTAL_LIMIT == "300"' <<<"$config" >/dev/null
+  (
+    local ops
+    ops=$(mktemp)
+    trap 'unlink "$ops"' EXIT
+    printf 'BFF_REGISTRATION_TOTAL_LIMIT=731\n' >"$ops"
+    docker compose --env-file /dev/null --env-file "$ops" "${files[@]}" --profile tunnel config --format json |
+      jq -e '.services["web-bff"].environment.BFF_REGISTRATION_TOTAL_LIMIT == "731"' >/dev/null
+  )
   # Starting everything must not connect the tunnel.
   jq -e '.services | has("nginx") and (has("cloudflared") | not)' <<<"$config" >/dev/null
   config=$(docker compose --env-file /dev/null "${files[@]}" --profile tunnel config --format json)
