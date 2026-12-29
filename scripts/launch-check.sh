@@ -15,6 +15,7 @@ static_check() {
   python3 scripts/launch-jwks-test.py
   bash scripts/launch-web-test.sh
   node scripts/launch-signup-browser-test.mjs
+  bash scripts/launch-check-cleanup-test.sh
   bash scripts/launch-install-test.sh
   bash scripts/launch-edge-mock.sh
   systemd-analyze verify docs/systemd/launch-edge-recover.{service,timer}
@@ -138,15 +139,30 @@ export KAFKA_CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk KAFKA_CONFIG_DIR=$work/kafka-conf
 compose=(docker compose --env-file "$LAUNCH_RELEASE_DIR/release.env" -p "$project" "${files[@]}" -f compose.launch-check.yaml)
 kafka=(docker compose --env-file /dev/null -p "$project-kafka" -f compose.production.yaml -f compose.launch-kafka.yaml)
 apps=(auth-service user-service notification-service web-bff)
+leak_detected=false
 
 cleanup() {
   local status=$?
   trap - EXIT ERR
   if (( status != 0 )); then
-    timeout 20 "${compose[@]}" ps -a >&2 || true
-    # Values are synthetic. Keep the output short all the same.
-    timeout 30 "${compose[@]}" logs --no-color --tail 40 "${apps[@]}" nginx client-jwks redis 2>&1 | cut -c1-600 >&2 || true
-    timeout 30 "${kafka[@]}" logs --no-color --tail 30 2>&1 | cut -c1-400 >&2 || true
+    if [[ $mode == signup || ${leak_detected:-false} == true ]]; then
+      local reason=signup-check-failed
+      if [[ ${leak_detected:-false} == true ]]; then
+        reason=sensitive-data-detected
+      fi
+      printf 'Launch check %s cleanup: container logs suppressed (reason=%s status=%d)\n' \
+        "$mode" "$reason" "$status" >&2
+      # Only fixed service names and container states are printed; never raw logs, commands, or errors.
+      timeout 20 "${compose[@]}" ps -a --format '{{.Service}} {{.State}} {{.Health}}' 2>/dev/null |
+        sed 's/[[:space:]]*$//' |
+        grep -E '^(auth-service|user-service|notification-service|web-bff|nginx|client-jwks|redis|postgres|mail-relay|mail-receiver|cloudflared) (created|restarting|running|removing|paused|exited|dead)( (starting|healthy|unhealthy))?$' |
+        sed 's/^/Launch check container state: /' >&2 || true
+    else
+      timeout 20 "${compose[@]}" ps -a >&2 || true
+      # Values are synthetic. Keep the output short all the same.
+      timeout 30 "${compose[@]}" logs --no-color --tail 40 "${apps[@]}" nginx client-jwks redis 2>&1 | cut -c1-600 >&2 || true
+      timeout 30 "${kafka[@]}" logs --no-color --tail 30 2>&1 | cut -c1-400 >&2 || true
+    fi
   fi
   timeout 90 "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || status=1
   timeout 60 "${kafka[@]}" down -v >/dev/null 2>&1 || status=1
@@ -350,6 +366,7 @@ check_no_leaks() {
   mapfile -t ids < <("${compose[@]}" ps -aq)
   { docker inspect "${ids[@]}"; "${compose[@]}" logs --no-color 2>&1; } >"$work/output"
   if grep -Fq -f "$work/values" "$work/output"; then
+    leak_detected=true
     echo 'A secret value appears in container metadata or logs' >&2
     return 1
   fi
@@ -1233,7 +1250,11 @@ check_auth_privacy() {
   grep -Eq 'nginx.* auth-[a-z]+ [a-z]+$' "$work/output"
   grep -q 'auth-service' "$work/output"
   grep -Fq -f "$work/private" "$work/output" || status=$?
-  [[ $status == 1 ]] || { echo 'A code, state, cookie, address or password appears in a log' >&2; return 1; }
+  [[ $status == 1 ]] || {
+    leak_detected=true
+    echo 'A code, state, cookie, address or password appears in a log' >&2
+    return 1
+  }
 }
 check_auth() {
   start_open_edge
@@ -1551,7 +1572,11 @@ check_signup_privacy() {
   # Standard output is the access log, standard error the error log.
   "${compose[@]}" logs --no-color nginx >"$work/output" 2>&1
   grep -Fq -f "$work/private" "$work/output" || status=$?
-  [[ $status == 1 ]] || { echo 'A token, address, key, cookie or password appears in the log of nginx' >&2; return 1; }
+  [[ $status == 1 ]] || {
+    leak_detected=true
+    echo 'A token, address, key, cookie or password appears in the log of nginx' >&2
+    return 1
+  }
   # No service may log a token or password either.
   check_no_leaks
 }
