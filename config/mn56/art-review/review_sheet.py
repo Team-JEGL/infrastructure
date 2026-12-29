@@ -11,7 +11,7 @@ import sheet
 
 STATUS = {"clean": "AI가 문제를 찾지 못함", "fixed": "고침", "person": "먼저 봐 주세요", "looked": "검수 전"}
 REASON = {"budget": "비용 상한에 닿음", "no_review": "AI 답을 쓸 수 없음", "too_many_parts": "손·얼굴이 많아 일부만 봄",
-          "empty_picture": "빈 그림", "part_broken": "아직 어긋난 부분이 있음", "part_unsure": "AI가 확신하지 못한 부분이 있음",
+          "empty_picture": "빈 그림", "damaged_edit": "다시 그린 파일이 깨짐", "part_broken": "아직 어긋난 부분이 있음", "part_unsure": "AI가 확신하지 못한 부분이 있음",
           "whole_broken": "손·얼굴 밖에 문제가 있음", "whole_unsure": "그림 전체를 확신하지 못함"}
 STATE = {"ok": "괜찮음", "broken": "어긋남", "unsure": "모르겠음", "fixed": "고침", "not_reviewed": "검수 전"}
 STOP = {"low_score": "손인지 확실하지 않아 다시 그리지 않음", "too_small_picture": "그림이 768px보다 작아 다시 그릴 수 없음",

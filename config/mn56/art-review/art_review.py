@@ -14,6 +14,7 @@ Exit codes: 0 done, 1 refused/failed, 2 pending (run again later), 3 a paid call
 """
 import argparse
 import hashlib
+import http.client
 import io
 import json
 from pathlib import Path
@@ -41,6 +42,7 @@ SIZES = ("square_hd", "square", "portrait_4_3", "portrait_16_9", "landscape_4_3"
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 STORED = ("image_sha256", "seed", "generation", "loras")
 TOKEN_ENV = "/etc/ggyaal-illustrator/image-token.env"
+IMAGE_ENV = "/etc/mn56-image/service.env"      # only the LoRA names are read, never a key
 
 
 class Pending(Exception):
@@ -107,6 +109,48 @@ def edit_plan(plan, item, source, fix=None):
     return out if fix is None else dict(out, fix=fix)
 
 
+def check_loras(plan, item, loras):
+    """Raise Stop unless hand-edit can redraw with these LoRAs."""
+    fal_edit.check_plan(edit_plan(plan, item, dict(
+        image_sha256="0" * 64, seed=0, loras=loras,
+        generation=dict(num_inference_steps=28, guidance_scale=2.5, acceleration="regular"))))
+
+
+def server_loras(path):
+    """The LoRAs the image API is configured with, from the two settings that name them."""
+    for name in ("IMAGE_LORAS", "IMAGE_LORA_VERSION"):
+        try:
+            value = fal_edit.read_env(path, (name,), forbidden=("FAL_KEY",))[name]
+            # IMAGE_LORAS items are version:scale:key; the key is not needed here.
+            return draw.loras("+".join(":".join(i.split(":")[:2]) for i in value.split(",")))
+        except (Stop, ValueError):
+            continue
+    raise Stop(f"cannot tell the image API's LoRA versions from {path}; nothing drawn")
+
+
+def fingerprint(plan, item):
+    """What a picture's paid results belong to. The file path is left out: image_sha256 names the picture."""
+    content = dict({k: plan[k] for k in ("batch", "reviewer", "trigger")},
+                   picture={k: v for k, v in item.items() if k != "image"})
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+
+
+def check_fingerprints(out, plan):
+    """The pictures without a fingerprint yet. Raises Stop when a known name has other content now."""
+    new = []
+    for item in plan["pictures"]:
+        folder = Path(out) / item["name"]
+        path = folder / "plan.sha256"
+        if path.exists():
+            if path.read_bytes() != fingerprint(plan, item).encode():
+                raise Stop(f"{item['name']}: the plan changed since the first run; use a new --out folder")
+        elif (folder / "ledger.jsonl").exists():
+            raise Stop(f"{item['name']}: paid records without a plan fingerprint; use a new --out folder")
+        else:
+            new.append(item)
+    return new
+
+
 # --- money --------------------------------------------------------------------------------
 
 def spent(records):
@@ -121,15 +165,19 @@ def spent(records):
 
 
 class Budget:
-    def __init__(self, out, names, limit):
+    """Counts every ledger in the output folder, also of pictures the plan no longer names."""
+
+    def __init__(self, out, limit):
         # Positive range tests, so NaN, inf and negative caps are refused.
         if not 0 < limit <= MAX_BATCH_USD:
             raise Stop(f"--max-usd must be above 0 and at most ${MAX_BATCH_USD:.2f}")
-        self.ledgers = [fal_edit.Ledger(str(Path(out) / n)) for n in names]
-        self.limit = limit
+        self.out, self.limit = Path(out), limit
+
+    def ledgers(self):
+        return [fal_edit.Ledger(str(p.parent)) for p in sorted(self.out.glob("*/ledger.jsonl"))]
 
     def total(self):
-        return round(sum(spent(l.records()) for l in self.ledgers), 6)
+        return round(sum(spent(l.records()) for l in self.ledgers()), 6)
 
     def allows(self, ledger, usd):
         return (0 < usd <= MAX_PICTURE_USD and spent(ledger.records()) + usd <= MAX_PICTURE_USD + 1e-9
@@ -138,6 +186,10 @@ class Budget:
 
 class NoBudget(Exception):
     pass
+
+
+class Damaged(Exception):
+    """A paid edit that is not a readable picture. It is not bought again."""
 
 
 # --- one picture --------------------------------------------------------------------------
@@ -155,12 +207,12 @@ class Picture:
         return hand_edit.save(self.dir, name, data, overwrite=True)
 
     def paid(self, step, usd, submit, keep, facts, reserve=0):
-        """The file of one paid result, or None if the provider refused or failed it. No retries.
+        """The bytes of one paid result, or None if the provider refused or failed it. No retries.
         reserve is money that must still be there afterwards, so an edit is never bought without its check."""
         records = self.ledger.attempts().get(step, [])
         last = records[-1]["event"] if records else None
         if last == "result":
-            return self.dir / records[-1]["file"]
+            return self.saved(records[-1])
         if last in ("unsent", "rejected", "failed"):
             return None
         if last in ("intent", "unknown"):
@@ -192,19 +244,27 @@ class Picture:
             return None
         name, data, extra = keep(output)
         digest = self.save(name, data)          # the paid result is on disk before anything uses it
-        self.ledger.add(k=step, event="result", file=name, sha256=digest, **extra)
-        return self.dir / name
+        return self.saved(self.ledger.add(k=step, event="result", file=name, sha256=digest, **extra))
+
+    def saved(self, record):
+        """The bytes of a saved result, only while they are still the ones in the ledger."""
+        try:
+            data = (self.dir / record["file"]).read_bytes()
+        except OSError:
+            data = b""
+        if hashlib.sha256(data).hexdigest() != record["sha256"]:
+            raise Halt(f"{self.item['name']}: {record['file']} differs from the ledger; check this computer's memory and disk")
+        return data
 
     # source
 
     def source(self):
         """(png bytes, facts). Draws through the image API once when the plan has no image."""
-        facts_path, png_path = self.dir / "source.json", self.dir / "original.png"
+        facts_path = self.dir / "source.json"
+        drawn = [r for r in self.ledger.attempts().get("draw", []) if r["event"] == "result"]
         if facts_path.exists():
             facts = json.loads(facts_path.read_text())
-            png = png_path.read_bytes()
-            if hashlib.sha256(png).hexdigest() != facts["image_sha256"]:
-                raise Stop(f"{self.item['name']}: original.png changed since the first run")
+            png = self.saved(dict(file="original.png", sha256=drawn[0]["sha256"] if drawn else facts["image_sha256"]))
             if any(self.item[k] != facts[k] for k in STORED if k in self.item):
                 raise Stop(f"{self.item['name']}: the plan names another picture; use a new --out folder")
             return png, facts
@@ -222,9 +282,16 @@ class Picture:
             try:
                 png, facts = draw.picture(self.tools["token"], self.plan["batch"], self.item,
                                           **self.tools.get("draw", {}))
-            except TimeoutError:
+            except draw.Unknown:
+                self.ledger.add(k="draw", event="unknown")
+                raise Unknown("draw") from None
+            except (OSError, http.client.HTTPException, json.JSONDecodeError):
+                # No usable answer. The API keeps the job under the same key, so asking again never draws twice.
                 raise Pending from None
-            self.ledger.add(k="draw", event="result", sha256=facts["image_sha256"], job=facts["job"])
+            if not drawn:
+                self.ledger.add(k="draw", event="result", sha256=facts["image_sha256"], job=facts["job"])
+            elif drawn[0]["sha256"] != facts["image_sha256"]:
+                raise Halt(f"{self.item['name']}: the image API returned another picture than before")
             facts["drawn"] = True
         self.save("original.png", png)
         self.save("source.json", json.dumps(facts, sort_keys=True).encode())
@@ -242,13 +309,13 @@ class Picture:
             actual = reviewer.cost(output)
             return (step + ".json", json.dumps(output, ensure_ascii=False).encode(),
                     {} if actual is None else {"usd_actual": actual})
-        path = self.paid(step, usd, lambda: self.tools["client"].submit_review(
+        data = self.paid(step, usd, lambda: self.tools["client"].submit_review(
             reviewer.body(self.plan["reviewer"], prompt, uris)), keep,
             dict(model=self.plan["reviewer"], images=len(images),
                  prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest()))
-        if path is None:
+        if data is None:
             return None
-        output = json.loads(path.read_bytes())
+        output = json.loads(data)
         actual = reviewer.cost(output)
         if actual is not None and actual > usd:
             raise Halt(f"review cost ${actual:.4f}, above the ${usd:.4f} estimate; update reviewers.json first")
@@ -281,13 +348,15 @@ class Picture:
         def keep(output):
             data, _ = client.download(output)
             return step + ".png", data, {"safe": output.get("has_nsfw_concepts") == [False]}
-        path = self.paid(step, usd, submit, keep,
+        data = self.paid(step, usd, submit, keep,
                          dict(part=part["id"], seed=seed, size=list(size), mask_sha256=record["sha256"]),
                          reserve=reviewer.estimate(reviewer.table()[self.plan["reviewer"]], 2))
-        if path is None or not self.ledger.attempts()[step][-1].get("safe"):
+        if data is None or not self.ledger.attempts()[step][-1].get("safe"):
             return None
-        edited = Image.open(io.BytesIO(path.read_bytes()))
-        edited.load()
+        try:
+            edited = Image.open(io.BytesIO(data)).convert("RGB")
+        except Exception:                       # Pillow raises many types for a broken file
+            raise Damaged from None
         for attempt in (1, 2):                  # local and free; MN56 has shown single-bit memory errors
             try:
                 return hands.composite(image, edited, alpha, box)
@@ -301,6 +370,11 @@ class Picture:
         """The result record, also saved as result.json, with final.png beside it."""
         import parts
         png, facts = self.source()
+        if self.tools.get("client"):
+            try:
+                check_loras(self.plan, self.item, facts["loras"])
+            except Stop:
+                raise Halt(f"{self.item['name']}: drawn with LoRAs this tool cannot redraw with; nothing reviewed") from None
         from PIL import Image
         image = Image.open(io.BytesIO(png))
         image.load()
@@ -349,33 +423,40 @@ class Picture:
         for part in found:
             verdict = answer["parts"][part["id"]]
             result["parts"][part["id"]].update(before=verdict, state=verdict["verdict"])
+        # One face and one hand come first, so a face that stays broken cannot use up the hand's try.
+        order = sorted(found, key=lambda p: (p["kind"] != "face", p["id"]))
+        order = [p for p in order if result["parts"][p["id"]]["state"] == "broken" and not p["stop"]]
+        first = [next(p for p in order if p["kind"] == kind) for kind in ("face", "hand")
+                 if any(p["kind"] == kind for p in order)]
         k = 0
-        for part in sorted(found, key=lambda p: (p["kind"] != "face", p["id"])):
+        for part in (first + [p for p in order if p not in first]) * MAX_EDITS:
             entry = result["parts"][part["id"]]
-            if entry["state"] != "broken" or part["stop"]:
+            if entry["state"] != "broken" or k == MAX_EDITS:
                 continue
-            issues = entry["before"]["issues"]
-            while entry["state"] == "broken" and k < MAX_EDITS:
-                k += 1
-                try:
-                    candidate = self.redraw(f"edit-{k}", k, image, facts, part, issues, arms)
-                except NoBudget:
-                    result["reasons"].append("budget")
-                    return image
-                if candidate is None:
-                    result["edits"].append(dict(part=part["id"], step=k, kept=False, why="edit_failed", verdict=None))
-                    continue
-                self.save(f"candidate-{k}.png", hand_edit.png_bytes(candidate))
-                verdict = self.compare(k, part, image, candidate)
-                kept = bool(verdict and verdict["same_style"] and verdict["better"] == "after"
-                            and verdict["after"]["verdict"] != "broken")
-                result["edits"].append(dict(part=part["id"], step=k, kept=kept,
-                                            why=None if kept else "not_better" if verdict else "no_review",
-                                            verdict=verdict))
-                if kept:
-                    image, result["edited"] = candidate, True
-                    entry.update(after=verdict["after"],
-                                 state="fixed" if verdict["after"]["verdict"] == "ok" else "unsure")
+            k += 1
+            try:
+                candidate = self.redraw(f"edit-{k}", k, image, facts, part, entry["before"]["issues"], arms)
+            except NoBudget:
+                result["reasons"].append("budget")
+                return image
+            except Damaged:
+                result["reasons"].append("damaged_edit")
+                result["edits"].append(dict(part=part["id"], step=k, kept=False, why="damaged_edit", verdict=None))
+                return image
+            if candidate is None:
+                result["edits"].append(dict(part=part["id"], step=k, kept=False, why="edit_failed", verdict=None))
+                continue
+            self.save(f"candidate-{k}.png", hand_edit.png_bytes(candidate))
+            verdict = self.compare(k, part, image, candidate)
+            kept = bool(verdict and verdict["same_style"] and verdict["better"] == "after"
+                        and verdict["after"]["verdict"] != "broken")
+            result["edits"].append(dict(part=part["id"], step=k, kept=kept,
+                                        why=None if kept else "not_better" if verdict else "no_review",
+                                        verdict=verdict))
+            if kept:
+                image, result["edited"] = candidate, True
+                entry.update(after=verdict["after"],
+                             state="fixed" if verdict["after"]["verdict"] == "ok" else "unsure")
         return image
 
     def compare(self, k, part, before, after):
@@ -413,6 +494,7 @@ def cmd_look(args, models=None):
     plan = load_plan(args.plan)
     out = hand_edit.private_folder(args.out)
     with hand_edit.folder_lock(out):
+        check_fingerprints(out, plan)
         tools = dict(models=models or hands.Models(args.models))
         for item in plan["pictures"]:
             if "image" not in item and not (out / item["name"] / "source.json").exists():
@@ -450,22 +532,33 @@ def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=No
     plan = load_plan(args.plan)
     out = hand_edit.private_folder(args.out)
     with hand_edit.folder_lock(out):
-        budget = Budget(out, [p["name"] for p in plan["pictures"]], args.max_usd)
+        budget = Budget(out, args.max_usd)
+        for ledger in budget.ledgers():
+            # A drawing without an answer is not here: the image API answers for the same key (see draw.py).
+            open_ = [k for k, rs in ledger.attempts().items()
+                     if rs[-1]["event"] == "unknown" or (k != "draw" and rs[-1]["event"] == "intent")]
+            if open_:
+                print(f"STOP {Path(ledger.path).parent.name} {open_[0]}: outcome unknown. Check fal billing by hand.")
+                return 3
+        new = check_fingerprints(out, plan)
+        to_draw = [p for p in plan["pictures"] if "image" not in p
+                   and not fal_edit.Ledger(str(out / p["name"])).attempts().get("draw")]
+        if to_draw:
+            loras = server_loras(args.image_env)
+            for item in to_draw:
+                check_loras(plan, item, loras)
         tools = dict(models=models or hands.Models(args.models), budget=budget, draw=drawing or {},
                      r2=fal_edit.r2_credentials(args.r2_env))
         if any("image" not in p for p in plan["pictures"]):
             tools["token"] = fal_edit.read_env(args.token_env, ("IMAGE_TOKEN",))["IMAGE_TOKEN"]
         tools["client"] = client_factory(fal_edit.edit_key(args.edit_env))
-        for ledger in budget.ledgers:
-            open_ = [k for k, rs in ledger.attempts().items() if k != "draw" and rs[-1]["event"] in ("intent", "unknown")]
-            if open_:
-                print(f"STOP {Path(ledger.path).parent.name} {open_[0]}: outcome unknown. Check fal billing by hand.")
-                return 3
         message = confirm_text(plan, budget, out)
         print(message)
         if not confirm(message):
             print("STOP not confirmed; nothing submitted.")
             return 1
+        for item in new:
+            hand_edit.save(hand_edit.private_folder(out / item["name"]), "plan.sha256", fingerprint(plan, item).encode())
         code = 0
         try:
             for item in plan["pictures"]:
@@ -488,7 +581,11 @@ def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=No
             print(f"STOP {item['name']} {exc}: outcome unknown. Check fal billing by hand; nothing more is sent.")
             code = 3
         finally:
-            build_sheet(out)
+            try:
+                build_sheet(out)
+            except Exception as exc:            # a broken file must not hide why the batch stopped
+                print(f"FAIL sheet.html not rebuilt: {type(exc).__name__}")
+                code = code or 1
         print(f"counted ${budget.total():.4f} of ${budget.limit:.2f}")
         return code
 
@@ -564,6 +661,7 @@ def parser():
             s.add_argument("--edit-env", default=fal_edit.EDIT_ENV)
             s.add_argument("--r2-env", default=fal_edit.R2_ENV)
             s.add_argument("--token-env", default=TOKEN_ENV)
+            s.add_argument("--image-env", default=IMAGE_ENV)
         if name == "label":
             s.add_argument("name")
             s.add_argument("pairs", nargs="+")

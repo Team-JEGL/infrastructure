@@ -18,6 +18,10 @@ LIMIT = 16 * 1024 * 1024
 POLL_SECONDS, POLL_LIMIT = 4, 600
 
 
+class Unknown(Exception):
+    """The image API itself does not know whether fal took the job. It never submits that job again."""
+
+
 def post(token, key, body):
     conn = http.client.HTTPConnection(HOST, PORT, timeout=60)
     try:
@@ -55,7 +59,7 @@ def loras(label):
 
 
 def picture(token, batch, item, call=post, get=fetch, sleep=time.sleep, clock=time.monotonic):
-    """(png, facts for the edit plan). Raises Stop with the API's own error word."""
+    """(png, facts for the edit plan). Raises Unknown, or Stop with the API's own error word."""
     key = f"art-review:{batch}:{item['name']}"
     body = dict(mode="free", prompt=item["prompt"], image_size=item["image_size"])
     end = clock() + POLL_LIMIT
@@ -64,6 +68,8 @@ def picture(token, batch, item, call=post, get=fetch, sleep=time.sleep, clock=ti
         if status == 200:
             break
         resumable = status == 202 or (status == 503 and answer.get("id"))
+        if status == 409 and answer.get("state") == "submission_unknown":
+            raise Unknown
         if not resumable:
             word = answer.get("error") or answer.get("state") or ""
             raise Stop(f"image API {status} {word if re.fullmatch('[a-z_]{0,40}', str(word)) else ''}".strip())

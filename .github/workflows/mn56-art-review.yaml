@@ -36,3 +36,6 @@ jobs:
           "$RUNNER_TEMP/art-review/bin/python" -m pip install --require-hashes --only-binary=:all: --no-deps -r ../hand-edit/requirements.txt
       - name: Run the offline suite without network credentials
         run: timeout 120 env -i PATH=/usr/bin:/bin "$RUNNER_TEMP/art-review/bin/python" -B -m unittest -v
+      - name: Run the hand-edit offline tests that need no model
+        working-directory: config/mn56/hand-edit
+        run: timeout 120 env -i PATH=/usr/bin:/bin "$RUNNER_TEMP/art-review/bin/python" -B -m unittest -v

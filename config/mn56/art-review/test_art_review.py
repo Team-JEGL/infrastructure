@@ -161,7 +161,9 @@ class Flow(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.out = self.dir / "out"
         for name, text in (("edit.env", f"FAL_EDIT_KEY={KEY}\n"), ("token.env", f"IMAGE_TOKEN={TOKEN}\n"),
-                           ("r2.env", "".join(f"{k}={v}\n" for k, v in R2.items()))):
+                           ("r2.env", "".join(f"{k}={v}\n" for k, v in R2.items())),
+                           ("image.env", "FAL_KEY=never-read\nIMAGE_LORA_VERSION=\nIMAGE_LORAS=v0001:1.0:a/x.safetensors,"
+                                         "v0002:0.3:b/x.safetensors\n")):
             (self.dir / name).write_text(text)
             os.chmod(self.dir / name, 0o600)
         self.image = picture()
@@ -186,7 +188,7 @@ class Flow(unittest.TestCase):
     def run_(self, fal, *items, usd=1.0, models=None, confirm=True, drawing=None):
         args = types.SimpleNamespace(plan=self.plan(*(items or [self.item()])), models=None, out=str(self.out), max_usd=usd,
                                      edit_env=str(self.dir / "edit.env"), r2_env=str(self.dir / "r2.env"),
-                                     token_env=str(self.dir / "token.env"))
+                                     token_env=str(self.dir / "token.env"), image_env=str(self.dir / "image.env"))
         text = io.StringIO()
         with contextlib.redirect_stdout(text):
             code = art_review.cmd_run(args, confirm=lambda m: self.confirmed.append(m) or confirm,
@@ -391,6 +393,136 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.run_(fal, dict(name="new", prompt="x"), self.item(), drawing=drawing), 1)
         self.assertIn("STOP new: image API 429 daily_limit", self.text)
         self.assertEqual(self.result()["status"], "clean")
+
+    def drawn(self, version="v0001"):
+        return 200, dict(id="j", state="stored", url="u", metadata=dict(seed=5, lora_version=version, generation=dict(
+            num_inference_steps=28, guidance_scale=2.5, acceleration="regular")))
+
+    def test_unknown_drawing_stops_the_batch(self):
+        calls = []
+        drawing = dict(call=lambda *a: calls.append(a) or (409, {"id": "j", "state": "submission_unknown"}),
+                       sleep=lambda s: None)
+        fal = FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])
+        items = dict(name="new", prompt="x"), self.item()
+        self.assertEqual(self.run_(fal, *items, drawing=drawing), 3)
+        self.assertEqual(fal.log, [])
+        self.confirmed.clear()
+        self.assertEqual(self.run_(fal, *items, drawing=drawing), 3)
+        self.assertEqual((fal.log, self.confirmed, len(calls)), ([], [], 1))
+
+    def test_drawing_without_an_answer_is_asked_again_with_the_same_key(self):
+        keys = []
+
+        def api(token, key, body):
+            keys.append((key, json.dumps(body, sort_keys=True)))
+            if len(keys) == 1:
+                raise ConnectionResetError
+            return self.drawn()
+        drawing = dict(call=api, get=lambda url: self.data, sleep=lambda s: None)
+        item = dict(name="new", prompt="x")
+        self.assertEqual(self.run_(FakeFal([]), item, drawing=drawing), 2)
+        fal = FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])
+        self.assertEqual(self.run_(fal, item, drawing=drawing), 0)
+        self.assertEqual((len(keys), len(set(keys))), (2, 1))
+        records = fal_edit.Ledger(str(self.out / "new")).records()
+        self.assertEqual([r["event"] for r in records if r["k"] == "draw"], ["intent", "result"])
+
+    def test_pictures_no_longer_in_the_plan_still_count(self):
+        answer = {"parts": {"hand-1": OK}, "whole": OK}
+        one = reviewer.estimate(reviewer.table()[MODEL], 2)
+        self.assertEqual(self.run_(FakeFal([answer]), self.item("p01")), 0)
+        fal = FakeFal([answer])
+        self.assertEqual(self.run_(fal, self.item("p02"), usd=one * 1.5), 0)
+        self.assertEqual((fal.reviews, self.result("p02")["reasons"]), ([], ["budget"]))
+        self.assertEqual(self.run_(FakeFal([], fail={"v1": "unknown"}), self.item("p03")), 3)
+        fal = FakeFal([answer])
+        self.assertEqual(self.run_(fal, self.item("p04")), 3)
+        self.assertEqual(fal.log, [])
+
+    def test_changed_plan_is_refused_before_paying(self):
+        first = self.item()
+        self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}]), first), 0)
+        for change in (dict(prompt="other"), dict(subject="other"), dict(hands="one paw"), dict(seed=8)):
+            fal = FakeFal([])
+            self.confirmed.clear()
+            with self.subTest(change=change), self.assertRaisesRegex(Stop, "new --out folder"):
+                self.run_(fal, self.item("p02"), dict(first, **change))
+            self.assertEqual((fal.log, self.confirmed), ([], []))
+        # Only the content counts: the same picture may move, and a new picture may join.
+        moved = self.dir / "moved.png"
+        moved.write_bytes(self.data)
+        self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}]), dict(first, image=str(moved)),
+                                   self.item("p02")), 0)
+
+    def test_paid_record_without_a_plan_fingerprint_is_refused(self):
+        self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+        (self.out / "p01" / "plan.sha256").unlink()
+        with self.assertRaisesRegex(Stop, "new --out folder"):
+            self.run_(FakeFal([]))
+
+    def test_changed_paid_file_stops_the_batch(self):
+        first = {"parts": {"hand-1": bad("melted")}, "whole": OK}
+        for name in ("review.json", "edit-1.png", "compare-1.json", "original.png"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                self.out = Path(d) / "out"
+                self.assertEqual(self.run_(FakeFal([first, compare(OK)])), 0)
+                path = self.out / "p01" / name
+                data = bytearray(path.read_bytes())
+                data[-30] ^= 0x80
+                path.write_bytes(data)
+                fal = FakeFal([])
+                with self.assertRaises(art_review.Halt):
+                    self.run_(fal, self.item(), self.item("p02"))
+                self.assertEqual(fal.log, [])
+
+    def test_unsupported_lora_is_refused_before_paying(self):
+        calls = []
+        drawing = dict(call=lambda *a: calls.append(a) or self.drawn("v0003"), get=lambda url: self.data)
+        item = dict(name="new", prompt="x")
+        for text in ("IMAGE_LORAS=v0001:1:a/x.safetensors,v0003:0.3:b/x.safetensors\n", "IMAGE_LORA_VERSION=v0003\n",
+                     "IMAGE_LORAS=v0001:x:a\n", "OTHER=1\n"):
+            (self.dir / "image.env").write_text(text)
+            fal = FakeFal([])
+            with self.subTest(text=text), self.assertRaises(Stop):
+                self.run_(fal, item, drawing=drawing)
+            self.assertEqual((calls, fal.log, self.confirmed), ([], [], []))
+        # Also on a later run, when the first one stopped before drawing.
+        (self.dir / "image.env").write_text("IMAGE_LORA_VERSION=v0001\n")
+        self.assertEqual(self.run_(FakeFal([]), item, usd=0.01, drawing=drawing), 1)
+        (self.dir / "image.env").write_text("IMAGE_LORA_VERSION=v0003\n")
+        with self.assertRaises(Stop):
+            self.run_(FakeFal([]), item, drawing=drawing)
+        self.assertEqual(calls, [])
+        # The running service may differ from its file: seen after the drawing, before any review.
+        (self.dir / "image.env").write_text("IMAGE_LORA_VERSION=v0001\n")
+        fal = FakeFal([])
+        with self.assertRaises(art_review.Halt):
+            self.run_(fal, item, self.item(), drawing=drawing)
+        self.assertEqual((len(calls), fal.log), (1, []))
+
+    def test_hand_gets_a_try_after_a_failed_face(self):
+        first = {"parts": {"hand-1": bad("melted"), "face-1": bad("uneven_eyes")}, "whole": OK}
+        no = {"A": OK, "B": OK, "better": "same", "same_style": True}
+        fal = FakeFal([first, no, no])
+        self.assertEqual(self.run_(fal, models=FakeModels([self.HAND], face=(450, 150, 600, 330))), 0)
+        self.assertEqual([e["part"] for e in self.result()["edits"]], ["face-1", "hand-1"])
+        self.assertEqual(len(fal.edits), art_review.MAX_EDITS)
+
+    def test_damaged_edit_fails_only_that_picture(self):
+        class Damaged(FakeFal):
+            def __call__(self, method, url, *rest):
+                status, data = super().__call__(method, url, *rest)
+                return status, data[:60] if url.endswith("/e1.png") else data
+        broken = {"parts": {"hand-1": bad("melted")}, "whole": OK}
+        fal = Damaged([broken, {"parts": {"hand-1": OK}, "whole": OK}])
+        items = self.item(), self.item("p02")
+        self.assertEqual(self.run_(fal, *items), 0)
+        self.assertEqual((self.result()["status"], self.final()), ("person", self.data))
+        self.assertIn("damaged_edit", self.result()["reasons"])
+        self.assertEqual((len(fal.edits), self.result("p02")["status"]), (1, "clean"))
+        again = FakeFal([])
+        self.assertEqual(self.run_(again, *items), 0)
+        self.assertEqual(again.log, [])
 
     def test_no_secrets_anywhere(self):
         fal = FakeFal([{"parts": {"hand-1": bad("melted", note="<script>x</script>")}, "whole": OK}, compare(OK)])
