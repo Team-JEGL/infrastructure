@@ -15,10 +15,11 @@ Exit codes: 0 done, 1 refused/failed, 2 pending (run again later), 3 a paid call
 import argparse
 import hashlib
 import http.client
-import io
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -37,12 +38,13 @@ MAX_PICTURES = 10
 MAX_BATCH_USD = 1.00
 MAX_PICTURE_USD = 0.20
 MAX_EDITS = 2                 # per picture
-DRAW_USD = 0.042              # one preset picture, rounded up to 2 MP at $0.021
+# https://fal.ai/models/fal-ai/flux-2/lora/llms.txt (2026-12-29): $0.021 per megapixel, more for LoRAs over 2 GB
+# in total (2-3 GB x1.5). One preset picture is at most 1024x1024; counted as 2 MP.
+DRAW_USD = 0.042
 SIZES = ("square_hd", "square", "portrait_4_3", "portrait_16_9", "landscape_4_3", "landscape_16_9")
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 STORED = ("image_sha256", "seed", "generation", "loras")
 TOKEN_ENV = "/etc/ggyaal-illustrator/image-token.env"
-IMAGE_ENV = "/etc/mn56-image/service.env"      # only the LoRA names are read, never a key
 
 
 class Pending(Exception):
@@ -62,6 +64,11 @@ def ascii_text(value, limit, what, empty=False):
             value and not value.isprintable()):
         raise Stop(f"plan: {what}")
     return value
+
+
+def surcharge(loras):
+    """The price factor for the largest possible LoRA files: illustrator keeps at most 1 GB per version."""
+    return 1 if len(loras) <= 2 else 1.5    # at most 3 LoRAs; "over 2GB" starts with the third
 
 
 def load_plan(path):
@@ -87,7 +94,7 @@ def load_plan(path):
         common = {"name", "prompt", "subject", "hands"}
         stored = {"image", *STORED}
         if not {"name", "prompt"} <= set(item) or not (
-                set(item) <= common | {"image_size"} or stored <= set(item) <= common | stored):
+                {"loras"} <= set(item) <= common | {"image_size", "loras"} or stored <= set(item) <= common | stored):
             raise Stop(f"plan: {item['name']}: wrong fields")
         ascii_text(item["prompt"], 600, f"{item['name']}: prompt")
         item["subject"] = ascii_text(item.get("subject", ""), 300, f"{item['name']}: subject", empty=True)
@@ -98,6 +105,10 @@ def load_plan(path):
             item.setdefault("image_size", "square_hd")
             if item["image_size"] not in SIZES:
                 raise Stop(f"plan: {item['name']}: image_size")
+            # What the image API is expected to draw with. Checked here, before anything is paid.
+            fal_edit.check_plan(edit_plan(plan, item, dict(
+                image_sha256="0" * 64, seed=0, loras=item["loras"],
+                generation=dict(num_inference_steps=28, guidance_scale=2.5, acceleration="regular"))))
     if type(plan["trigger"]) is not str or not re.fullmatch(r"[a-z0-9_]{1,64}", plan["trigger"]):
         raise Stop("plan: trigger")
     return plan
@@ -107,25 +118,6 @@ def edit_plan(plan, item, source, fix=None):
     out = dict(image=str(source.get("image", "original.png")), prompt=item["prompt"], trigger=plan["trigger"],
                **{k: source[k] for k in STORED})
     return out if fix is None else dict(out, fix=fix)
-
-
-def check_loras(plan, item, loras):
-    """Raise Stop unless hand-edit can redraw with these LoRAs."""
-    fal_edit.check_plan(edit_plan(plan, item, dict(
-        image_sha256="0" * 64, seed=0, loras=loras,
-        generation=dict(num_inference_steps=28, guidance_scale=2.5, acceleration="regular"))))
-
-
-def server_loras(path):
-    """The LoRAs the image API is configured with, from the two settings that name them."""
-    for name in ("IMAGE_LORAS", "IMAGE_LORA_VERSION"):
-        try:
-            value = fal_edit.read_env(path, (name,), forbidden=("FAL_KEY",))[name]
-            # IMAGE_LORAS items are version:scale:key; the key is not needed here.
-            return draw.loras("+".join(":".join(i.split(":")[:2]) for i in value.split(",")))
-        except (Stop, ValueError):
-            continue
-    raise Stop(f"cannot tell the image API's LoRA versions from {path}; nothing drawn")
 
 
 def fingerprint(plan, item):
@@ -144,11 +136,27 @@ def check_fingerprints(out, plan):
         if path.exists():
             if path.read_bytes() != fingerprint(plan, item).encode():
                 raise Stop(f"{item['name']}: the plan changed since the first run; use a new --out folder")
-        elif (folder / "ledger.jsonl").exists():
-            raise Stop(f"{item['name']}: paid records without a plan fingerprint; use a new --out folder")
+        elif (folder / "ledger.jsonl").exists() or (folder / "source.json").exists():
+            raise Stop(f"{item['name']}: records without a plan fingerprint; use a new --out folder")
         else:
             new.append(item)
     return new
+
+
+def save_fingerprint(out, plan, item):
+    hand_edit.save(hand_edit.private_folder(Path(out) / item["name"]), "plan.sha256", fingerprint(plan, item).encode())
+
+
+def read_png(path):
+    """The bytes of a regular file, not decoded yet."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Stop("image is not a regular file")
+        data = f.read(hand_edit.IMAGE_LIMIT + 1)
+    if len(data) > hand_edit.IMAGE_LIMIT:
+        raise Stop("image too large")
+    return data
 
 
 # --- money --------------------------------------------------------------------------------
@@ -178,6 +186,11 @@ class Budget:
 
     def total(self):
         return round(sum(spent(l.records()) for l in self.ledgers()), 6)
+
+    def check(self):
+        """Before anything is resumed: this run's cap may be lower than the one the money was counted under."""
+        if self.total() > self.limit + 1e-9:
+            raise Halt(f"counted ${self.total():.4f}, above this run's --max-usd ${self.limit:.2f}; nothing sent")
 
     def allows(self, ledger, usd):
         return (0 < usd <= MAX_PICTURE_USD and spent(ledger.records()) + usd <= MAX_PICTURE_USD + 1e-9
@@ -213,7 +226,7 @@ class Picture:
         last = records[-1]["event"] if records else None
         if last == "result":
             return self.saved(records[-1])
-        if last in ("unsent", "rejected", "failed"):
+        if last in ("unsent", "rejected", "failed", "unsafe"):
             return None
         if last in ("intent", "unknown"):
             raise Unknown(step)
@@ -232,6 +245,7 @@ class Picture:
             self.ledger.add(k=step, event="submitted", **value)
             ticket = value
         else:
+            self.tools["budget"].check()
             sub = [r for r in records if r["event"] == "submitted"][-1]
             check = reviewer.ticket if step.startswith(("review", "compare")) else fal_edit.ticket
             ticket = check(sub)
@@ -242,7 +256,11 @@ class Picture:
         if state == "failed":
             self.ledger.add(k=step, event="failed")
             return None
-        name, data, extra = keep(output)
+        kept = keep(output)
+        if kept is None:
+            self.ledger.add(k=step, event="unsafe")
+            return None
+        name, data, extra = kept
         digest = self.save(name, data)          # the paid result is on disk before anything uses it
         return self.saved(self.ledger.add(k=step, event="result", file=name, sha256=digest, **extra))
 
@@ -264,21 +282,25 @@ class Picture:
         drawn = [r for r in self.ledger.attempts().get("draw", []) if r["event"] == "result"]
         if facts_path.exists():
             facts = json.loads(facts_path.read_text())
+            if bool(facts.get("drawn")) == ("image" in self.item) or bool(facts.get("drawn")) != bool(drawn):
+                raise Stop(f"{self.item['name']}: the folder holds another kind of picture; use a new --out folder")
             png = self.saved(dict(file="original.png", sha256=drawn[0]["sha256"] if drawn else facts["image_sha256"]))
-            if any(self.item[k] != facts[k] for k in STORED if k in self.item):
+            if "image" in self.item and any(self.item[k] != facts[k] for k in STORED):
                 raise Stop(f"{self.item['name']}: the plan names another picture; use a new --out folder")
             return png, facts
         if "image" in self.item:
-            hand_edit.read_image(self.item["image"], self.item["image_sha256"])
-            png = Path(self.item["image"]).read_bytes()
+            png = read_png(self.item["image"])
             if hashlib.sha256(png).hexdigest() != self.item["image_sha256"]:
-                raise Stop(f"{self.item['name']}: the picture changed while it was read")
+                raise Stop(f"{self.item['name']}: image sha256 differs from the plan")
             facts = {k: self.item[k] for k in STORED}
         else:
-            if not self.ledger.attempts().get("draw"):
-                if not self.tools["budget"].allows(self.ledger, DRAW_USD):
-                    raise NoBudget
-                self.ledger.add(k="draw", event="intent", usd_estimate=DRAW_USD)
+            usd = round(DRAW_USD * surcharge(self.item["loras"]), 6)
+            if self.ledger.attempts().get("draw"):
+                self.tools["budget"].check()
+            elif not self.tools["budget"].allows(self.ledger, usd):
+                raise NoBudget
+            else:
+                self.ledger.add(k="draw", event="intent", usd_estimate=usd)
             try:
                 png, facts = draw.picture(self.tools["token"], self.plan["batch"], self.item,
                                           **self.tools.get("draw", {}))
@@ -306,8 +328,13 @@ class Picture:
         uris = [sheet.data_uri(i, "JPEG") for i in images]
 
         def keep(output):
+            # Only fixed words and the cost are saved; the rest of the answer is dropped here.
             actual = reviewer.cost(output)
-            return (step + ".json", json.dumps(output, ensure_ascii=False).encode(),
+            try:
+                answer = parse(output["output"])
+            except (ValueError, KeyError, TypeError, RecursionError):
+                answer = None
+            return (step + ".json", json.dumps(dict(answer=answer, cost=actual), sort_keys=True).encode(),
                     {} if actual is None else {"usd_actual": actual})
         data = self.paid(step, usd, lambda: self.tools["client"].submit_review(
             reviewer.body(self.plan["reviewer"], prompt, uris)), keep,
@@ -315,14 +342,10 @@ class Picture:
                  prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest()))
         if data is None:
             return None
-        output = json.loads(data)
-        actual = reviewer.cost(output)
-        if actual is not None and actual > usd:
-            raise Halt(f"review cost ${actual:.4f}, above the ${usd:.4f} estimate; update reviewers.json first")
-        try:
-            return parse(output.get("output"))
-        except (ValueError, KeyError, TypeError, RecursionError):
-            return None
+        kept = json.loads(data)
+        if kept["cost"] is not None and kept["cost"] > usd:
+            raise Halt(f"review cost ${kept['cost']:.4f}, above the ${usd:.4f} estimate; update reviewers.json first")
+        return kept["answer"]
 
     # redraw
 
@@ -330,7 +353,6 @@ class Picture:
         """The composite, or None. Pixels outside the mask are checked to be unchanged."""
         import hands
         import parts
-        from PIL import Image
         alpha, box, record = parts.region(image, part, arms)
         size = (box[2] - box[0], box[3] - box[1])
         plan = edit_plan(self.plan, self.item, facts, reviewer.fix_text(part["kind"], issues, self.item["hands"]))
@@ -339,22 +361,24 @@ class Picture:
         client = self.tools["client"]
         if self.tools.get("unit") is None and step not in self.ledger.attempts():
             self.tools["unit"] = client.price()
-        usd = fal_edit.estimate(self.tools.get("unit") or 0, size)
+        usd = round(fal_edit.estimate(self.tools.get("unit") or 0, size) * surcharge(plan["loras"]), 6)
 
         def submit():
             return client.submit(fal_edit.payload(plan, hand_edit.png_bytes(image.crop(box)), size, seed,
                                                   fal_edit.lora_list(plan["loras"], self.tools["r2"])))
 
         def keep(output):
-            data, _ = client.download(output)
-            return step + ".png", data, {"safe": output.get("has_nsfw_concepts") == [False]}
+            flags = output.get("has_nsfw_concepts")
+            if type(flags) is not list or len(flags) != 1 or flags[0] is not False:
+                return None                     # not downloaded
+            return step + ".png", client.download(output)[0], {}
         data = self.paid(step, usd, submit, keep,
                          dict(part=part["id"], seed=seed, size=list(size), mask_sha256=record["sha256"]),
                          reserve=reviewer.estimate(reviewer.table()[self.plan["reviewer"]], 2))
-        if data is None or not self.ledger.attempts()[step][-1].get("safe"):
+        if data is None:
             return None
         try:
-            edited = Image.open(io.BytesIO(data)).convert("RGB")
+            edited = parts.decode(data, size)
         except Exception:                       # Pillow raises many types for a broken file
             raise Damaged from None
         for attempt in (1, 2):                  # local and free; MN56 has shown single-bit memory errors
@@ -370,15 +394,13 @@ class Picture:
         """The result record, also saved as result.json, with final.png beside it."""
         import parts
         png, facts = self.source()
-        if self.tools.get("client"):
-            try:
-                check_loras(self.plan, self.item, facts["loras"])
-            except Stop:
-                raise Halt(f"{self.item['name']}: drawn with LoRAs this tool cannot redraw with; nothing reviewed") from None
-        from PIL import Image
-        image = Image.open(io.BytesIO(png))
-        image.load()
-        image = image.convert("RGB")
+        if facts["loras"] != self.item["loras"]:
+            raise Halt(f"{self.item['name']}: drawn with other LoRAs than the plan says; nothing reviewed")
+        fal_edit.check_plan(edit_plan(self.plan, self.item, facts))
+        try:
+            image = parts.decode(png)
+        except ValueError as exc:
+            raise Stop(f"{self.item['name']}: {exc}") from None
         result = dict(name=self.item["name"], size=list(image.size), marked=pngmeta.marked(png), parts={},
                       whole=None, edits=[], reasons=[], edited=False)
         found, left_out, arms = [], [], []
@@ -416,7 +438,7 @@ class Picture:
         except NoBudget:
             result["reasons"].append("budget")
             return image
-        if answer is None:
+        if answer is None or set(answer["parts"]) != {p["id"] for p in found}:
             result["reasons"].append("no_review")
             return image
         result["whole"] = answer["whole"]
@@ -494,12 +516,14 @@ def cmd_look(args, models=None):
     plan = load_plan(args.plan)
     out = hand_edit.private_folder(args.out)
     with hand_edit.folder_lock(out):
-        check_fingerprints(out, plan)
+        new = check_fingerprints(out, plan)
         tools = dict(models=models or hands.Models(args.models))
         for item in plan["pictures"]:
             if "image" not in item and not (out / item["name"] / "source.json").exists():
                 print(f"SKIP {item['name']}: not drawn yet")
                 continue
+            if item in new:
+                save_fingerprint(out, plan, item)
             picture = Picture(out, plan, item, tools)
             if "review" in picture.ledger.attempts():
                 print(f"SKIP {item['name']}: already reviewed")
@@ -521,10 +545,11 @@ def confirm_text(plan, budget, out):
 def tty_confirm(message):
     import secrets
     code = secrets.token_hex(4)
-    with open("/dev/tty", "r+", encoding="utf-8") as tty:
-        tty.write(message + f"\nType {code} to allow these paid calls: ")
-        tty.flush()
-        return tty.readline().strip() == code
+    # A terminal cannot seek, so one text file opened "r+" fails; read and write are opened separately.
+    with open("/dev/tty", "w", encoding="utf-8") as out, open("/dev/tty", encoding="utf-8") as answer:
+        out.write(message + f"\nType {code} to allow these paid calls: ")
+        out.flush()
+        return answer.readline().strip() == code
 
 
 def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=None, drawing=None):
@@ -541,12 +566,7 @@ def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=No
                 print(f"STOP {Path(ledger.path).parent.name} {open_[0]}: outcome unknown. Check fal billing by hand.")
                 return 3
         new = check_fingerprints(out, plan)
-        to_draw = [p for p in plan["pictures"] if "image" not in p
-                   and not fal_edit.Ledger(str(out / p["name"])).attempts().get("draw")]
-        if to_draw:
-            loras = server_loras(args.image_env)
-            for item in to_draw:
-                check_loras(plan, item, loras)
+        budget.check()
         tools = dict(models=models or hands.Models(args.models), budget=budget, draw=drawing or {},
                      r2=fal_edit.r2_credentials(args.r2_env))
         if any("image" not in p for p in plan["pictures"]):
@@ -558,7 +578,7 @@ def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=No
             print("STOP not confirmed; nothing submitted.")
             return 1
         for item in new:
-            hand_edit.save(hand_edit.private_folder(out / item["name"]), "plan.sha256", fingerprint(plan, item).encode())
+            save_fingerprint(out, plan, item)
         code = 0
         try:
             for item in plan["pictures"]:
@@ -584,7 +604,7 @@ def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=No
             try:
                 build_sheet(out)
             except Exception as exc:            # a broken file must not hide why the batch stopped
-                print(f"FAIL sheet.html not rebuilt: {type(exc).__name__}")
+                print(f"FAIL sheet.html not rebuilt: {exc if isinstance(exc, Stop) else type(exc).__name__}")
                 code = code or 1
         print(f"counted ${budget.total():.4f} of ${budget.limit:.2f}")
         return code
@@ -661,7 +681,6 @@ def parser():
             s.add_argument("--edit-env", default=fal_edit.EDIT_ENV)
             s.add_argument("--r2-env", default=fal_edit.R2_ENV)
             s.add_argument("--token-env", default=TOKEN_ENV)
-            s.add_argument("--image-env", default=IMAGE_ENV)
         if name == "label":
             s.add_argument("name")
             s.add_argument("pairs", nargs="+")

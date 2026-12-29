@@ -8,6 +8,19 @@ KEEP = (b"XML:com.adobe.xmp", b"MN56-Metadata")
 REVIEW = b"MN56-Review"
 
 
+MAX_SIDE, MAX_PIXELS = 2048, 2048 * 2048      # the largest picture fal draws
+
+
+def size(png):
+    """(width, height) from the header alone. ValueError when it is not a PNG of an allowed size."""
+    if not png.startswith(SIGNATURE) or png[8:16] != b"\0\0\0\rIHDR" or len(png) < 33:
+        raise ValueError("not a PNG")
+    w, h = struct.unpack(">II", png[16:24])
+    if not (1 <= w <= MAX_SIDE and 1 <= h <= MAX_SIDE and w * h <= MAX_PIXELS):
+        raise ValueError(f"picture size {w}x{h} is outside the limit")
+    return w, h
+
+
 def chunks(png):
     if not png.startswith(SIGNATURE):
         raise ValueError("not a PNG")

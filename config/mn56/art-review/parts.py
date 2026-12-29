@@ -1,17 +1,33 @@
 """Free, local steps: find hands and faces, cut the enlarged views, build the edit mask."""
 import hashlib
+import io
 import math
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 import hands
+import pngmeta
 
 FACE_POINTS = slice(23, 91)      # COCO-WholeBody face landmarks in the DWPose output
 FACE_MIN = 30                    # of 68; fewer means the face is turned away or not human-like
 MAX_PARTS = 6                    # enlarged views per review
 VIEW_SCALE, VIEW_SIDE, WHOLE_SIDE = 1.7, 768, 1024
 FACE_SCALE = 1.25
+
+
+def decode(png, expected=None):
+    """The RGB picture. ValueError unless its header names an allowed (and the expected) size, before any pixel is read."""
+    size = pngmeta.size(png)
+    if expected is not None and size != tuple(expected):
+        raise ValueError(f"picture size {size[0]}x{size[1]} is not the requested one")
+    try:
+        image = Image.open(io.BytesIO(png), formats=["PNG"])
+        if image.size == size:
+            return image.convert("RGB")
+    except Exception:                           # Pillow raises many types for a broken file
+        pass
+    raise ValueError("broken PNG")
 
 
 def look(models, image):

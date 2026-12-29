@@ -1,17 +1,16 @@
 """One private page: what the AI said, before and after, and where a person should look first."""
+import hashlib
 import html
-import io
 import json
 
-from PIL import Image
-
+from fal_edit import Stop
 import hands
 import parts as parts_
 import sheet
 
 STATUS = {"clean": "AI가 문제를 찾지 못함", "fixed": "고침", "person": "먼저 봐 주세요", "looked": "검수 전"}
 REASON = {"budget": "비용 상한에 닿음", "no_review": "AI 답을 쓸 수 없음", "too_many_parts": "손·얼굴이 많아 일부만 봄",
-          "empty_picture": "빈 그림", "damaged_edit": "다시 그린 파일이 깨짐", "part_broken": "아직 어긋난 부분이 있음", "part_unsure": "AI가 확신하지 못한 부분이 있음",
+          "empty_picture": "빈 그림", "damaged_edit": "다시 그린 파일이 깨졌거나 크기가 다름", "part_broken": "아직 어긋난 부분이 있음", "part_unsure": "AI가 확신하지 못한 부분이 있음",
           "whole_broken": "손·얼굴 밖에 문제가 있음", "whole_unsure": "그림 전체를 확신하지 못함"}
 STATE = {"ok": "괜찮음", "broken": "어긋남", "unsure": "모르겠음", "fixed": "고침", "not_reviewed": "검수 전"}
 STOP = {"low_score": "손인지 확실하지 않아 다시 그리지 않음", "too_small_picture": "그림이 768px보다 작아 다시 그릴 수 없음",
@@ -31,7 +30,7 @@ def words(judgement):
     if not judgement:
         return ""
     text = ", ".join(ISSUE[i] for i in judgement["issues"])
-    return e(" · ".join(x for x in (STATE[judgement["verdict"]], text, judgement.get("note", "")) if x))
+    return e(" · ".join(x for x in (STATE[judgement["verdict"]], text) if x))
 
 
 def figure(image, caption, size=900):
@@ -42,8 +41,13 @@ def figure(image, caption, size=900):
 def picture(result, folder):
     def load(name):
         path = folder / name
-        return Image.open(io.BytesIO(path.read_bytes())).convert("RGB") if path.exists() else None
-    original, final = load("original.png"), load("final.png")
+        return parts_.decode(path.read_bytes()) if path.exists() else None
+    original, final = load("original.png"), None
+    if "final_sha256" in result:
+        data = (folder / "final.png").read_bytes()
+        if hashlib.sha256(data).hexdigest() != result["final_sha256"]:
+            raise Stop(f"{result['name']}: final.png differs from result.json")
+        final = parts_.decode(data)
     person = json.loads((folder / "person.json").read_text()) if (folder / "person.json").exists() else {}
     boxes = original.copy()
     if result["parts"]:

@@ -7,6 +7,7 @@
       "name": "drawn-here",
       "prompt": "text sent to the image API, English, no trigger word",
       "image_size": "square_hd",
+      "loras": [{"version": "v0001", "scale": 1.0}, {"version": "v0002", "scale": 0.3}],
       "subject": "what must be visible, for the reviewer",
       "hands": "one thick stone hand with four fingers"
     },

@@ -1,9 +1,8 @@
 """The reviewing AI: what it is asked, how its answer is read, and what a call may cost.
 
 It is a vision model behind fal's `openrouter/router/vision` queue endpoint. Its answer is
-untrusted text: only the fixed verdict and issue words below are read. Notes are kept for
-the person who looks at the sheet and never reach a prompt. It is never asked for
-coordinates, so it can only judge parts this program found itself.
+untrusted text: only the fixed verdict and issue words below are read and saved. It is never
+asked for coordinates, so it can only judge parts this program found itself.
 """
 import json
 from pathlib import Path
@@ -18,9 +17,10 @@ QUEUE_PATH = re.compile(r"/openrouter/router(?:/[a-z0-9-]+)*/requests/([a-zA-Z0-
 TABLE = Path(__file__).resolve().parent / "reviewers.json"
 VERDICTS = ("ok", "broken", "unsure")
 MAX_TOKENS = 2000
-# Conservative: every picture counted as 2000 tokens, text as 2000, plus 25% for fees.
-IMAGE_TOKENS, TEXT_TOKENS, MARGIN = 2000, 2000, 1.25
-NOTE_LIMIT = 160
+# The most a call is expected to cost. Pictures: 2240 tokens, Gemini's highest setting (1120 is the default),
+# https://ai.google.dev/gemini-api/docs/media-resolution (2026-12-29). Text: more than the characters of the
+# longest question. Answer: all of MAX_TOKENS. Plus 25% for fees. The provider counts, so this is no guarantee.
+IMAGE_TOKENS, TEXT_TOKENS, MARGIN = 2240, 2000, 1.25
 
 # issue word -> the correction sent to the edit model when that word is reported.
 HAND = {
@@ -84,7 +84,7 @@ def review_prompt(parts, subject, hands_note):
                  "Do not repeat a hand or face problem there.")
     ids = ", ".join(f'"{p["id"]}": <judgement>' for p in parts)
     lines.append('Answer {"parts": {' + ids + '}, "whole": <judgement>} where <judgement> is '
-                 '{"verdict": "ok" | "broken" | "unsure", "issues": [issue words], "note": "at most 15 words"}. '
+                 '{"verdict": "ok" | "broken" | "unsure", "issues": [issue words]}. '
                  "Give at least one issue word exactly when the verdict is broken.")
     return "\n".join(lines)
 
@@ -96,7 +96,7 @@ def compare_prompt(kind, subject, hands_note):
         "Judge each version by itself first, then compare.",
         f"Issue words: {', '.join(ISSUES[kind])}.",
         'Answer {"A": <judgement>, "B": <judgement>, "better": "A" | "B" | "same", '
-        '"same_style": true | false, "note": "at most 15 words"} where <judgement> is '
+        '"same_style": true | false} where <judgement> is '
         '{"verdict": "ok" | "broken" | "unsure", "issues": [issue words]}. '
         "same_style is false when the character, art style, colors or held object changed between versions."])
 
@@ -121,11 +121,6 @@ def load(text):
     return data
 
 
-def note(value):
-    text = value if type(value) is str else ""
-    return "".join(c for c in text if c.isprintable())[:NOTE_LIMIT]
-
-
 def judgement(value, words):
     """Exact verdict and known issue words only. Contradictions become unsure, never ok."""
     if not isinstance(value, dict) or value.get("verdict") not in VERDICTS or not isinstance(value.get("issues"), list):
@@ -134,7 +129,7 @@ def judgement(value, words):
     verdict = value["verdict"]
     if (verdict == "broken") != bool(issues) or (verdict == "ok" and value["issues"]):
         verdict = "unsure"
-    return dict(verdict=verdict, issues=issues, note=note(value.get("note")))
+    return dict(verdict=verdict, issues=issues)
 
 
 def parse_review(text, parts):
@@ -154,7 +149,7 @@ def parse_compare(text, kind, after):
     before = "B" if after == "A" else "A"
     return dict(before=judgement(data.get(before), ISSUES[kind]), after=judgement(data.get(after), ISSUES[kind]),
                 better={after: "after", before: "before", "same": "same"}[data["better"]],
-                same_style=data["same_style"], note=note(data.get("note")))
+                same_style=data["same_style"])
 
 
 def fix_text(kind, issues, hands_note):
@@ -207,4 +202,4 @@ def cost(output):
     """What the provider says the call cost, or None."""
     usage = output.get("usage") if isinstance(output, dict) else None
     value = usage.get("cost") if isinstance(usage, dict) else None
-    return float(value) if type(value) in (int, float) and 0 <= value < 100 else None
+    return float(value) if type(value) in (int, float) and value >= 0 else None

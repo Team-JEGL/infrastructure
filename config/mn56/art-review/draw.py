@@ -14,6 +14,7 @@ from fal_edit import Stop
 
 HOST, PORT, PATH = "127.0.0.1", 8787, "/v1/images"
 R2_HOST = re.compile(r"[a-f0-9]{32}\.r2\.cloudflarestorage\.com")
+JOB = re.compile(r"[0-9a-f]{32}")
 LIMIT = 16 * 1024 * 1024
 POLL_SECONDS, POLL_LIMIT = 4, 600
 
@@ -76,6 +77,8 @@ def picture(token, batch, item, call=post, get=fetch, sleep=time.sleep, clock=ti
         if clock() + POLL_SECONDS > end:
             raise TimeoutError
         sleep(POLL_SECONDS)
+    if type(answer.get("id")) is not str or not JOB.fullmatch(answer["id"]):
+        raise Stop("image API returned an unexpected job id")
     meta = answer["metadata"]
     png = get(answer["url"])
     generation = {k: meta["generation"][k] for k in ("num_inference_steps", "guidance_scale", "acceleration")}

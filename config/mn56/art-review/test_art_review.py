@@ -7,7 +7,11 @@ import io
 import json
 import os
 from pathlib import Path
+import pty
+import re
+import select
 import struct
+import subprocess
 import sys
 import tempfile
 import types
@@ -35,6 +39,8 @@ TOKEN = "image-token-SECRET-" + "t" * 24
 MODEL = "google/gemini-3.7-flash"
 R2 = dict(R2_ACCOUNT_ID="0123456789abcdef0123456789abcdef", R2_ACCESS_KEY_ID="AKIDTEST",
           R2_SECRET_ACCESS_KEY="r2-SECRET-zzzz", R2_BUCKET="test-bucket")
+JOB = "0123456789abcdef" * 2
+ONE = [dict(version="v0001", scale=1.0)]
 OK = {"verdict": "ok", "issues": [], "note": ""}
 
 
@@ -161,9 +167,7 @@ class Flow(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.out = self.dir / "out"
         for name, text in (("edit.env", f"FAL_EDIT_KEY={KEY}\n"), ("token.env", f"IMAGE_TOKEN={TOKEN}\n"),
-                           ("r2.env", "".join(f"{k}={v}\n" for k, v in R2.items())),
-                           ("image.env", "FAL_KEY=never-read\nIMAGE_LORA_VERSION=\nIMAGE_LORAS=v0001:1.0:a/x.safetensors,"
-                                         "v0002:0.3:b/x.safetensors\n")):
+                           ("r2.env", "".join(f"{k}={v}\n" for k, v in R2.items()))):
             (self.dir / name).write_text(text)
             os.chmod(self.dir / name, 0o600)
         self.image = picture()
@@ -188,7 +192,7 @@ class Flow(unittest.TestCase):
     def run_(self, fal, *items, usd=1.0, models=None, confirm=True, drawing=None):
         args = types.SimpleNamespace(plan=self.plan(*(items or [self.item()])), models=None, out=str(self.out), max_usd=usd,
                                      edit_env=str(self.dir / "edit.env"), r2_env=str(self.dir / "r2.env"),
-                                     token_env=str(self.dir / "token.env"), image_env=str(self.dir / "image.env"))
+                                     token_env=str(self.dir / "token.env"))
         text = io.StringIO()
         with contextlib.redirect_stdout(text):
             code = art_review.cmd_run(args, confirm=lambda m: self.confirmed.append(m) or confirm,
@@ -281,6 +285,23 @@ class Flow(unittest.TestCase):
         fal = FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}], nsfw=True)
         self.assertEqual(self.run_(fal), 0)
         self.assertEqual((self.result()["status"], self.final(), len(fal.reviews)), ("person", self.data, 1))
+        self.assertFalse([path for _, path in fal.log if path.endswith(".png")])      # not even downloaded
+
+    def test_only_an_exact_false_is_safe(self):
+        class Odd(FakeFal):
+            def __call__(self, method, url, *rest):
+                status, data = super().__call__(method, url, *rest)
+                if url.endswith(("/requests/e1", "/requests/e2")):
+                    data = json.dumps(dict(json.loads(data), has_nsfw_concepts=self.flag)).encode()
+                return status, data
+        for flag in ([0], [0.0], [False, False], [], False, None, ["false"]):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as d:
+                self.out = Path(d) / "out"
+                fal = Odd([{"parts": {"hand-1": bad("melted")}, "whole": OK}])
+                fal.flag = flag
+                self.assertEqual(self.run_(fal), 0)
+                self.assertEqual((self.result()["status"], self.final(), len(fal.reviews)), ("person", self.data, 1))
+                self.assertFalse([path for _, path in fal.log if path.endswith(".png")])
 
     def test_run_again_pays_nothing(self):
         fal = FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}, compare(OK)])
@@ -371,14 +392,15 @@ class Flow(unittest.TestCase):
             self.assertEqual(token, TOKEN)
             calls.append((key, body))
             if len(calls) == 1:
-                return 202, {"id": "j", "state": "queued"}
-            return 200, dict(id="j", state="stored", url="https://" + "a" * 32 + ".r2.cloudflarestorage.com/x?sig=SIGNED",
+                return 202, {"id": JOB, "state": "queued"}
+            return 200, dict(id=JOB, state="stored", url="https://" + "a" * 32 + ".r2.cloudflarestorage.com/x?sig=SIGNED",
                              metadata=dict(seed=5, lora_version="v0001:1+v0002:0.3", generation=dict(
                                  num_inference_steps=28, guidance_scale=2.5, acceleration="regular",
                                  enable_prompt_expansion=False)))
         drawing = dict(call=api, get=lambda url: self.data, sleep=lambda s: None)
         fal = FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}, compare(OK)])
-        item = dict(name="new", prompt="a baker with a tray", image_size="square_hd")
+        item = dict(name="new", prompt="a baker with a tray", image_size="square_hd",
+                    loras=ONE + [dict(version="v0002", scale=0.3)])
         self.assertEqual(self.run_(fal, item, drawing=drawing), 0)
         self.assertEqual(self.result("new")["status"], "fixed")
         self.assertEqual({k for k, _ in calls}, {"art-review:t1:new"})
@@ -390,20 +412,20 @@ class Flow(unittest.TestCase):
     def test_image_api_refusal_leaves_the_rest_running(self):
         drawing = dict(call=lambda *a: (429, {"error": "daily_limit"}), sleep=lambda s: None)
         fal = FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])
-        self.assertEqual(self.run_(fal, dict(name="new", prompt="x"), self.item(), drawing=drawing), 1)
+        self.assertEqual(self.run_(fal, dict(name="new", prompt="x", loras=ONE), self.item(), drawing=drawing), 1)
         self.assertIn("STOP new: image API 429 daily_limit", self.text)
         self.assertEqual(self.result()["status"], "clean")
 
     def drawn(self, version="v0001"):
-        return 200, dict(id="j", state="stored", url="u", metadata=dict(seed=5, lora_version=version, generation=dict(
+        return 200, dict(id=JOB, state="stored", url="u", metadata=dict(seed=5, lora_version=version, generation=dict(
             num_inference_steps=28, guidance_scale=2.5, acceleration="regular")))
 
     def test_unknown_drawing_stops_the_batch(self):
         calls = []
-        drawing = dict(call=lambda *a: calls.append(a) or (409, {"id": "j", "state": "submission_unknown"}),
+        drawing = dict(call=lambda *a: calls.append(a) or (409, {"id": JOB, "state": "submission_unknown"}),
                        sleep=lambda s: None)
         fal = FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])
-        items = dict(name="new", prompt="x"), self.item()
+        items = dict(name="new", prompt="x", loras=ONE), self.item()
         self.assertEqual(self.run_(fal, *items, drawing=drawing), 3)
         self.assertEqual(fal.log, [])
         self.confirmed.clear()
@@ -419,7 +441,7 @@ class Flow(unittest.TestCase):
                 raise ConnectionResetError
             return self.drawn()
         drawing = dict(call=api, get=lambda url: self.data, sleep=lambda s: None)
-        item = dict(name="new", prompt="x")
+        item = dict(name="new", prompt="x", loras=ONE)
         self.assertEqual(self.run_(FakeFal([]), item, drawing=drawing), 2)
         fal = FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])
         self.assertEqual(self.run_(fal, item, drawing=drawing), 0)
@@ -477,28 +499,20 @@ class Flow(unittest.TestCase):
 
     def test_unsupported_lora_is_refused_before_paying(self):
         calls = []
-        drawing = dict(call=lambda *a: calls.append(a) or self.drawn("v0003"), get=lambda url: self.data)
-        item = dict(name="new", prompt="x")
-        for text in ("IMAGE_LORAS=v0001:1:a/x.safetensors,v0003:0.3:b/x.safetensors\n", "IMAGE_LORA_VERSION=v0003\n",
-                     "IMAGE_LORAS=v0001:x:a\n", "OTHER=1\n"):
-            (self.dir / "image.env").write_text(text)
+        drawing = dict(call=lambda *a: calls.append(a) or self.drawn("v0002"), get=lambda url: self.data)
+        for loras in ([dict(version="v0003", scale=1.0)], [], None):
+            item = dict(name="new", prompt="x", **({} if loras is None else dict(loras=loras)))
             fal = FakeFal([])
-            with self.subTest(text=text), self.assertRaises(Stop):
+            with self.subTest(loras=loras), self.assertRaises(Stop):
                 self.run_(fal, item, drawing=drawing)
             self.assertEqual((calls, fal.log, self.confirmed), ([], [], []))
-        # Also on a later run, when the first one stopped before drawing.
-        (self.dir / "image.env").write_text("IMAGE_LORA_VERSION=v0001\n")
-        self.assertEqual(self.run_(FakeFal([]), item, usd=0.01, drawing=drawing), 1)
-        (self.dir / "image.env").write_text("IMAGE_LORA_VERSION=v0003\n")
-        with self.assertRaises(Stop):
-            self.run_(FakeFal([]), item, drawing=drawing)
-        self.assertEqual(calls, [])
-        # The running service may differ from its file: seen after the drawing, before any review.
-        (self.dir / "image.env").write_text("IMAGE_LORA_VERSION=v0001\n")
-        fal = FakeFal([])
-        with self.assertRaises(art_review.Halt):
-            self.run_(fal, item, self.item(), drawing=drawing)
-        self.assertEqual((len(calls), fal.log), (1, []))
+        # The API may use other LoRAs than the plan says: seen after the drawing, before any review.
+        item = dict(name="new", prompt="x", loras=ONE)
+        for _ in range(2):
+            fal = FakeFal([])
+            with self.assertRaisesRegex(art_review.Halt, "LoRA"):
+                self.run_(fal, item, self.item(), drawing=drawing)
+            self.assertEqual((len(calls), fal.log), (1, []))
 
     def test_hand_gets_a_try_after_a_failed_face(self):
         first = {"parts": {"hand-1": bad("melted"), "face-1": bad("uneven_eyes")}, "whole": OK}
@@ -523,6 +537,88 @@ class Flow(unittest.TestCase):
         again = FakeFal([])
         self.assertEqual(self.run_(again, *items), 0)
         self.assertEqual(again.log, [])
+
+    def test_look_then_another_plan_with_the_same_name(self):
+        args = types.SimpleNamespace(plan=self.plan(self.item("new")), models=None, out=str(self.out))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(art_review.cmd_look(args, models=FakeModels([self.HAND])), 0)
+        other = dict(name="new", prompt="another picture", loras=ONE)
+        calls = []
+        drawing = dict(call=lambda *a: calls.append(a) or self.drawn(), get=lambda url: self.data)
+        for forged in (False, True):
+            if forged:      # even with a matching fingerprint, a stored picture is not a drawn one
+                plan = art_review.load_plan(self.plan(other))
+                (self.out / "new" / "plan.sha256").write_text(art_review.fingerprint(plan, plan["pictures"][0]))
+            fal = FakeFal([])
+            with self.subTest(forged=forged):
+                try:
+                    code = self.run_(fal, other, drawing=drawing)
+                except Stop:
+                    code = 1
+                self.assertEqual((code, calls, fal.log), (1, [], []))
+        (self.out / "new" / "plan.sha256").unlink()
+        with self.assertRaisesRegex(Stop, "new --out folder"):
+            self.run_(FakeFal([]), self.item("new"))
+
+    def test_the_cap_of_this_run_is_checked_again(self):
+        calls = []
+
+        def api(*a):
+            calls.append(a)
+            raise ConnectionResetError
+        item = dict(name="new", prompt="x", loras=ONE)
+        self.assertEqual(self.run_(FakeFal([]), item, drawing=dict(call=api)), 2)
+        self.confirmed.clear()
+        with self.assertRaisesRegex(Stop, "max-usd"):
+            self.run_(FakeFal([]), item, usd=0.01, drawing=dict(call=api))
+        self.assertEqual((len(calls), self.confirmed), (1, []))
+
+    def test_huge_picture_is_refused_before_decoding(self):
+        real = self.data
+        for size in ((30000, 30000), (1, 30000), (0, 1024)):
+            body = b"IHDR" + struct.pack(">II", *size) + real[24:29]
+            self.data = real[:12] + body + struct.pack(">I", zlib.crc32(body)) + real[33:]
+            fal = FakeFal([])
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as d:
+                self.out = Path(d) / "out"
+                self.assertEqual(self.run_(fal), 1)
+                self.assertIn("picture size", self.text)
+                self.assertEqual(fal.log, [])
+
+    def test_edit_of_another_size_is_not_used(self):
+        fal = FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}], edit=lambda c: c.resize((512, 512)))
+        self.assertEqual(self.run_(fal), 0)
+        self.assertEqual((self.result()["reasons"], self.final()), (["damaged_edit", "part_broken"], self.data))
+        self.assertEqual((len(fal.edits), len(fal.reviews)), (1, 1))
+
+    def test_only_verdicts_and_cost_of_a_review_are_kept(self):
+        answer = {"parts": {"hand-1": bad("melted", note="LEAK-1")}, "whole": dict(OK, extra="LEAK-2"), "more": "LEAK-3"}
+        fal = FakeFal([answer, lambda data: dict(compare(OK)(data), note="LEAK-4")])
+        self.assertEqual(self.run_(fal), 0)
+        self.assertEqual(self.result()["status"], "fixed")
+        self.assertEqual(set(json.loads((self.out / "p01" / "review.json").read_text())), {"answer", "cost"})
+        self.assertNotIn(b"LEAK", b"".join(p.read_bytes() for p in self.out.rglob("*") if p.is_file()))
+        self.out = self.dir / "text"
+        self.assertEqual(self.run_(FakeFal(["LEAK-5 is not JSON"])), 0)
+        self.assertNotIn(b"LEAK", b"".join(p.read_bytes() for p in self.out.rglob("*") if p.is_file()))
+
+    def test_job_id_format(self):
+        for job in ("https://example.test/?sig=LEAK", "", None, 5, "g" * 32):
+            with self.subTest(job=job), tempfile.TemporaryDirectory() as d:
+                self.out = Path(d) / "out"
+                fal = FakeFal([])
+                drawing = dict(call=lambda *a: (200, dict(self.drawn()[1], id=job)), get=lambda url: self.data)
+                self.assertEqual(self.run_(fal, dict(name="new", prompt="x", loras=ONE), drawing=drawing), 1)
+                self.assertIn("job id", self.text)
+                self.assertNotIn(b"LEAK", b"".join(p.read_bytes() for p in self.out.rglob("*") if p.is_file()))
+
+    def test_sheet_checks_the_final_file(self):
+        self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
+        (self.out / "p01" / "final.png").write_bytes(png(picture(seed=1)))
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            self.assertEqual(art_review.main(["sheet", "--out", str(self.out)]), 1)
+        self.assertIn("final.png", text.getvalue())
 
     def test_no_secrets_anywhere(self):
         fal = FakeFal([{"parts": {"hand-1": bad("melted", note="<script>x</script>")}, "whole": OK}, compare(OK)])
@@ -571,6 +667,39 @@ class Flow(unittest.TestCase):
 
 
 class Pieces(unittest.TestCase):
+    def test_confirmation_on_a_real_terminal(self):
+        script = ("import fcntl, os, sys, termios; os.setsid(); fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+                  f"sys.path.insert(0, {str(HERE)!r}); import art_review; "
+                  "sys.exit(0 if art_review.tty_confirm('batch') else 7)")
+        for right, expected in ((True, 0), (False, 7)):
+            with self.subTest(right=right):
+                master, slave = pty.openpty()
+                child = subprocess.Popen([sys.executable, "-B", "-c", script], stdin=slave, stdout=slave, stderr=slave)
+                os.close(slave)
+                seen = b""
+                try:
+                    while not (m := re.search(rb"Type ([0-9a-f]{8}) to allow", seen)):
+                        self.assertTrue(select.select([master], [], [], 20)[0], seen)
+                        try:
+                            seen += os.read(master, 4096)
+                        except OSError:         # the child ended without asking
+                            self.fail(seen.decode()[-300:])
+                    os.write(master, (m[1] if right else b"00000000x") + b"\n")
+                    self.assertEqual(child.wait(20), expected)
+                finally:
+                    child.kill()
+                    child.wait()
+                    os.close(master)
+
+    def test_reservations(self):
+        longest = [dict(id=f"hand-{n}", kind="hand") for n in range(3)] + [dict(id=f"face-{n}", kind="face") for n in range(3)]
+        # A token is at least one ASCII character, so the text can never count for more than this.
+        self.assertLessEqual(len(reviewer.SYSTEM) + len(reviewer.review_prompt(longest, "s" * 300, "h" * 120)),
+                             reviewer.TEXT_TOKENS)
+        self.assertGreaterEqual(reviewer.IMAGE_TOKENS, 2240)
+        self.assertEqual([art_review.surcharge([{}] * n) for n in (1, 2, 3)], [1, 1, 1.5])
+        self.assertEqual(reviewer.cost({"usage": {"cost": 150}}), 150.0)
+
     def test_ticket(self):
         good = {"request_id": "a1", "status_url": "https://queue.fal.run/openrouter/router/requests/a1/status",
                 "response_url": "https://queue.fal.run/openrouter/router/requests/a1"}
