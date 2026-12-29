@@ -238,10 +238,10 @@ def cmd_sheet(args):
 
 def tty_confirm(message):
     code = secrets.token_hex(4)
-    with open("/dev/tty", "r+", encoding="utf-8") as tty:
-        tty.write(message + f"\nType {code} to submit ONE paid edit: ")
-        tty.flush()
-        return tty.readline().strip() == code
+    with open("/dev/tty", "w", encoding="utf-8") as out, open("/dev/tty", "r", encoding="utf-8") as src:
+        out.write(message + f"\nType {code} to submit ONE paid edit: ")
+        out.flush()
+        return src.readline().strip() == code
 
 
 def finish(out, plan, ledger, fal, k, ticket, image):
