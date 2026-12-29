@@ -53,6 +53,16 @@ def is_sha256(value):
     return type(value) is str and bool(SHA256.fullmatch(value))
 
 
+def load_json_dict(path, what, err=Stop):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise err(f"{what} is invalid") from None
+    if not isinstance(data, dict):
+        raise err(f"{what} is invalid")
+    return data
+
+
 def images_digest(images):
     h = hashlib.sha256()
     for im in images:
@@ -317,11 +327,13 @@ class Picture:
         facts_path = self.dir / "source.json"
         drawn = [r for r in self.ledger.attempts().get("draw", []) if r["event"] == "result"]
         if facts_path.exists():
-            facts = json.loads(facts_path.read_text())
+            facts = load_json_dict(facts_path, f"{self.item['name']}: source.json", Halt)
             if bool(facts.get("drawn")) == ("image" in self.item) or bool(facts.get("drawn")) != bool(drawn):
                 raise Stop(f"{self.item['name']}: the folder holds another kind of picture; use a new --out folder")
+            if not is_sha256(facts.get("image_sha256")):
+                raise Halt(f"{self.item['name']}: source.json is invalid")
             png = self.saved(dict(file="original.png", sha256=drawn[0]["sha256"] if drawn else facts["image_sha256"]))
-            if "image" in self.item and any(self.item[k] != facts[k] for k in STORED):
+            if "image" in self.item and any(self.item[k] != facts.get(k) for k in STORED):
                 raise Stop(f"{self.item['name']}: the plan names another picture; use a new --out folder")
             return png, facts
         if "image" in self.item:
@@ -357,53 +369,6 @@ class Picture:
         return png, facts
 
     # paid questions
-
-    def legacy_review_proven(self, image, found, png_sha256):
-        """True only when existing on-disk evidence proves a legacy review (without images_sha256)
-        used identical images: verified original.png and matching part boxes in result.json."""
-        if not found:
-            return True
-        path = self.dir / "result.json"
-        if not path.exists():
-            return False
-        try:
-            saved = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return False
-        if (not isinstance(saved, dict) or saved.get("name") != self.item["name"]
-                or saved.get("size") != list(image.size)):
-            return False
-        if "original_sha256" in saved and saved["original_sha256"] != png_sha256:
-            return False
-        saved_parts = saved.get("parts")
-        if not isinstance(saved_parts, dict) or set(saved_parts) != {p["id"] for p in found}:
-            return False
-        for part in found:
-            entry = saved_parts.get(part["id"])
-            if not isinstance(entry, dict) or entry.get("kind") != part["kind"] or entry.get("box") != part["box"]:
-                return False
-        return True
-
-    def legacy_compare_proven(self, k, part, before, after):
-        """True only when existing on-disk evidence proves a legacy compare-k (without images_sha256)
-        used the exact same part box and before/after images."""
-        import parts
-        cand_path = self.dir / f"candidate-{k}.png"
-        if not cand_path.exists():
-            return False
-        try:
-            cand = parts.decode(cand_path.read_bytes())
-        except (OSError, ValueError):
-            return False
-        if cand.tobytes() != after.convert("RGB").tobytes():
-            return False
-        edit_records = self.ledger.attempts().get(f"edit-{k}", [])
-        if not edit_records or edit_records[0].get("event") != "intent":
-            return False
-        edit_intent = edit_records[0]
-        return (edit_intent.get("part") == part["id"]
-                and edit_intent.get("part_box") == list(part["box"])
-                and edit_intent.get("image_sha256") == hashlib.sha256(before.convert("RGB").tobytes()).hexdigest())
 
     def ask(self, step, prompt, images, parse, legacy_ok=None):
         """The parsed answer, or None when the AI gave nothing usable. Never asked twice."""
@@ -530,7 +495,7 @@ class Picture:
             answer = self.ask("review", reviewer.review_prompt(found, self.item["subject"], self.item["hands"]),
                               [whole] + [parts.view(image, p["box"]) for p in found],
                               lambda text: reviewer.parse_review(text, found),
-                              legacy_ok=lambda: self.legacy_review_proven(image, found, result["original_sha256"]))
+                              legacy_ok=lambda: not found)
         except NoBudget:
             result["reasons"].append("budget")
             return image
@@ -588,8 +553,7 @@ class Picture:
         pair = [parts.view(after, part["box"]), parts.view(before, part["box"])]
         return self.ask(f"compare-{k}", reviewer.compare_prompt(part["kind"], self.item["subject"], self.item["hands"]),
                         pair if letter == "A" else pair[::-1],
-                        lambda text: reviewer.parse_compare(text, part["kind"], letter),
-                        legacy_ok=lambda: self.legacy_compare_proven(k, part, before, after))
+                        lambda text: reviewer.parse_compare(text, part["kind"], letter))
 
     @staticmethod
     def status(result):
@@ -609,7 +573,7 @@ class Picture:
 # --- commands -----------------------------------------------------------------------------
 
 def results(out):
-    return [json.loads(p.read_text()) for p in sorted(Path(out).glob("*/result.json"))]
+    return [load_json_dict(p, f"{p.parent.name}: result.json") for p in sorted(Path(out).glob("*/result.json"))]
 
 
 def cmd_look(args, models=None):
@@ -744,7 +708,7 @@ def verify_final_for_label(folder, name, result):
     source_path = folder / "source.json"
     orig_verified = False
     if source_path.exists():
-        source = json.loads(source_path.read_text())
+        source = load_json_dict(source_path, f"label: {name} source.json")
         if not is_sha256(source.get("image_sha256")) or orig_digest != source["image_sha256"]:
             raise Stop(f"label: {name} original.png differs from source.json")
         orig_verified = True
@@ -759,25 +723,35 @@ def verify_final_for_label(folder, name, result):
     return digest
 
 
+def refresh_sheet_quietly(out):
+    try:
+        build_sheet(out)
+    except Exception:
+        pass
+
+
 def label_locked(out, args):
     folder = out / args.name
     if not NAME.fullmatch(args.name) or not (folder / "result.json").exists():
         raise Stop("no such picture")
-    result = json.loads((folder / "result.json").read_text())
-    known = result["parts"]
-    path = folder / "person.json"
-    seen = json.loads(path.read_text()) if path.exists() else {}
+    try:
+        result = load_json_dict(folder / "result.json", f"label: {args.name} result.json")
+        known = result["parts"]
+        if not isinstance(known, dict):
+            raise Stop(f"label: {args.name} result.json is invalid")
+        path = folder / "person.json"
+        seen = load_json_dict(path, f"label: {args.name} person.json") if path.exists() else {}
+    except Exception:
+        refresh_sheet_quietly(out)
+        raise
     for pair in args.pairs:
         key, _, value = pair.partition("=")
         if (key == "final" and value in ("accept", "reject")) or (key in known and value in ("ok", "broken")):
             if key == "final":                  # the word is about this file only, see review_sheet.py
                 try:
                     seen["final_sha256"] = verify_final_for_label(folder, args.name, result)
-                except Stop:
-                    try:
-                        build_sheet(out)
-                    except Exception:
-                        pass
+                except Exception:
+                    refresh_sheet_quietly(out)
                     raise
             seen[key] = value
         else:
@@ -793,7 +767,7 @@ def scores(out):
     table = {}
     for r in results(out):
         path = Path(out) / r["name"] / "person.json"
-        person = json.loads(path.read_text()) if path.exists() else {}
+        person = load_json_dict(path, f"{r['name']}: person.json") if path.exists() else {}
         for pid, part in r["parts"].items():
             if pid not in person or not part["before"]:
                 continue

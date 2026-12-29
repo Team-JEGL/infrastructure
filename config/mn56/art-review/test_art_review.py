@@ -976,16 +976,29 @@ class Flow(unittest.TestCase):
             path.write_text("".join(json.dumps(r) + "\n" for r in rows))
             return path.read_bytes()
 
-        # 1. Completed legacy review with matching result.json resumes cleanly with 0 requests.
+        wait, fal_edit.Fal.wait.__defaults__ = fal_edit.Fal.wait.__defaults__, (0, 0, lambda s: None, fal_edit.time.monotonic)
+        self.addCleanup(setattr, fal_edit.Fal.wait, "__defaults__", wait)
+
+        # 1. Legacy A->B->A (look at A, pending review submitted at B without images_sha256, resume at A):
+        #    past look result must NOT be trusted as proof of submission input -> halt with 0 requests & preserve ledger/cost.
         with tempfile.TemporaryDirectory() as d:
             self.out = Path(d) / "out"
-            self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
-            strip_images_sha("review")
-            again = FakeFal([])
-            self.assertEqual(self.run_(again), 0)
-            self.assertEqual((again.log, self.result()["status"]), ([], "clean"))
+            args = types.SimpleNamespace(plan=self.plan(self.item()), models=None, out=str(self.out))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(art_review.cmd_look(args, models=FakeModels([self.HAND])), 0)
+            fal_b = FakeFal([{"parts": {"hand-1": OK}, "whole": OK}], status="IN_QUEUE")
+            self.assertEqual(self.run_(fal_b, models=FakeModels([((420, 600, 520, 700), 0.9)])), 2)
+            before_ledger = strip_images_sha("review")
+            before_cost = art_review.Budget(self.out, 1.0).total()
+            resume_fal = FakeFal([])
+            resume_fal.done = dict(fal_b.done)
+            with self.assertRaises(art_review.Halt):
+                self.run_(resume_fal, models=FakeModels([self.HAND]))
+            self.assertEqual(resume_fal.log, [])
+            self.assertEqual((self.out / "p01" / "ledger.jsonl").read_bytes(), before_ledger)
+            self.assertEqual(art_review.Budget(self.out, 1.0).total(), before_cost)
 
-        # 2. Completed legacy review with changed box in detection must halt with 0 requests and preserve ledger/cost.
+        # 2. Completed legacy review with parts (even with matching result.json) cannot prove submitted crop boxes -> halt, 0 requests.
         with tempfile.TemporaryDirectory() as d:
             self.out = Path(d) / "out"
             self.assertEqual(self.run_(FakeFal([{"parts": {"hand-1": OK}, "whole": OK}])), 0)
@@ -993,28 +1006,12 @@ class Flow(unittest.TestCase):
             before_cost = art_review.Budget(self.out, 1.0).total()
             again = FakeFal([])
             with self.assertRaises(art_review.Halt):
-                self.run_(again, models=FakeModels([((420, 600, 520, 700), 0.9)]))
+                self.run_(again)
             self.assertEqual(again.log, [])
             self.assertEqual((self.out / "p01" / "ledger.jsonl").read_bytes(), before_ledger)
             self.assertEqual(art_review.Budget(self.out, 1.0).total(), before_cost)
 
-        # 3. Pending legacy review after look (result.json proves boxes): resumes polling with 0 duplicate POSTs.
-        wait, fal_edit.Fal.wait.__defaults__ = fal_edit.Fal.wait.__defaults__, (0, 0, lambda s: None, fal_edit.time.monotonic)
-        self.addCleanup(setattr, fal_edit.Fal.wait, "__defaults__", wait)
-        with tempfile.TemporaryDirectory() as d:
-            self.out = Path(d) / "out"
-            args = types.SimpleNamespace(plan=self.plan(self.item()), models=None, out=str(self.out))
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(art_review.cmd_look(args, models=FakeModels([self.HAND])), 0)
-            fal = FakeFal([{"parts": {"hand-1": OK}, "whole": OK}], status="IN_QUEUE")
-            self.assertEqual(self.run_(fal), 2)
-            self.assertEqual(len(fal.reviews), 1)
-            strip_images_sha("review")
-            fal.status = "COMPLETED"
-            self.assertEqual(self.run_(fal), 0)
-            self.assertEqual((len(fal.reviews), self.result()["status"]), (1, "clean"))
-
-        # 4. Pending legacy review with 0 parts (images == 1, no result.json): original.png proves input, resumes with 0 duplicate POSTs.
+        # 3. Legacy completed & pending review with 0 parts (images == 1): verified original.png proves input, resumes with 0 duplicate POSTs.
         with tempfile.TemporaryDirectory() as d:
             self.out = Path(d) / "out"
             fal = FakeFal([{"parts": {}, "whole": OK}], status="IN_QUEUE")
@@ -1024,8 +1021,11 @@ class Flow(unittest.TestCase):
             fal.status = "COMPLETED"
             self.assertEqual(self.run_(fal, models=FakeModels([])), 0)
             self.assertEqual((len(fal.reviews), self.result()["status"]), (1, "clean"))
+            again = FakeFal([])
+            self.assertEqual(self.run_(again, models=FakeModels([])), 0)
+            self.assertEqual((again.log, self.result()["status"]), ([], "clean"))
 
-        # 5. Pending legacy review with parts and NO result.json (unproven): must halt with 0 extra requests & preserve ledger/cost.
+        # 4. Pending legacy review with parts and NO result.json: halts with 0 requests & preserves ledger/cost.
         with tempfile.TemporaryDirectory() as d:
             self.out = Path(d) / "out"
             fal = FakeFal([{"parts": {"hand-1": OK}, "whole": OK}], status="IN_QUEUE")
@@ -1040,11 +1040,10 @@ class Flow(unittest.TestCase):
             self.assertEqual((self.out / "p01" / "ledger.jsonl").read_bytes(), before_ledger)
             self.assertEqual(art_review.Budget(self.out, 1.0).total(), before_cost)
 
-        # 6. Pending legacy compare-1: resumes with 0 duplicate POSTs when candidate-1.png matches; halts if altered.
+        # 5. Legacy compare-1 without images_sha256 (pending or completed) must halt before polling/reusing with 0 requests.
         with tempfile.TemporaryDirectory() as d:
             self.out = Path(d) / "out"
             broken = {"parts": {"hand-1": bad("melted")}, "whole": OK}
-            fal = FakeFal([broken, compare(OK)])
 
             class HoldCompare(FakeFal):
                 def __call__(self, method, url, *rest):
@@ -1054,21 +1053,15 @@ class Flow(unittest.TestCase):
             hfal = HoldCompare([broken, compare(OK)])
             hfal.hold = True
             self.assertEqual(self.run_(hfal), 2)
-            self.assertEqual((len(hfal.reviews), len(hfal.edits)), (2, 1))
             before_ledger = strip_images_sha("compare-1")
-            cand_bytes = (self.out / "p01" / "candidate-1.png").read_bytes()
-            # Tampered candidate-1.png must halt with 0 requests and preserve ledger.
-            (self.out / "p01" / "candidate-1.png").write_bytes(png(picture(seed=8)))
+            before_cost = art_review.Budget(self.out, 1.0).total()
             probe = FakeFal([])
+            probe.done = dict(hfal.done)
             with self.assertRaises(art_review.Halt):
                 self.run_(probe)
             self.assertEqual(probe.log, [])
             self.assertEqual((self.out / "p01" / "ledger.jsonl").read_bytes(), before_ledger)
-            # Restoring exact candidate-1.png proves input and resumes polling with 0 duplicate POSTs.
-            (self.out / "p01" / "candidate-1.png").write_bytes(cand_bytes)
-            hfal.hold = False
-            self.assertEqual(self.run_(hfal), 0)
-            self.assertEqual((len(hfal.reviews), len(hfal.edits), self.result()["status"]), (2, 1, "fixed"))
+            self.assertEqual(art_review.Budget(self.out, 1.0).total(), before_cost)
 
     def test_failed_sheet_verification_clears_previous_approval_on_disk(self):
         other = png(picture(seed=9))
@@ -1114,6 +1107,30 @@ class Flow(unittest.TestCase):
         # 4. original.png tampered -> `run` halts with 0 requests and old approval is gone from disk sheet.html.
         setup_approved()
         (self.out / "p01" / "original.png").write_bytes(other)
+        fal = FakeFal([])
+        with self.assertRaises(art_review.Halt):
+            self.run_(fal)
+        self.assertEqual(fal.log, [])
+        assert_no_stale_approval()
+
+        # 5. Corrupted JSON (source.json, result.json, person.json) -> label/sheet/run fail and clear old approval on disk.
+        for filename, bad_text in (("source.json", "{broken"), ("source.json", "[]"),
+                                   ("result.json", "{broken"), ("person.json", "{broken")):
+            with self.subTest(filename=filename, bad_text=bad_text):
+                setup_approved()
+                (self.out / "p01" / filename).write_text(bad_text)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(art_review.main(["label", "--out", str(self.out), "p01", "final=reject"]), 1)
+                assert_no_stale_approval()
+
+                setup_approved()
+                (self.out / "p01" / filename).write_text(bad_text)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(art_review.main(["sheet", "--out", str(self.out)]), 1)
+                assert_no_stale_approval()
+
+        setup_approved()
+        (self.out / "p01" / "source.json").write_text("{broken")
         fal = FakeFal([])
         with self.assertRaises(art_review.Halt):
             self.run_(fal)

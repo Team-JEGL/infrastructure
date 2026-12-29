@@ -32,6 +32,16 @@ def is_sha256(value):
     return type(value) is str and bool(SHA256.fullmatch(value))
 
 
+def load_json_dict(path, what):
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise Stop(f"{what} is invalid") from None
+    if not isinstance(data, dict):
+        raise Stop(f"{what} is invalid")
+    return data
+
+
 def words(judgement):
     if not judgement:
         return ""
@@ -57,7 +67,7 @@ def picture(result, folder):
     orig_verified = False
     source_path = folder / "source.json"
     if source_path.exists():
-        source = json.loads(source_path.read_text())
+        source = load_json_dict(source_path, f"{result['name']}: source.json")
         if not is_sha256(source.get("image_sha256")) or orig_digest != source["image_sha256"]:
             raise Stop(f"{result['name']}: original.png differs from source.json")
         orig_verified = True
@@ -81,7 +91,8 @@ def picture(result, folder):
         final_digest = hashlib.sha256((folder / "final.png").read_bytes()).hexdigest()
     if result["status"] != "looked" and not result["edited"] and final_digest is not None and orig_digest != final_digest:
         raise Stop(f"{result['name']}: original.png differs from final.png")
-    person = json.loads((folder / "person.json").read_text()) if (folder / "person.json").exists() else {}
+    person_path = folder / "person.json"
+    person = load_json_dict(person_path, f"{result['name']}: person.json") if person_path.exists() else {}
     boxes = original.copy()
     if result["parts"]:
         boxes = hands.overlay_boxes(original, [dict(id=p["id"], box=p["box"], score=p["score"], target=p["stop"] is None)
