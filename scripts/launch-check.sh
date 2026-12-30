@@ -1598,7 +1598,7 @@ check_signup_browser() {
     timeout 240 node scripts/launch-signup-browser.mjs "$LAUNCH_BROWSER_DIR/playwright-core"
   account=$(e2e_sql auth_db -c "SELECT id FROM account WHERE email = '$email' AND activated_at IS NOT NULL")
   [[ -n $account ]]
-  sql_is user_db "SELECT count(*) FROM profile WHERE bio = 'edited in the browser'" 1
+  sql_is user_db "SELECT count(*) FROM profile WHERE bio = 'edited in the browser' AND appearance_mode = 'DARK'" 1
   { cat "$work/token"; echo "$email"; } >>"$work/private"
   "${compose[@]}" exec -T nginx cat /tmp/tls-access.log >"$work/tls-access.log"
   # The first request of the link carries the token. No later URL or Referer does.
@@ -1641,7 +1641,7 @@ run_signup() {
   edge_status 200 /signup
   check_signup_routes
   check_signup_browser
-  step 'PASS sign-up, mail, verification, login, profile edit and logout with the real site in Chrome'
+  step 'PASS sign-up, mail, verification, login, profile edit, theme persistence and logout with the real site in Chrome'
   check_signup_privacy
   step 'PASS no token, address, key, cookie or password in the logs of nginx, no token in any log'
 }
