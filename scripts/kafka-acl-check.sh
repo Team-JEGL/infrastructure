@@ -143,6 +143,43 @@ jq -e '
     ["community.membership.events", "community.policy.events", "community.space.events"]
 ' config/kafka/topic-contracts.json >/dev/null || { echo "FAIL C2 topic contracts" >&2; exit 1; }
 
+# D-V41-132: badge/title definition-exposure events share the award topics and keep the
+# award-level envelope while distinguishing definition-ID subject and partitionkey.
+jq -e '
+  def award_topic($name; $required; $exposure; $source; $dataschema; $award_subject; $def_subject; $def_key):
+    [.topics[] | select(.name == $name)] as $matched |
+    ($matched | length) == 1 and
+    ($matched[0] |
+      (.eventTypes | length) == (.eventTypes | unique | length) and
+      all($required[]; . as $t | ($matched[0].eventTypes | index($t)) != null) and
+      .envelope.source == $source and
+      .envelope.dataschema == $dataschema and
+      .envelope.subject == $award_subject and
+      .envelope.partitionkey == "<awardId>" and
+      .envelope.byEventType[$exposure].subject == $def_subject and
+      .envelope.byEventType[$exposure].partitionkey == $def_key);
+  award_topic(
+    "badge.award.events";
+    ["badge.award.granted.v1", "badge.award.revoked.v1", "badge.award.definition-exposure-changed.v1"];
+    "badge.award.definition-exposure-changed.v1";
+    "/badge-service";
+    "urn:team-jegl:contracts:badge-service:event:<type>";
+    "award/<awardId>";
+    "badge-definition/<badgeId>";
+    "<badgeId>"
+  ) and
+  award_topic(
+    "title.award.events";
+    ["title.award.granted.v1", "title.award.revoked.v1", "title.award.definition-exposure-changed.v1"];
+    "title.award.definition-exposure-changed.v1";
+    "/reward-service";
+    "urn:team-jegl:contracts:reward-service:event:<type>";
+    "title-award/<awardId>";
+    "title-definition/<titleId>";
+    "<titleId>"
+  )
+' config/kafka/topic-contracts.json >/dev/null || { echo "FAIL definition-exposure topic contracts" >&2; exit 1; }
+
 diff -u <(
   {
     for t in community.{membership,policy,space}.events; do

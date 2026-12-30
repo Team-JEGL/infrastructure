@@ -155,7 +155,7 @@ while IFS=: read -r _ partition last <&3; do
     cat "$work/part.err" >&2
     exit 1
   fi
-  # A key is required (the consumer validates key == awardId); values are single-line JSON.
+  # A key is required (award/revocation events use awardId; definition-exposure events use the definition ID); values are single-line JSON.
   # The formatter prints a null key or value as the per-run random token, never as "null",
   # so a null is told apart from a record whose bytes are the text "null".
   if awk -F'\t' -v nul="$null_token" \

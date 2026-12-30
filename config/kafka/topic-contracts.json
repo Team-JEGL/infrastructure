@@ -4,7 +4,7 @@
   "productionDisabledServices": ["community-service"],
   "brokerInventory": "unverified",
   "sourceRevisions": {
-    "ai-team": "0ccf8d5",
+    "ai-team": "777bb6c",
     "infrastructure": "6628968",
     "auth-service": "721999f",
     "user-service": "1fa8a97",
@@ -95,7 +95,8 @@
       "producer": "reward-service",
       "eventTypes": [
         "badge.award.granted.v1",
-        "badge.award.revoked.v1"
+        "badge.award.revoked.v1",
+        "badge.award.definition-exposure-changed.v1"
       ],
       "consumers": [
         {
@@ -116,14 +117,20 @@
         }
       ],
       "phase": "E3-04",
-      "decision": "D-V3-10, D-V41-59",
+      "decision": "D-V3-10, D-V41-59, D-V41-132",
       "producerRevocationEnabledEnv": "REWARD_BADGE_REVOCATION_ENABLED",
       "producerRevocationEnabledDefault": false,
       "envelope": {
         "source": "/badge-service",
         "dataschema": "urn:team-jegl:contracts:badge-service:event:<type>",
         "subject": "award/<awardId>",
-        "partitionkey": "<awardId>"
+        "partitionkey": "<awardId>",
+        "byEventType": {
+          "badge.award.definition-exposure-changed.v1": {
+            "subject": "badge-definition/<badgeId>",
+            "partitionkey": "<badgeId>"
+          }
+        }
       }
     },
     {
@@ -132,7 +139,8 @@
       "producer": "reward-service",
       "eventTypes": [
         "title.award.granted.v1",
-        "title.award.revoked.v1"
+        "title.award.revoked.v1",
+        "title.award.definition-exposure-changed.v1"
       ],
       "consumers": [
         {
@@ -144,7 +152,7 @@
           "deadLetter": "user-title"
         }
       ],
-      "decision": "D-V41-45, D-V41-59",
+      "decision": "D-V41-45, D-V41-59, D-V41-132",
       "relay": "blocked-until-acl-and-replay-verified",
       "runbook": "docs/title-award-events.md",
       "producerRevocationEnabledEnv": "REWARD_TITLE_REVOCATION_ENABLED",
@@ -153,7 +161,13 @@
         "source": "/reward-service",
         "dataschema": "urn:team-jegl:contracts:reward-service:event:<type>",
         "subject": "title-award/<awardId>",
-        "partitionkey": "<awardId>"
+        "partitionkey": "<awardId>",
+        "byEventType": {
+          "title.award.definition-exposure-changed.v1": {
+            "subject": "title-definition/<titleId>",
+            "partitionkey": "<titleId>"
+          }
+        }
       }
     },
     {

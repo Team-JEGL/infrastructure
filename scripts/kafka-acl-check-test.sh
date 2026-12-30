@@ -353,5 +353,31 @@ ran_replays 2d >"$work/log" 2>&1 || true
 # shellcheck disable=SC2031
 check 'a lost dry run is named' 1 "$(grep -c '^NOT RUN replay' "$work/log" || true)"
 
+# Contract checks in kafka-acl-check.sh --contracts-only: must pass on the repository contract
+# and fail if either definition-exposure event type or its definition-ID envelope is dropped.
+judged pass 'kafka-acl-check --contracts-only passes' bash "$check_script" --contracts-only
+contract_mutation_fails() { # LABEL JQ_FILTER
+  # shellcheck disable=SC2031
+  local label=$1 filter=$2 dir=$work/contract-case out status=0
+  rm -rf "$dir" && mkdir -p "$dir/scripts" "$dir/config/kafka"
+  cp "$check_script" scripts/kafka-acl-check-lib.sh scripts/kafka-acls.sh "$dir/scripts/"
+  cp config/kafka/acls.json "$dir/config/kafka/"
+  jq "$filter" config/kafka/topic-contracts.json >"$dir/config/kafka/topic-contracts.json"
+  out=$(bash "$dir/scripts/kafka-acl-check.sh" --contracts-only 2>&1) || status=$?
+  if (( status != 0 )) && grep -q '^FAIL definition-exposure topic contracts$' <<<"$out"; then
+    check "$label" fail fail
+  else
+    check "$label" 'fail (FAIL definition-exposure topic contracts)' "status=$status"
+  fi
+}
+contract_mutation_fails 'dropping badge.award.definition-exposure-changed.v1 fails' \
+  '(.topics[] | select(.name == "badge.award.events").eventTypes) -= ["badge.award.definition-exposure-changed.v1"]'
+contract_mutation_fails 'dropping title.award.definition-exposure-changed.v1 fails' \
+  '(.topics[] | select(.name == "title.award.events").eventTypes) -= ["title.award.definition-exposure-changed.v1"]'
+contract_mutation_fails 'dropping badge definition-exposure envelope override fails' \
+  'del(.topics[] | select(.name == "badge.award.events").envelope.byEventType["badge.award.definition-exposure-changed.v1"])'
+contract_mutation_fails 'dropping title definition-exposure envelope override fails' \
+  'del(.topics[] | select(.name == "title.award.events").envelope.byEventType["title.award.definition-exposure-changed.v1"])'
+
 if (( errors )); then printf '%s checks failed.\n' "$errors" >&2; exit 1; fi
 echo 'Kafka check helpers and multi-partition replay passed.'

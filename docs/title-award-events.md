@@ -1,18 +1,20 @@
 # 칭호 지급·회수 이벤트 토픽·DLT·권한 (랩 05)
 
-Reward가 발행하는 `title.award.granted.v1`과 `title.award.revoked.v1` 이벤트를 User가 받기 위한 Kafka 구성입니다. 이름은 [토픽 선언](../config/kafka/topic-contracts.json)에, 권한은 [ACL 선언](../config/kafka/acls.json)에 둡니다.
+Reward가 발행하는 `title.award.granted.v1`, `title.award.revoked.v1`, `title.award.definition-exposure-changed.v1` 이벤트를 User가 받기 위한 Kafka 구성입니다. 이름은 [토픽 선언](../config/kafka/topic-contracts.json)에, 권한은 [ACL 선언](../config/kafka/acls.json)에 둡니다.
 
 ## 이름
 
 | 항목 | 이름 | 근거 |
 | --- | --- | --- |
-| 토픽 | `title.award.events` | Reward `GrantTitle.kt`, `RevokeTitle.kt`와 common-contracts 1.7.0 스키마의 `x-topic`. 지급·회수 공유 토픽이며 기존 `badge.award.events`와 같은 `<도메인>.<엔터티>.events` 규칙 |
-| 이벤트 타입 | `title.award.granted.v1`, `title.award.revoked.v1` | CloudEvents `type`. 토픽 이름이 아니다. 두 이벤트 모두 `source=/reward-service`, `subject=title-award/<awardId>`, Kafka key `awardId`를 사용한다 |
+| 토픽 | `title.award.events` | Reward `GrantTitle.kt`, `RevokeTitle.kt`, common-contracts 1.7.0 스키마 및 ai-team `777bb6c`(D-V41-132) 스키마의 `x-topic`. 지급·회수·정의 공개 상태 공유 토픽이며 기존 `badge.award.events`와 같은 `<도메인>.<엔터티>.events` 규칙 |
+| 이벤트 타입 | `title.award.granted.v1`, `title.award.revoked.v1`, `title.award.definition-exposure-changed.v1` | CloudEvents `type`. 토픽 이름이 아니다. 모두 `source=/reward-service`, `dataschema=urn:team-jegl:contracts:reward-service:event:<type>`를 쓴다. 지급·회수 이벤트(`title.award.granted.v1`, `title.award.revoked.v1`)는 `subject=title-award/<awardId>`, `partitionkey` 및 Kafka key `awardId`를, 정의 공개 상태 이벤트(`title.award.definition-exposure-changed.v1`)는 `subject=title-definition/<titleId>`, `partitionkey` 및 Kafka key `titleId`를 사용한다 |
 | 소비 그룹 | `user-service-title` | User 랩 04(user-service #24·#25·#31)의 `USER_TITLE_AWARD_CONSUMER_GROUP` 기본값. 기존 그룹 `user-service-badge` 등과 같은 규칙 |
 | DLT | `title.award.events.user-service.dlt` | User 랩 04의 `USER_TITLE_AWARD_DEAD_LETTER_TOPIC` 기본값. `<topic>.user-service.dlt` 규칙으로 배지·XP·레벨 DLT와 같다 |
 | 재처리 그룹 | `ops-dlt-replay` | `scripts/kafka-dlt-replay.sh`가 DLT에서 보낸 위치를 기록한다 |
 
 User의 칭호 소비자는 별도 회수 flag 없이 `user.title-award.consumer.enabled`(`USER_TITLE_AWARD_CONSUMER_ENABLED`, 기본 `false`) 하나로 지급과 회수를 함께 켭니다(user-service #24·#25·#31). `title.award.revoked.v1`(D-V41-59, common-contracts 1.6.0·1.7.0, 봉투 1.5.0)은 지급과 같은 공유 토픽·소비 그룹·DLT·ACL을 쓰므로 별도 토픽이나 ACL을 추가하지 않습니다. Reward의 칭호 회수 생산자 flag(`reward.title.revocation.enabled` / `REWARD_TITLE_REVOCATION_ENABLED`, 기본 `false`, reward-service #21)는 토픽·ACL 준비와 모든 User 인스턴스의 칭호 소비자 활성화 뒤에 켭니다. 활성화 순서: 토픽 준비 → user-service 소비자 flag(`USER_TITLE_AWARD_CONSUMER_ENABLED=true`) → reward 생산자 flag(`REWARD_TITLE_REVOCATION_ENABLED=true`). 그룹이나 DLT 이름을 환경 변수로 바꾸면 `config/kafka/acls.json`과 토픽 선언도 같은 이름으로 바꿔야 합니다. 그렇지 않으면 인가기가 있는 환경에서 소비와 DLT 쓰기가 거부됩니다.
+
+정의 공개 상태 이벤트 `title.award.definition-exposure-changed.v1`(D-V41-132, ai-team `777bb6c`, 봉투 1.6.0 형식)도 기존 `title.award.events` 공유 토픽·소비 그룹(`user-service-title`)·DLT(`title.award.events.user-service.dlt`)·ACL을 쓰므로 별도 토픽이나 ACL을 추가하지 않습니다. 지급·회수 이벤트와 달리 정의 ID 기준으로 `subject=title-definition/<titleId>`, `partitionkey` 및 Kafka key `titleId`를 사용합니다.
 
 토픽과 DLT는 선언에서 읽어 MN56 격리 스택(`scripts/resource-stack.sh`의 `provision_topics`)이 생성합니다. 브로커 자동 생성은 꺼져 있습니다.
 
@@ -59,7 +61,7 @@ User의 `DeadLetterPublishingRecoverer`는 실패한 레코드의 키와 값을 
      --command-config <재처리 클라이언트 설정> --dlt title.award.events.user-service.dlt
    ```
 
-   파티션별 오프셋 범위와 키(`awardId`)를 출력합니다. 값(이벤트 본문)은 출력하지 않습니다.
+   파티션별 오프셋 범위와 키(지급·회수는 `awardId`, 정의 공개 상태는 `titleId`)를 출력합니다. 값(이벤트 본문)은 출력하지 않습니다.
 3. 같은 명령에 `--execute`를 붙여 보냅니다. 원본 토픽은 토픽 선언에서 DLT를 가진 소비자의 토픽으로 정해지며 지정할 수 없습니다. 시작 시점의 끝 오프셋까지만 보내고, 모든 레코드가 `acks=all`로 확인된 뒤에만 `ops-dlt-replay` 그룹의 DLT 오프셋을 끝으로 옮깁니다. 키나 값이 null이거나 빈 레코드가 있으면 dry-run과 `--execute` 모두 아무것도 보내지 않고 멈춥니다. null은 실행마다 무작위로 만든 표시 문자열로 출력받아 구분하므로, 값이 글자 `null`인 레코드와 섞이지 않습니다. 레코드를 읽은 소비자가 시간 초과나 신호로 끝났거나, 브로커가 알려 준 파티션과 조회한 오프셋의 파티션이 하나라도 다르거나, 재처리 그룹의 오프셋 조회가 "그룹 없음"이 아닌 오류로 끝나도 아무것도 보내지 않고 멈춥니다.
 4. 재처리는 최소 한 번(at-least-once) 전달입니다. 보낸 뒤 오프셋을 옮기기 전에 실패하면 다음 실행에서 같은 레코드를 다시 보냅니다. 오프셋은 모든 파티션을 한 번에 기록하고, 기록 명령이 정상으로 끝나고 출력한 오프셋이 기대한 값과 모두 같을 때만 `REPLAYED`를 표시합니다. 아니면 0이 아닌 코드로 끝나며 다시 보내질 수 있다고 알립니다. 프로듀서의 종료 코드가 0이 아니거나(timeout, `docker exec` 실패 포함) 송신 오류가 기록되면 실패로 끝나고 오프셋은 옮기지 않으므로 원인을 고친 뒤 다시 실행합니다. 일부가 이미 보내졌다면 다시 보내지지만 소비자가 중복을 무시합니다.
 5. Kafka UI에서 `user-service-title` 그룹의 지연이 0으로 돌아오고 DLT에 새 레코드가 쌓이지 않는지 확인합니다.
