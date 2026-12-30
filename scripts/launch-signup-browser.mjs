@@ -1,5 +1,6 @@
 // Drives the real site in Chrome for scripts/launch-check.sh signup: registration, received mail,
-// verification, login, own profile and logout. The account is synthetic and lives for one run.
+// verification, login, own profile, theme persistence across a fresh session and logout. The
+// account is synthetic and lives for one run.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { get } from 'node:https';
 import { resolve } from 'node:path';
@@ -8,6 +9,10 @@ import { pathToFileURL } from 'node:url';
 const { EDGE_ADDRESS, MAIL_ADDRESS, MAIL_CA, ACCOUNT_EMAIL, PASSWORD_FILE, TOKEN_FILE } = process.env;
 const site = 'https://ggyaal.com';
 const bio = 'edited in the browser';
+const defaultTheme = 'SYSTEM';
+const defaultThemeAttr = 'system';
+const savedTheme = 'DARK';
+const savedThemeAttr = 'dark';
 
 const ALLOWED_STEPS = new Set([
   'init',
@@ -17,6 +22,8 @@ const ALLOWED_STEPS = new Set([
   'verify',
   'login',
   'profile',
+  'theme-save',
+  'theme-restore',
   'logout',
   'close',
 ]);
@@ -37,6 +44,15 @@ const ALLOWED_ERROR_CODES = new Set([
   'VERIFICATION_MAIL_TIMEOUT',
   'TOKEN_WRITE_FAILED',
   'TOKEN_STAYS_IN_URL',
+  'THEME_UNEXPECTED_DEFAULT',
+  'THEME_PATCH_FAILED',
+  'THEME_PATCH_INVALID_RESPONSE',
+  'THEME_PATCH_MISMATCH',
+  'FRESH_CONTEXT_NOT_EMPTY',
+  'FRESH_STORAGE_NOT_EMPTY',
+  'THEME_GET_FAILED',
+  'THEME_GET_INVALID_RESPONSE',
+  'THEME_GET_MISMATCH',
   'SESSION_STILL_AUTHENTICATED',
   'TIMEOUT',
   'STEP_FAILED',
@@ -161,6 +177,25 @@ async function open() {
 }
 const button = (name, scope = page) => scope.getByRole('button', { name, exact: true });
 const heading = (name) => page.getByRole('heading', { name, exact: true });
+const isProfileResponse = (method) => (response) => {
+  try {
+    const parsed = new URL(response.url());
+    return (
+      response.request().method() === method &&
+      parsed.origin === site &&
+      parsed.pathname === '/api/v1/me/profile'
+    );
+  } catch {
+    return false;
+  }
+};
+async function readJson(response, code) {
+  try {
+    return await response.json();
+  } catch {
+    throw new SafeFailure(code);
+  }
+}
 
 try {
   step = 'init';
@@ -266,6 +301,58 @@ try {
   await page.reload();
   await page.getByText(bio, { exact: true }).waitFor();
   console.log('profile edited');
+
+  step = 'theme-save';
+  const themeSelect = page.getByRole('main').getByLabel('테마', { exact: true });
+  check((await themeSelect.inputValue()) === defaultTheme, 'THEME_UNEXPECTED_DEFAULT');
+  check(
+    (await page.locator('html').getAttribute('data-theme')) === defaultThemeAttr,
+    'THEME_UNEXPECTED_DEFAULT',
+  );
+  const patchResponsePromise = page.waitForResponse(isProfileResponse('PATCH'));
+  patchResponsePromise.catch(() => {});
+  await themeSelect.selectOption(savedTheme);
+  const patchResponse = await patchResponsePromise;
+  check(patchResponse.status() === 200, 'THEME_PATCH_FAILED');
+  const patchedProfile = await readJson(patchResponse, 'THEME_PATCH_INVALID_RESPONSE');
+  check(patchedProfile?.preferences?.appearanceMode === savedTheme, 'THEME_PATCH_MISMATCH');
+  await page.locator(`html[data-theme="${savedThemeAttr}"]`).waitFor({ state: 'attached' });
+  console.log('theme saved');
+
+  step = 'theme-restore';
+  // A fresh browser context has no cookies or localStorage, so only the server can restore the theme.
+  await page.context().close();
+  await open();
+  const initialState = await page.context().storageState();
+  check(
+    initialState.cookies.length === 0 && initialState.origins.length === 0,
+    'FRESH_CONTEXT_NOT_EMPTY',
+  );
+  await page.addInitScript((expectedOrigin) => {
+    if (
+      location.origin === expectedOrigin &&
+      !('__initialLocalStorageLength' in window)
+    ) {
+      window.__initialLocalStorageLength = window.localStorage.length;
+    }
+  }, site);
+  await page.goto(`${site}/api/v1/auth/login?returnTo=%2F`);
+  await page.waitForURL('https://auth.ggyaal.com/login');
+  await page.locator('input[name=username]').fill(ACCOUNT_EMAIL);
+  await page.locator('input[name=password]').fill(password);
+  const profileResponsePromise = page.waitForResponse(isProfileResponse('GET'));
+  profileResponsePromise.catch(() => {});
+  await page.locator('button[type=submit]').click();
+  await page.waitForURL(`${site}/`);
+  const profileResponse = await profileResponsePromise;
+  check(profileResponse.status() === 200, 'THEME_GET_FAILED');
+  const restoredProfile = await readJson(profileResponse, 'THEME_GET_INVALID_RESPONSE');
+  check(restoredProfile?.preferences?.appearanceMode === savedTheme, 'THEME_GET_MISMATCH');
+  await page.locator(`html[data-theme="${savedThemeAttr}"]`).waitFor({ state: 'attached' });
+  const initialStorageLength = await page.evaluate(() => window.__initialLocalStorageLength);
+  check(initialStorageLength === 0, 'FRESH_STORAGE_NOT_EMPTY');
+  await button('계정 메뉴').waitFor();
+  console.log('theme restored in fresh session');
 
   step = 'logout';
   await button('계정 메뉴').click();

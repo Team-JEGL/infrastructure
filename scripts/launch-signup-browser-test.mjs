@@ -128,73 +128,192 @@ export const chromium = {
       throw poisonedError('Error');
     }
     let currentUrl = \`https://ggyaal.com\${urlPath}?email=\${email}&token=\${token}#\${fragment}\`;
-
-    function makeLocator(desc) {
-      const locator = {
-        async fill() {},
-        async click() {
-          if (scenario === 'login-fail' && desc === 'locator:button[type=submit]') {
-            currentUrl = \`https://auth.ggyaal.com\${urlPath}?email=\${email}#\${fragment}\`;
-            throw poisonedError('Error');
-          }
-        },
-        async waitFor() {
-          if (scenario === 'register-timeout' && desc === 'heading:메일함을 확인해 주세요') {
-            currentUrl = \`https://ggyaal.com\${urlPath}?email=\${email}&token=\${token}#\${fragment}\`;
-            throw poisonedError('TimeoutError');
-          }
-          if (
-            (scenario === 'register-error' || scenario === 'register-and-close-fail') &&
-            desc === 'heading:메일함을 확인해 주세요'
-          ) {
-            currentUrl = \`https://ggyaal.com\${urlPath}?email=\${email}&token=\${token}#\${fragment}\`;
-            throw poisonedError('Error');
-          }
-          if (scenario === 'verify-timeout' && desc === 'button:이메일 인증하기') {
-            throw poisonedError('TimeoutError');
-          }
-          if (scenario === 'profile-timeout' && desc === 'text:프로필을 저장했습니다.') {
-            currentUrl = \`https://ggyaal.com/me\${urlPath}?email=\${email}\`;
-            throw poisonedError('TimeoutError');
-          }
-        },
-        async isVisible() {
-          return true;
-        },
-        async innerText() {
-          return \`\${bodyMarker} email=\${email} token=\${token} password=\${password}\`;
-        },
-        or() {
-          return locator;
-        },
-        first() {
-          return locator;
-        },
-        getByRole(role, opts = {}) {
-          return makeLocator(\`\${role}:\${opts.name || ''}\`);
-        },
-        getByLabel(label) {
-          return makeLocator(\`label:\${label}\`);
-        },
-      };
-      return locator;
-    }
+    let contextCount = 0;
 
     return {
       version() {
         return '131.0.0.0-mock';
       },
       async newContext() {
+        contextCount += 1;
+        const contextId = contextCount;
         const context = {
           setDefaultTimeout() {},
+          async storageState() {
+            if (scenario === 'theme-fresh-context-not-empty' && contextId === 3) {
+              return {
+                cookies: [{ name: '__Host-session', value: token }],
+                origins: [],
+              };
+            }
+            return { cookies: [], origins: [] };
+          },
           async close() {},
           async newPage() {
+            let currentThemeValue = scenario === 'theme-bad-default' ? 'DARK' : 'SYSTEM';
+            let currentThemeAttr = scenario === 'theme-bad-default' ? 'dark' : 'system';
+            const waiters = [];
+
+            function emitResponse(method, url, status, body, invalidJson = false) {
+              const response = {
+                url: () => url,
+                status: () => status,
+                request: () => ({ method: () => method }),
+                async json() {
+                  if (invalidJson) throw poisonedError('Error');
+                  return body;
+                },
+              };
+              for (let i = 0; i < waiters.length; i += 1) {
+                if (waiters[i].predicate(response)) {
+                  const [waiter] = waiters.splice(i, 1);
+                  waiter.resolve(response);
+                  return;
+                }
+              }
+            }
+
+            function failWaiter(method, url, error) {
+              const probe = {
+                url: () => url,
+                status: () => 200,
+                request: () => ({ method: () => method }),
+              };
+              for (let i = 0; i < waiters.length; i += 1) {
+                if (waiters[i].predicate(probe)) {
+                  const [waiter] = waiters.splice(i, 1);
+                  waiter.reject(error);
+                  return;
+                }
+              }
+            }
+
+            function makeLocator(desc) {
+              const locator = {
+                async fill() {},
+                async inputValue() {
+                  if (desc === 'label:테마') return currentThemeValue;
+                  return '';
+                },
+                async getAttribute(name) {
+                  if (desc === 'locator:html' && name === 'data-theme') return currentThemeAttr;
+                  return null;
+                },
+                async selectOption(value) {
+                  if (desc === 'label:테마') {
+                    const url = 'https://ggyaal.com/api/v1/me/profile';
+                    if (scenario === 'theme-patch-timeout') {
+                      failWaiter('PATCH', url, poisonedError('TimeoutError'));
+                      return;
+                    }
+                    if (scenario === 'theme-patch-500') {
+                      emitResponse('PATCH', url, 500, { detail: \`\${rawError} \${email} \${token}\` });
+                      return;
+                    }
+                    if (scenario === 'theme-patch-invalid-json') {
+                      emitResponse('PATCH', url, 200, null, true);
+                      return;
+                    }
+                    if (scenario === 'theme-patch-mismatch') {
+                      emitResponse('PATCH', url, 200, { preferences: { appearanceMode: 'SYSTEM' } });
+                      return;
+                    }
+                    currentThemeValue = value;
+                    currentThemeAttr = String(value).toLowerCase();
+                    emitResponse('PATCH', url, 200, { preferences: { appearanceMode: value } });
+                  }
+                },
+                async click() {
+                  if (scenario === 'login-fail' && desc === 'locator:button[type=submit]') {
+                    currentUrl = \`https://auth.ggyaal.com\${urlPath}?email=\${email}#\${fragment}\`;
+                    throw poisonedError('Error');
+                  }
+                  if (desc === 'locator:button[type=submit]' && contextId === 3) {
+                    const url = 'https://ggyaal.com/api/v1/me/profile';
+                    if (scenario === 'theme-get-timeout') {
+                      failWaiter('GET', url, poisonedError('TimeoutError'));
+                      return;
+                    }
+                    if (scenario === 'theme-get-500') {
+                      emitResponse('GET', url, 500, { detail: \`\${rawError} \${email} \${token}\` });
+                      return;
+                    }
+                    if (scenario === 'theme-get-invalid-json') {
+                      emitResponse('GET', url, 200, null, true);
+                      return;
+                    }
+                    if (scenario === 'theme-get-mismatch') {
+                      emitResponse('GET', url, 200, { preferences: { locale: 'ko-KR' } });
+                      return;
+                    }
+                    currentThemeAttr = 'dark';
+                    emitResponse('GET', url, 200, {
+                      preferences: { locale: 'ko-KR', appearanceMode: 'DARK' },
+                    });
+                  }
+                },
+                async waitFor() {
+                  if (scenario === 'register-timeout' && desc === 'heading:메일함을 확인해 주세요') {
+                    currentUrl = \`https://ggyaal.com\${urlPath}?email=\${email}&token=\${token}#\${fragment}\`;
+                    throw poisonedError('TimeoutError');
+                  }
+                  if (
+                    (scenario === 'register-error' || scenario === 'register-and-close-fail') &&
+                    desc === 'heading:메일함을 확인해 주세요'
+                  ) {
+                    currentUrl = \`https://ggyaal.com\${urlPath}?email=\${email}&token=\${token}#\${fragment}\`;
+                    throw poisonedError('Error');
+                  }
+                  if (scenario === 'verify-timeout' && desc === 'button:이메일 인증하기') {
+                    throw poisonedError('TimeoutError');
+                  }
+                  if (scenario === 'profile-timeout' && desc === 'text:프로필을 저장했습니다.') {
+                    currentUrl = \`https://ggyaal.com/me\${urlPath}?email=\${email}\`;
+                    throw poisonedError('TimeoutError');
+                  }
+                  if (
+                    scenario === 'theme-restore-attr-timeout' &&
+                    contextId === 3 &&
+                    desc === 'locator:html[data-theme="dark"]'
+                  ) {
+                    currentUrl = \`https://ggyaal.com/\${urlPath}?email=\${email}\`;
+                    throw poisonedError('TimeoutError');
+                  }
+                },
+                async isVisible() {
+                  return true;
+                },
+                async innerText() {
+                  return \`\${bodyMarker} email=\${email} token=\${token} password=\${password}\`;
+                },
+                or() {
+                  return locator;
+                },
+                first() {
+                  return locator;
+                },
+                getByRole(role, opts = {}) {
+                  return makeLocator(\`\${role}:\${opts.name || ''}\`);
+                },
+                getByLabel(label) {
+                  return makeLocator(\`label:\${label}\`);
+                },
+              };
+              return locator;
+            }
+
             return {
               context() {
                 return context;
               },
               url() {
                 return currentUrl;
+              },
+              async addInitScript() {},
+              waitForResponse(predicate) {
+                return new Promise((resolve, reject) => {
+                  waiters.push({ predicate, resolve, reject });
+                });
               },
               async goto(url) {
                 if (url.startsWith('https://ggyaal.com/verify?token=')) {
@@ -210,7 +329,10 @@ export const chromium = {
                 currentUrl = url;
               },
               async reload() {},
-              async evaluate() {
+              async evaluate(fn) {
+                if (String(fn).includes('__initialLocalStorageLength')) {
+                  return scenario === 'theme-fresh-storage-not-empty' ? 1 : 0;
+                }
                 return { authenticated: scenario === 'logout-still-auth' };
               },
               getByLabel(label) {
@@ -372,6 +494,66 @@ export const chromium = {
   assertFailureCase({ name: 'login failure', scenario: 'login-fail' }, 'login', 'STEP_FAILED');
   assertFailureCase({ name: 'profile timeout', scenario: 'profile-timeout' }, 'profile', 'TIMEOUT');
   assertFailureCase(
+    { name: 'theme unexpected default', scenario: 'theme-bad-default' },
+    'theme-save',
+    'THEME_UNEXPECTED_DEFAULT',
+  );
+  assertFailureCase(
+    { name: 'theme patch http 500', scenario: 'theme-patch-500' },
+    'theme-save',
+    'THEME_PATCH_FAILED',
+  );
+  assertFailureCase(
+    { name: 'theme patch invalid json', scenario: 'theme-patch-invalid-json' },
+    'theme-save',
+    'THEME_PATCH_INVALID_RESPONSE',
+  );
+  assertFailureCase(
+    { name: 'theme patch mismatch', scenario: 'theme-patch-mismatch' },
+    'theme-save',
+    'THEME_PATCH_MISMATCH',
+  );
+  assertFailureCase(
+    { name: 'theme patch timeout', scenario: 'theme-patch-timeout' },
+    'theme-save',
+    'TIMEOUT',
+  );
+  assertFailureCase(
+    { name: 'theme restore fresh context not empty', scenario: 'theme-fresh-context-not-empty' },
+    'theme-restore',
+    'FRESH_CONTEXT_NOT_EMPTY',
+  );
+  assertFailureCase(
+    { name: 'theme restore fresh storage not empty', scenario: 'theme-fresh-storage-not-empty' },
+    'theme-restore',
+    'FRESH_STORAGE_NOT_EMPTY',
+  );
+  assertFailureCase(
+    { name: 'theme restore get http 500', scenario: 'theme-get-500' },
+    'theme-restore',
+    'THEME_GET_FAILED',
+  );
+  assertFailureCase(
+    { name: 'theme restore get invalid json', scenario: 'theme-get-invalid-json' },
+    'theme-restore',
+    'THEME_GET_INVALID_RESPONSE',
+  );
+  assertFailureCase(
+    { name: 'theme restore get mismatch', scenario: 'theme-get-mismatch' },
+    'theme-restore',
+    'THEME_GET_MISMATCH',
+  );
+  assertFailureCase(
+    { name: 'theme restore get timeout', scenario: 'theme-get-timeout' },
+    'theme-restore',
+    'TIMEOUT',
+  );
+  assertFailureCase(
+    { name: 'theme restore data-theme timeout', scenario: 'theme-restore-attr-timeout' },
+    'theme-restore',
+    'TIMEOUT',
+  );
+  assertFailureCase(
     { name: 'logout still authenticated', scenario: 'logout-still-auth' },
     'logout',
     'SESSION_STILL_AUTHENTICATED',
@@ -428,11 +610,13 @@ export const chromium = {
     'verified',
     'logged in',
     'profile edited',
+    'theme saved',
+    'theme restored in fresh session',
     'logged out',
   ]);
   assert.equal(readFileSync(happy.tokenFile, 'utf8'), `${SYNTHETIC_TOKEN}\n`);
 
-  console.log('Launch signup browser failure-path regression checks passed (22 cases)');
+  console.log('Launch signup browser failure-path regression checks passed (34 cases)');
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
