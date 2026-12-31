@@ -52,6 +52,8 @@ class GenerationTests(unittest.TestCase):
         ]
         code, body = request(service(root, fal, r2(), 600, 6))
         self.assertEqual(code, 200)
+        self.assertNotIn("X-Fal-Object-Lifecycle-Preference",
+                         fal.http.request.call_args_list[0].kwargs["headers"])
         sent = fal.http.request.call_args_list[0].kwargs["json"]
         for name, value in GENERATION.items():
             self.assertIs(type(sent[name]), type(value))

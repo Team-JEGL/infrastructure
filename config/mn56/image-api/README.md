@@ -396,9 +396,19 @@ unit_usd, estimated_usd, reserved_cents를 남긴다.
 - 요청 이력의 JSON 입출력은 기본 90일이다. 편집은 `X-Fal-Store-IO: 0`으로 이력 본문 저장을 끄고
   `X-Fal-No-Retry: 1`로 큐 자동 재시도를 막는다. 원화는 JSON 안의 데이터 URI로 전달하며 별도 CDN 업로드를 하지 않는다.
   처리 중 임시 사본의 수명, 모델 측 로그 보관 기간 및 즉시 완전 삭제 여부는 미확인이다.
-- CDN에 업로드한 입력과 생성된 결과 파일은 별도 정책을 따른다. 만료 시 영구 삭제된다.
-  현재 `X-Fal-Object-Lifecycle-Preference`를 지정하지 않아 계정 설정을 따른다. 일률적인 기본 일수와 해당 계정의 실제 기간은 미확인이다.
+- 2026-12-31 [fal 큐 경로 제출 명세](https://fal.ai/docs/api-reference/inference-api/queue/submit-path.md)와
+  [보관 정책의 큐 예시](https://fal.ai/docs/documentation/model-apis/media-expiration.md)를 확인했다.
+  참조 편집 큐 POST에만 `X-Fal-Object-Lifecycle-Preference: {"expiration_duration_seconds":3600}`을 보내
+  생성 파일의 보관 기간을 1시간으로 요청한다. 문장 생성에는 보내지 않는다.
+  실제 만료 시각과 삭제 이행, 입력 원화 임시 사본과 모델 로그의 보관 기간은 미확인이다.
   활성화 전 운영자가 계정의 보관 기간과 삭제 권한, 모델의 처리 범위를 확인하고 동의를 받아야 한다.
+- 같은 키와 본문으로 완료까지 조회한다. 조회가 멈추면 fal 결과 수집도 멈춘다.
+  PNG 검증과 표시 후 로컬 원장에 저장한 다음 R2로 복사한다. storage_pending부터는 로컬 사본으로 복구한다.
+  서비스는 5분마다 이 버전에서 큐 등록 후 30분이 지난 미수집 참조 작업 수만
+  `warning reference_uncollected`로 기록한다. 경고 시 기존 키로 즉시 조회한다.
+  큐 대기 시간과 파일 보관 시간은 다르다. 결과 CDN의 404·410은 만료 등으로 파일을 가져올 수 없는
+  최종 오류 HTTP 410 (`reference_output_gone`)으로 기록한다. 다른 전송 오류는 만료로 단정하지 않는다.
+  예약액은 유지되며 기존 키로 다시 생성하지 않는다. 청구 확인 전 새 키로 재제출하지 않는다.
 - 작업 완료 후 운영자는 `DELETE https://api.fal.ai/v1/models/requests/{request_id}/payloads`로 요청 본문과 연결된 출력 CDN 파일을 삭제하고 결과를 확인한다.
   입력 CDN 파일은 제외된다. 본문 저장을 끈 경우에도 출력 연결이 유지되는지는 미확인이다.
   개별 소유 파일은 [CDN 삭제 안내](https://fal.ai/docs/documentation/model-apis/fal-cdn)에 따라

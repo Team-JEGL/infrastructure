@@ -22,6 +22,7 @@ REQUIRED = (
     "test_references.ReferenceTests.test_loopback",
     "test_references.ReferenceTests.test_blocked",
     "test_references.ReferenceTests.test_edit",
+    "test_references.ReferenceTests.test_uncollected_reference",
     "test_references.ReferenceTests.test_invalid_inputs",
     "test_references.ReferenceTests.test_file",
     "test_references.ReferenceTests.test_limits",

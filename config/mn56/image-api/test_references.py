@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unittest
 import zlib
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -199,6 +199,10 @@ class ReferenceTests(unittest.TestCase):
         self.assertFalse(post.kwargs["retries"])
         self.assertEqual(post.kwargs["headers"]["X-Fal-No-Retry"], "1")
         self.assertEqual(post.kwargs["headers"]["X-Fal-Store-IO"], "0")
+        header = "X-Fal-Object-Lifecycle-Preference"
+        self.assertEqual(post.kwargs["headers"][header], '{"expiration_duration_seconds":3600}')
+        for call in self.http.call_args_list[2:]:
+            self.assertNotIn(header, call.kwargs["headers"])
         sent = post.kwargs["json"]
         self.assertEqual(base64.b64decode(sent["image_urls"][0].split(",")[1]), square())
         self.assertEqual([x["scale"] for x in sent["loras"]], [1, 0.3])
@@ -211,6 +215,30 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(request(self.app)[0], 409)
         self.assertEqual(request(self.app, key="next")[0], 403)
         self.assertEqual(self.http.call_count, 5)
+
+    def test_uncollected_reference(self):
+        self.http.side_effect = [
+            price(), response(json.dumps(ticket("edit")).encode(), 202),
+            response(b'{"status":"IN_QUEUE"}'),
+            response(b'{"status":"COMPLETED"}'),
+            response(b'{"images":[{"url":"https://v3.fal.media/o"}],"has_nsfw_concepts":[false]}'),
+            response(b"", 404),
+        ]
+        self.assertEqual(request(self.app, reference_id="sample")[0], 202)
+        with redirect_stdout(io.StringIO()) as log:
+            self.app.warn_uncollected()
+            with closing(self.app.connect()) as db:
+                db.execute("UPDATE jobs SET reference_queued_at=reference_queued_at-1801")
+            self.app.warn_uncollected()
+            self.assertEqual(log.getvalue(), "warning reference_uncollected 1\n")
+        for _ in range(2):
+            code, body = request(self.app, reference_id="sample")
+            self.assertEqual((code, body["state"]), (410, "reference_output_gone"))
+        self.assertEqual(request(self.app, key="next")[0], 403)
+        self.assertEqual(self.http.call_count, 6)
+        with redirect_stdout(io.StringIO()) as log:
+            self.app.warn_uncollected()
+            self.assertEqual(log.getvalue(), "")
 
     def test_invalid_inputs(self):
         for value in ("missing", "../sample", "https://example.invalid", None, {}):
