@@ -1,3 +1,4 @@
+import runpy
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +22,26 @@ class StartupTests(unittest.TestCase):
                 Path(__file__).with_name("blocklist.example.json").resolve()
             ),
         }
+
+    def test_reference_monitor_startup(self):
+        with (
+            patch.dict("os.environ", self.env, clear=True),
+            patch("logging.disable"),
+            patch("waitress.serve") as serve,
+            patch("threading.Thread") as thread,
+        ):
+            runpy.run_module("service", run_name="__main__")
+        app = serve.call_args.args[0]
+        thread.assert_called_once_with(target=app.monitor_references, daemon=True)
+        thread.return_value.start.assert_called_once_with()
+        with (
+            patch.object(app, "warn_uncollected") as check,
+            patch("time.sleep", side_effect=[None, StopIteration]) as sleep,
+            self.assertRaises(StopIteration),
+        ):
+            thread.call_args.kwargs["target"]()
+        self.assertEqual(check.call_count, 2)
+        self.assertEqual([c.args for c in sleep.call_args_list], [(300,), (300,)])
 
     def test_restart_without_check_files(self):
         unit = Path(__file__).with_name("mn56-image.service").read_text()

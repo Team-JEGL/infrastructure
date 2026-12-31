@@ -183,6 +183,7 @@ curl -sS -X POST http://127.0.0.1:8787/v1/images \
 | `409` | `{"error":"key_conflict"}` | 같은 호출자·`Idempotency-Key`에 다른 요청 본문 전송 | 새 작업이면 새 키 발급, 재조회면 원래 본문 사용 |
 | `409` | `{"id":"...","state":"submission_unknown"}` | 예산 예약 후 fal 제출·큐 URL 저장 전 장애 | **자동 재제출·새 키 우회 금지.** 운영자가 fal 이력·청구 대조 후 처리 |
 | `413` | `text/plain` 본문(JSON 아님) | 요청 본문 16384B 이상 — 앱에 도달하기 전에 waitress가 거부 | 프롬프트/텍스트를 줄여 재전송 |
+| `410` | `{"id":"...","state":"reference_output_gone"}` | 참조 큐 등록 1시간 경과 후 결과 CDN이 403·404·410 반환 | 조회·재제출 중단, 예약 유지 및 청구 대조 |
 | `422` | `{"id":"...","state":"failed"}` | fal 생성 실패(종결 상태, 예약 유지) | 재폴링·재제출 중단 |
 | `422` | `{"id":"...","state":"unsafe"}` | fal 안전 검사 미통과(`has_nsfw_concepts != [false]`, 미저장, 예약 유지) | 재폴링·재제출 중단, 프롬프트 검토 |
 | `429` | `{"error":"daily_limit"}` | 한국 시간(KST) 기준 호출자별(`IMAGE_DAILY_PER_CALLER`) 또는 전체(`IMAGE_DAILY_TOTAL`) 일일 한도 도달 | 다음 KST 날짜까지 대기 (동일 키 재조회·URL 재발급은 가능) |
@@ -406,7 +407,9 @@ unit_usd, estimated_usd, reserved_cents를 남긴다.
   PNG 검증과 표시 후 로컬 원장에 저장한 다음 R2로 복사한다. storage_pending부터는 로컬 사본으로 복구한다.
   서비스는 5분마다 이 버전에서 큐 등록 후 30분이 지난 미수집 참조 작업 수만
   `warning reference_uncollected`로 기록한다. 경고 시 기존 키로 즉시 조회한다.
-  큐 대기 시간과 파일 보관 시간은 다르다. 결과 CDN의 404·410은 만료 등으로 파일을 가져올 수 없는
+  큐 대기 시간과 파일 보관 시간은 다르다. 결과 CDN의 403·404·410은 큐 등록 후 1시간 미만이거나
+  등록 시각이 없으면 503 queued로 응답한다. 같은 키로 다시 조회하고 403이면 권한도 확인한다.
+  등록 후 1시간 이상 경과한 뒤 같은 오류를 받으면 실제 삭제 여부와 관계없이
   최종 오류 HTTP 410 (`reference_output_gone`)으로 기록한다. 다른 전송 오류는 만료로 단정하지 않는다.
   예약액은 유지되며 기존 키로 다시 생성하지 않는다. 청구 확인 전 새 키로 재제출하지 않는다.
 - 작업 완료 후 운영자는 `DELETE https://api.fal.ai/v1/models/requests/{request_id}/payloads`로 요청 본문과 연결된 출력 CDN 파일을 삭제하고 결과를 확인한다.
@@ -446,7 +449,10 @@ unit_usd, estimated_usd, reserved_cents를 남긴다.
    sudo sha256sum "$file"
    ```
 
-3. IMAGE_REFERENCES를 먼저 준비한다. IMAGE_REFERENCE_ENABLED=true인데 등록표가 없으면 문장 생성을 포함한 서비스 전체가 기동하지 않는다.
+3. 활성화 전에 같은 키와 본문으로 R2 저장 완료까지 조회할 호출자를 확보한다.
+   서비스는 자동 수집하지 않는다. 제출 시간 초과로 큐 등록을 확인하지 못한 작업은 미수집 경고에서
+   빠지므로 운영자가 fal 이력과 청구를 수동 대조한다.
+   IMAGE_REFERENCES를 먼저 준비한다. IMAGE_REFERENCE_ENABLED=true인데 등록표가 없으면 문장 생성을 포함한 서비스 전체가 기동하지 않는다.
    설정 검증 후 기능을 켜고 재시작한다. 미등록 ID의 400을 먼저 확인한다.
    hand-edit와 같이 검증한 바이트만 PNG 데이터 URI로 fal에 보내며 LoRA는 단기 서명한다.
    [큐 옵션](https://docs.fal.ai/model-apis/model-endpoints/queue)으로 입력·출력 본문 저장과

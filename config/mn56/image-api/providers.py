@@ -149,7 +149,7 @@ def queue_ticket(data):
     return {"request_id": rid, "status_url": status, "response_url": response}
 
 
-class OutputGone(ValueError):
+class OutputUnavailable(ValueError):
     pass
 
 
@@ -225,8 +225,8 @@ class Fal:
             timeout=urllib3.Timeout(connect=5, read=25),
         )
         with response:
-            if media and response.status in (404, 410):
-                raise OutputGone
+            if media and response.status in (403, 404, 410):
+                raise OutputUnavailable
             limit = (16 if media else 1) * 1024**2
             data = response.read(limit + 1, decode_content=False)
             if response.status not in (200, 201, 202) or len(data) > limit:

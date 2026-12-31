@@ -23,6 +23,8 @@ REQUIRED = (
     "test_references.ReferenceTests.test_blocked",
     "test_references.ReferenceTests.test_edit",
     "test_references.ReferenceTests.test_uncollected_reference",
+    "test_references.ReferenceTests.test_transient_reference_errors",
+    "test_startup.StartupTests.test_reference_monitor_startup",
     "test_references.ReferenceTests.test_invalid_inputs",
     "test_references.ReferenceTests.test_file",
     "test_references.ReferenceTests.test_limits",
@@ -180,8 +182,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 109 or len(set(REQUIRED)) != 109:
-        raise SystemExit("Expected 109 distinct baseline test IDs")
+    if len(REQUIRED) != 111 or len(set(REQUIRED)) != 111:
+        raise SystemExit("Expected 111 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import images
 import references
-from providers import LORA_TTL, R2, TTL, Fal, GenerationFailed, OutputGone, UnsafeContent
+from providers import LORA_TTL, R2, TTL, Fal, GenerationFailed, OutputUnavailable, UnsafeContent
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 
@@ -199,7 +199,7 @@ class Service:
                 db.execute(
                     "UPDATE jobs SET state='queued',fal_id=?,fal_queue=?,"
                     "reference_queued_at=? WHERE id=?",
-                    (rid, json.dumps(ticket), int(time.time()) if plan.reference else None, job),
+                    (rid, json.dumps(ticket), time.time() if plan.reference else None, job),
                 )
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
             state, image = row["state"], row["image"]
@@ -209,8 +209,9 @@ class Service:
                     # A row without stored queue URLs is never polled by guesswork.
                     queued = json.loads(row["fal_queue"] or "null")
                     image = self.fal.result(queued)
-                except OutputGone:
-                    if not meta.get("reference_id"):
+                except OutputUnavailable:
+                    queued_at = row["reference_queued_at"]
+                    if queued_at is None or time.time() - queued_at < 3600:
                         raise
                     state = "reference_output_gone"
                     db.execute("UPDATE jobs SET state=? WHERE id=?", (state, job))

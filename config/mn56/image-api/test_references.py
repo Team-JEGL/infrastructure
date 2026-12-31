@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unittest
 import zlib
-from contextlib import closing, redirect_stdout
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -216,29 +216,52 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(request(self.app, key="next")[0], 403)
         self.assertEqual(self.http.call_count, 5)
 
-    def test_uncollected_reference(self):
-        self.http.side_effect = [
-            price(), response(json.dumps(ticket("edit")).encode(), 202),
-            response(b'{"status":"IN_QUEUE"}'),
+    @staticmethod
+    def completed_output(status):
+        return [
             response(b'{"status":"COMPLETED"}'),
             response(b'{"images":[{"url":"https://v3.fal.media/o"}],"has_nsfw_concepts":[false]}'),
-            response(b"", 404),
+            response(PNG if status == 200 else b"", status),
         ]
-        self.assertEqual(request(self.app, reference_id="sample")[0], 202)
-        with redirect_stdout(io.StringIO()) as log:
-            self.app.warn_uncollected()
-            with closing(self.app.connect()) as db:
-                db.execute("UPDATE jobs SET reference_queued_at=reference_queued_at-1801")
-            self.app.warn_uncollected()
-            self.assertEqual(log.getvalue(), "warning reference_uncollected 1\n")
-        for _ in range(2):
-            code, body = request(self.app, reference_id="sample")
-            self.assertEqual((code, body["state"]), (410, "reference_output_gone"))
+
+    def test_transient_reference_errors(self):
+        self.http.side_effect = [
+            price(), response(json.dumps(ticket("edit")).encode(), 202),
+            *self.completed_output(403), *self.completed_output(410),
+            *self.completed_output(404), *self.completed_output(200),
+        ]
+        with patch("service.time.time", return_value=10000) as clock:
+            for elapsed in (0, 1801, 3599):
+                clock.return_value = 10000 + elapsed
+                code, body = request(self.app, reference_id="sample")
+                self.assertEqual((code, body["state"]), (503, "queued"))
+            self.assertEqual(request(self.app, reference_id="sample")[0], 200)
+        self.assertEqual(sum(c.args[0] == "POST" for c in self.http.call_args_list), 1)
+
+    def test_uncollected_reference(self):
+        self.app.budget = 63
+        for status in (403, 404, 410):
+            key = str(status)
+            self.http.side_effect = [
+                price(), response(json.dumps(ticket(key)).encode(), 202),
+                response(b'{"status":"IN_QUEUE"}'), *self.completed_output(status),
+            ]
+            with patch("service.time.time", return_value=10000) as clock:
+                self.assertEqual(request(self.app, key=key, reference_id="sample")[0], 202)
+                with redirect_stdout(io.StringIO()) as log:
+                    self.app.warn_uncollected()
+                    clock.return_value += 1801
+                    self.app.warn_uncollected()
+                    self.assertEqual(log.getvalue(), "warning reference_uncollected 1\n")
+                clock.return_value = 13600
+                for _ in range(2):
+                    code, body = request(self.app, key=key, reference_id="sample")
+                    self.assertEqual((code, body["state"]), (410, "reference_output_gone"))
+                with redirect_stdout(io.StringIO()) as log:
+                    self.app.warn_uncollected()
+                    self.assertEqual(log.getvalue(), "")
         self.assertEqual(request(self.app, key="next")[0], 403)
-        self.assertEqual(self.http.call_count, 6)
-        with redirect_stdout(io.StringIO()) as log:
-            self.app.warn_uncollected()
-            self.assertEqual(log.getvalue(), "")
+        self.assertEqual(self.http.call_count, 18)
 
     def test_invalid_inputs(self):
         for value in ("missing", "../sample", "https://example.invalid", None, {}):
