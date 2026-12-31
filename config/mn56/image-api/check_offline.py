@@ -180,8 +180,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 108 or len(set(REQUIRED)) != 108:
-        raise SystemExit("Expected 108 distinct baseline test IDs")
+    if len(REQUIRED) != 109 or len(set(REQUIRED)) != 109:
+        raise SystemExit("Expected 109 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)
