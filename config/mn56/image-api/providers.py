@@ -149,6 +149,10 @@ def queue_ticket(data):
     return {"request_id": rid, "status_url": status, "response_url": response}
 
 
+class OutputUnavailable(ValueError):
+    pass
+
+
 class GenerationFailed(Exception):
     """The queue reported a terminal generation error."""
 
@@ -205,7 +209,11 @@ class Fal:
     def read(self, url, payload=None, media=False):
         headers = {} if media else {"Authorization": "Key " + self.key}
         if payload and url == QUEUE + MODEL + "/edit":
-            headers.update({"X-Fal-No-Retry": "1", "X-Fal-Store-IO": "0"})
+            headers.update({
+                "X-Fal-No-Retry": "1",
+                "X-Fal-Store-IO": "0",
+                "X-Fal-Object-Lifecycle-Preference": '{"expiration_duration_seconds":3600}',
+            })
         response = self.http.request(
             "POST" if payload else "GET",
             url,
@@ -217,6 +225,8 @@ class Fal:
             timeout=urllib3.Timeout(connect=5, read=25),
         )
         with response:
+            if media and response.status in (403, 404, 410):
+                raise OutputUnavailable
             limit = (16 if media else 1) * 1024**2
             data = response.read(limit + 1, decode_content=False)
             if response.status not in (200, 201, 202) or len(data) > limit:

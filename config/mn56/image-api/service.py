@@ -5,6 +5,8 @@ import logging
 import os
 import re
 import sqlite3
+import threading
+import time
 import uuid
 from contextlib import closing
 from dataclasses import replace
@@ -13,7 +15,7 @@ from pathlib import Path
 
 import images
 import references
-from providers import LORA_TTL, R2, TTL, Fal, GenerationFailed, UnsafeContent
+from providers import LORA_TTL, R2, TTL, Fal, GenerationFailed, OutputUnavailable, UnsafeContent
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 
@@ -48,7 +50,7 @@ class Service:
                 state TEXT, fal_id TEXT UNIQUE, image BLOB,
                 PRIMARY KEY(caller, idem))""")
             columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
-            for column in ("day TEXT", "meta TEXT", "fal_queue TEXT"):
+            for column in ("day TEXT", "meta TEXT", "fal_queue TEXT", "reference_queued_at INTEGER"):
                 if column.split()[0] not in columns:
                     db.execute("ALTER TABLE jobs ADD COLUMN " + column)
 
@@ -57,6 +59,23 @@ class Service:
         db.execute("PRAGMA synchronous=EXTRA")
         db.row_factory = sqlite3.Row
         return db
+
+    def warn_uncollected(self):
+        with closing(self.connect()) as db:
+            count = db.execute(
+                "SELECT count(*) FROM jobs WHERE state='queued' AND reference_queued_at < ?",
+                (int(time.time()) - 1800,),
+            ).fetchone()[0]
+        if count:
+            print("warning reference_uncollected", count, flush=True)
+
+    def monitor_references(self):
+        while True:
+            try:
+                self.warn_uncollected()
+            except sqlite3.Error:
+                print("warning reference_check_failed", flush=True)
+            time.sleep(300)
 
     def generate(self, caller, key, request):
         """Shared by every entry point (HTTP now, MCP later)."""
@@ -178,8 +197,9 @@ class Service:
                 if not IDENT.fullmatch(rid) or rid in (".", ".."):
                     raise ValueError
                 db.execute(
-                    "UPDATE jobs SET state='queued',fal_id=?,fal_queue=? WHERE id=?",
-                    (rid, json.dumps(ticket), job),
+                    "UPDATE jobs SET state='queued',fal_id=?,fal_queue=?,"
+                    "reference_queued_at=? WHERE id=?",
+                    (rid, json.dumps(ticket), time.time() if plan.reference else None, job),
                 )
             row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
             state, image = row["state"], row["image"]
@@ -189,12 +209,20 @@ class Service:
                     # A row without stored queue URLs is never polled by guesswork.
                     queued = json.loads(row["fal_queue"] or "null")
                     image = self.fal.result(queued)
+                except OutputUnavailable:
+                    queued_at = row["reference_queued_at"]
+                    if queued_at is None or time.time() - queued_at < 3600:
+                        raise
+                    state = "reference_output_gone"
+                    db.execute("UPDATE jobs SET state=? WHERE id=?", (state, job))
                 except GenerationFailed:
                     db.execute("UPDATE jobs SET state='failed' WHERE id=?", (job,))
                     state = "failed"
                 except UnsafeContent:
                     db.execute("UPDATE jobs SET state='unsafe' WHERE id=?", (job,))
                     state = "unsafe"
+            if state == "reference_output_gone":
+                return 410, {"id": job, "state": state}
             if state in ("failed", "unsafe"):
                 return 422, {"id": job, "state": state}
             if state == "queued":
@@ -313,6 +341,7 @@ if __name__ == "__main__":
 
     logging.disable(logging.CRITICAL)
     app = build_app(os.environ)
+    threading.Thread(target=app.monitor_references, daemon=True).start()
     serve(
         app,
         host="127.0.0.1",
