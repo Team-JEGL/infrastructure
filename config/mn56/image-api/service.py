@@ -15,9 +15,22 @@ from pathlib import Path
 
 import images
 import references
-from providers import LORA_TTL, R2, TTL, Fal, GenerationFailed, OutputUnavailable, UnsafeContent
+from providers import (
+    LORA_TTL,
+    R2,
+    TTL,
+    DownloadFailed,
+    Fal,
+    GenerationFailed,
+    OutputUnavailable,
+    UnsafeContent,
+)
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
+
+
+def reference_expired(queued_at, now):
+    return queued_at is not None and now - queued_at >= 3600
 
 
 class Service:
@@ -109,7 +122,9 @@ class Service:
             ).fetchone():
                 if ref not in self.registry:
                     return 400, {"error": "unknown_reference"}
-                if not self.fal.ready() or not policy.ready():
+                if not self.fal.edit_key:
+                    return 503, {"error": "edit_key_unavailable"}
+                if not self.fal.ready(edit=True) or not policy.ready():
                     return 503, {"error": "model_unavailable"}
                 if list(policy.default_loras().values()) != [1.0, 0.3]:
                     return 503, {"error": "blend_unavailable"}
@@ -133,7 +148,8 @@ class Service:
                     return 409, {"error": "key_conflict"}
                 job = row["id"]
             else:
-                if not self.fal.ready() or not policy.ready():
+                ready = self.fal.ready(edit=True) if ref else self.fal.ready()
+                if not ready or not policy.ready():
                     return 503, {"error": "model_unavailable"}
                 try:
                     plan = policy.plan(request)
@@ -205,13 +221,22 @@ class Service:
             state, image = row["state"], row["image"]
             meta = json.loads(row["meta"] or "{}")
             if state == "queued":
+                # The ledger, not the current flag or registry, decides which key
+                # polls a job, so this also holds after a restart.
+                edit = "reference_id" in meta or row["reference_queued_at"] is not None
+                if edit and not self.fal.edit_key:
+                    return 503, {"id": job, "state": state, "error": "edit_key_unavailable"}
                 try:
                     # A row without stored queue URLs is never polled by guesswork.
                     queued = json.loads(row["fal_queue"] or "null")
-                    image = self.fal.result(queued)
-                except OutputUnavailable:
+                    image = self.fal.result(queued, edit=True) if edit else self.fal.result(queued)
+                except DownloadFailed as exc:
+                    print("download_failed", job, exc.status, flush=True)
                     queued_at = row["reference_queued_at"]
-                    if queued_at is None or time.time() - queued_at < 3600:
+                    if (
+                        not isinstance(exc, OutputUnavailable)
+                        or not reference_expired(queued_at, time.time())
+                    ):
                         raise
                     state = "reference_output_gone"
                     db.execute("UPDATE jobs SET state=? WHERE id=?", (state, job))

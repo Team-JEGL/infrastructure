@@ -149,7 +149,19 @@ def queue_ticket(data):
     return {"request_id": rid, "status_url": status, "response_url": response}
 
 
-class OutputUnavailable(ValueError):
+class StatusError(ValueError):
+    """A refused fal response. Only the HTTP status, never a URL or body."""
+
+    def __init__(self, status):
+        super().__init__(status)
+        self.status = status
+
+
+class DownloadFailed(StatusError):
+    """The result file itself, not the queue, was refused."""
+
+
+class OutputUnavailable(DownloadFailed):
     pass
 
 
@@ -180,13 +192,16 @@ class Fal:
         self.loras = env.get("IMAGE_LORAS", "")
         # signer(key) -> presigned R2 GET URL. Never stored, logged or returned.
         self.signer = signer
+        # Text generation uses FAL_KEY and reference edits FAL_EDIT_KEY. Neither
+        # ever stands in for the other.
         self.key = env.get("FAL_KEY")
+        self.edit_key = env.get("FAL_EDIT_KEY", "").strip()
         self.http = urllib3.PoolManager()
 
-    def ready(self):
+    def ready(self, edit=False):
         # D64: inference runs only inside fal. Exactly one LoRA source is allowed:
         # a fal.media URL, or an R2 key handed to fal as a short presigned URL.
-        if self.model != MODEL or not self.key:
+        if self.model != MODEL or not (self.edit_key if edit else self.key):
             return False
         if self.loras:
             # A blend: R2 keys only, each signed per submit like IMAGE_LORA_R2_KEY.
@@ -206,8 +221,13 @@ class Fal:
             and LORA_KEY.fullmatch(self.lora_key)
         )
 
-    def read(self, url, payload=None, media=False):
-        headers = {} if media else {"Authorization": "Key " + self.key}
+    def read(self, url, payload=None, media=False, edit=False):
+        headers = {}
+        if not media:
+            key = self.edit_key if edit else self.key
+            if not key:
+                raise ValueError
+            headers["Authorization"] = "Key " + key
         if payload and url == QUEUE + MODEL + "/edit":
             headers.update({
                 "X-Fal-No-Retry": "1",
@@ -226,16 +246,19 @@ class Fal:
         )
         with response:
             if media and response.status in (403, 404, 410):
-                raise OutputUnavailable
+                raise OutputUnavailable(response.status)
+            if media and response.status != 200:
+                raise DownloadFailed(response.status)
             limit = (16 if media else 1) * 1024**2
             data = response.read(limit + 1, decode_content=False)
             if response.status not in (200, 201, 202) or len(data) > limit:
-                raise ValueError
+                raise (DownloadFailed if media else StatusError)(response.status)
             return data if media else json.loads(data)
 
     def submit(self, plan):
+        edit = plan.reference is not None
         if (
-            not self.ready()
+            not self.ready(edit)
             or type(plan.seed) is not int
             or not isinstance(plan.image_size, str)
             or plan.image_size not in SIZES
@@ -245,7 +268,7 @@ class Fal:
         # Same inline PNG transport as hand-edit. Never persist input bytes.
         extra = {}
         endpoint = self.model
-        if plan.reference is not None:
+        if edit:
             endpoint = MODEL + "/edit"
             extra["image_urls"] = [
                 "data:image/png;base64," + base64.b64encode(plan.reference).decode()
@@ -263,6 +286,7 @@ class Fal:
                 **plan.params,
                 **extra,
             },
+            edit=edit,
         ))
 
     def lora_list(self, selection=None):
@@ -273,17 +297,17 @@ class Fal:
         return [{"path": self.weights or self.signer(sources[index][2]), "scale": scale}
                 for index, scale in selection]
 
-    def result(self, ticket):
+    def result(self, ticket, edit=False):
         # Only URLs fal returned for this request, re-checked after the DB round trip.
         ticket = queue_ticket(ticket)
-        state = self.read(ticket["status_url"])
+        state = self.read(ticket["status_url"], edit=edit)
         if state["status"] in ("IN_QUEUE", "IN_PROGRESS"):
             return None
         if state["status"] == "FAILED" or state.get("error") or state.get("error_type"):
             raise GenerationFailed
         if state["status"] != "COMPLETED":
             raise ValueError
-        output = self.read(ticket["response_url"])
+        output = self.read(ticket["response_url"], edit=edit)
         if output.get("has_nsfw_concepts") != [False]:
             raise UnsafeContent
         media = output["images"][0]["url"]

@@ -102,6 +102,18 @@ REQUIRED = (
     "test_trial.TrialTests.test_uncertain",
     "test_trial.TrialTests.test_unsigned_message",
     "test_trial.TrialTests.test_unsigned_status",
+    "test_references.ReferenceTests.test_keys_never_mixed",
+    "test_references.ReferenceTests.test_missing_edit_key",
+    "test_references.ReferenceTests.test_missing_text_key",
+    "test_references.ReferenceTests.test_restart_keeps_edit_key",
+    "test_references.ReferenceTests.test_restart_keeps_text_key",
+    "test_references.ReferenceTests.test_queue_404_is_not_expiry",
+    "test_references.ReferenceTests.test_text_errors",
+    "test_references.ReferenceTests.test_registration_time",
+    "test_references.ReferenceTests.test_download_log",
+    "test_references.ReferenceTests.test_documented_price_check",
+    "test_references.ReferenceTests.test_documented_key_copy",
+    "test_references.ReferenceTests.test_documented_open_references",
     "test_loras.ParseTests.test_valid",
     "test_loras.ParseTests.test_rejects",
     "test_loras.FalTests.test_ready_rules",
@@ -182,8 +194,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 111 or len(set(REQUIRED)) != 111:
-        raise SystemExit("Expected 111 distinct baseline test IDs")
+    if len(REQUIRED) != 123 or len(set(REQUIRED)) != 123:
+        raise SystemExit("Expected 123 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)
