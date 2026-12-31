@@ -1,6 +1,6 @@
 # MN56 이미지 생성 API
 
-단일 Linux 호스트용 서비스다. 이 폴더만 별도로 설치하며 illustrator의 관리자·학습 코드와 DB를 가져오지 않는다. Python 3.14에서 아래 명령으로 로컬 검증한다. 테스트는 임시 DB와 루프백 서버, 가짜 키만 사용한다.
+단일 Linux 호스트용 서비스다. 기본 설치는 이 폴더만 사용하며 illustrator의 관리자·학습 코드와 DB를 가져오지 않는다. Python 3.14에서 아래 명령으로 로컬 검증한다. 테스트는 임시 DB와 루프백 서버, 가짜 키만 사용한다.
 
 ```sh
 uv venv .venv
@@ -173,8 +173,12 @@ curl -sS -X POST http://127.0.0.1:8787/v1/images \
 | `400` | `{}` | 잘못된 JSON·`Content-Type`, `Idempotency-Key` 형식 위반, `Content-Length` 누락, 미지원 필드(`model`·`seed` 등), 잘못된 `image_size`, 빈 프롬프트/길이 초과 | 요청 형식과 헤더를 수정해 재전송 |
 | `400` | `{"error":"blocked"}` | 금지어 또는 조합 금지 규칙에 걸림 (원장 미기록, fal 미호출) | 프롬프트/텍스트 수정 |
 | `400` | `{"error":"unknown_template"}` | 없는 템플릿 ID이거나 `IMAGE_TEMPLATES` 미설정 (원장 미기록, fal 미호출) | 템플릿 ID 또는 운영 `IMAGE_TEMPLATES` 설정 확인 |
+| `400` | `{"error":"unknown_reference"}` | 기능 OFF 또는 미등록 ID | 활성화 상태와 등록 ID 확인 |
+| `503` | `{"error":"reference_unavailable"}` | 참조 파일 접근 또는 검증 실패 | 소유자·권한·링크·PNG 규격·해시 확인 |
+| `503` | `{"error":"price_unavailable"}` | 편집 도우미 로드 또는 가격 확인 실패 | 설치 파일·가격 조회 권한·통화·단위·단가 확인 전 중단 |
+| `503` | `{"error":"blend_unavailable"}` | 기본 배합 불일치 | 기본 LoRA 순서와 강도 1.0 + 0.3 확인 |
 | `401` | `{}` | `Authorization: Bearer ...` 누락 또는 토큰 불일치 | 호출자 토큰 확인 |
-| `403` | `{"error":"budget_denied"}` | 누적 예약액 + `IMAGE_COST_CENTS`가 `IMAGE_BUDGET_CENTS` 초과(또는 `IMAGE_COST_CENTS < 6`) | 운영자 예산 확인·승인 전까지 중단 |
+| `403` | `{"error":"budget_denied"}` | 누적 예약액 + 건별 예약액(문장 `IMAGE_COST_CENTS`, 참조 21센트)이 `IMAGE_BUDGET_CENTS` 초과(또는 `IMAGE_COST_CENTS < 6`) | 운영자 예산 확인·승인 전까지 중단 |
 | `404` | `{}` | `POST /v1/images` 외 경로·메서드 (`/health` 등 진단 경로는 의도적으로 미제공) | 경로와 메서드(`POST /v1/images`) 확인 |
 | `409` | `{"error":"key_conflict"}` | 같은 호출자·`Idempotency-Key`에 다른 요청 본문 전송 | 새 작업이면 새 키 발급, 재조회면 원래 본문 사용 |
 | `409` | `{"id":"...","state":"submission_unknown"}` | 예산 예약 후 fal 제출·큐 URL 저장 전 장애 | **자동 재제출·새 키 우회 금지.** 운영자가 fal 이력·청구 대조 후 처리 |
@@ -322,7 +326,9 @@ trial.py의 BaseTrial은 fal-ai/flux-2(LoRA 없는 기본 모델)를 호출한�
 
 ## 배포 절차 (MN56 실제 구조)
 
-- **설치 디렉터리:** 커밋마다 `/opt/.mn56-image-<sha>`(커밋 해시 앞 12자리)를 새로 만들고, 그 안에 service.py, providers.py, images.py, requirements.txt, templates.json, blocklist.json과 전용 .venv를 준비한다. 모두 root 소유이고 서비스가 읽을 수 있어야 한다. 별도 운영자 점검 환경에는 preflight.py도 포함한다.
+- **설치 디렉터리** 커밋마다 기존 설치 링크와 같은 상위 디렉터리에 `.mn56-image-<sha>`(커밋 해시 앞 12자리)를 새로 만든다. requirements.txt, templates.json, blocklist.json과 전용 .venv를 준비한다. 설치 파일은 root 소유로 서비스가 읽을 수 있어야 한다. 별도 운영자 점검 환경에는 preflight.py도 포함한다.
+- **필수 Python 파일** `service.py`, `providers.py`, `images.py`, `references.py`를 항상 함께 설치한다. 참조가 꺼져 있어도 하나라도 빠지면 기동에 실패한다.
+- **참조 활성화 시 추가** 같은 커밋의 hand-edit에서 `fal_edit.py`를 가져와 필수 파일 옆에 설치한다. 누락하면 가격 검증에 실패한다.
 - **링크:** `/opt/mn56-image`는 현재 디렉터리를 가리키는 심볼릭 링크다. 유닛 파일(WorkingDirectory, ExecStart)과 IMAGE_BLOCKLIST·IMAGE_TEMPLATES는 링크 경로만 쓴다. 새 버전은 새 디렉터리를 다 준비한 뒤 링크만 바꾸고 `systemctl restart mn56-image`로 적용한다. 이전 디렉터리는 코드 롤백용으로 남겨 두며, 링크를 되돌리고 재시작하면 이전 버전으로 돌아간다. blocklist.json과 templates.json은 저장소에 없으므로 새 디렉터리에 직접 복사한다.
 - **유닛:** 저장소의 mn56-image.service를 설치하고 `systemctl enable --now mn56-image`로 시작한다. 시작 후 `ss -ltn`에서 127.0.0.1:8787만 열렸는지 확인한다.
 - **비밀 값:** /etc/mn56-image(0700)의 service.env(0600)에만 둔다. R2 값을 넣을 때 쓰는 임시 입력 스크립트 `set-r2.sh`는 입력을 마친 즉시 삭제한다. 값을 명령 인자, 셸 기록, 로그, 다른 파일에 남기지 않는다.
@@ -369,9 +375,13 @@ fal_once.py는 MN56의 기존 보호 파일에서 FAL_KEY만 선택하여 인증
 비공개로 대조한 뒤 게시 여부를 결정한다. ID는 결과 PNG에도 기록되므로 개인 정보를 넣지 않는다.
 모든 기존 인증 호출자가 등록 ID를 사용할 수 있다. URL·업로드·look 변경은 받지 않는다.
 
+### fal 공식 문서 대조 (2026-12-31)
+
 [fal 입력과 가격](https://fal.ai/models/fal-ai/flux-2/lora/edit/api) 기준 참조 최대 4장,
 LoRA 최대 3개(각 0~4), 정수 seed, 출력 각 변 512~2048 또는 프리셋을 지원한다.
 guidance_scale은 문장 반영 정도다. 별도 참조 유사도 조절 필드는 명시되지 않았다.
+응답의 `has_nsfw_concepts`는 필수 불리언 배열이다. 누락 시 안전 판정을 할 수 없어 결과를 폐기한다.
+입력마다 과금되며 여러 그림의 역할 분리는 검증되지 않았다. 첫 비교에서 원화별 영향을 구분하고 예약액을 고정하기 위해
 여기서는 참조 1장, square_hd 출력 1장, 기존 기본 배합 1.0 + 0.3과 서버 난수를 사용한다.
 입출력 MP당 $0.021, 입력 1MP 조정, LoRA 합계 2GB 초과 시 최대 5GB까지 1.5~2.5배다.
 공식 예시에 따른 할증 전 예상액은 $0.042다. 예약은 hand-edit 방식으로 1024²를
@@ -380,8 +390,24 @@ guidance_scale은 문장 반영 정도다. 별도 참조 유사도 조절 필드
 기존 일일 한도와 누적 예산을 공유한다. 결과 metadata에 reference_id, loras, seed,
 unit_usd, estimated_usd, reserved_cents를 남긴다.
 
-1. 배포 승인 후 기존 설치 파일에 references.py와 같은 커밋의 hand-edit 모듈 fal_edit.py를
-   추가한다. 후자는 단가 검증·예약 계산에만 사용한다. 별도 편집 키를 읽지 않는다.
+[플랫폼 헤더](https://fal.ai/docs/documentation/model-apis/common-parameters)와
+[보관 정책](https://fal.ai/docs/documentation/model-apis/media-expiration)을 기준으로 다음을 구분한다.
+
+- 요청 이력의 JSON 입출력은 기본 90일이다. 편집은 `X-Fal-Store-IO: 0`으로 이력 본문 저장을 끄고
+  `X-Fal-No-Retry: 1`로 큐 자동 재시도를 막는다. 원화는 JSON 안의 데이터 URI로 전달하며 별도 CDN 업로드를 하지 않는다.
+  처리 중 임시 사본의 수명, 모델 측 로그 보관 기간 및 즉시 완전 삭제 여부는 미확인이다.
+- CDN에 업로드한 입력과 생성된 결과 파일은 별도 정책을 따른다. 만료 시 영구 삭제된다.
+  현재 `X-Fal-Object-Lifecycle-Preference`를 지정하지 않아 계정 설정을 따른다. 일률적인 기본 일수와 해당 계정의 실제 기간은 미확인이다.
+  활성화 전 운영자가 계정의 보관 기간과 삭제 권한, 모델의 처리 범위를 확인하고 동의를 받아야 한다.
+- 작업 완료 후 운영자는 `DELETE https://api.fal.ai/v1/models/requests/{request_id}/payloads`로 요청 본문과 연결된 출력 CDN 파일을 삭제하고 결과를 확인한다.
+  입력 CDN 파일은 제외된다. 본문 저장을 끈 경우에도 출력 연결이 유지되는지는 미확인이다.
+  개별 소유 파일은 [CDN 삭제 안내](https://fal.ai/docs/documentation/model-apis/fal-cdn)에 따라
+  `assets:write` 권한으로 `POST https://rest.fal.ai/storage/files/delete`에 `file_url`을 전달한다.
+  이 서비스는 삭제를 자동 실행하지 않는다. 로컬 원화와 별도 저장소의 결과는 fal 삭제 대상에 포함되지 않는다.
+
+### 설치와 되돌리기
+
+1. 배포 승인 후 위 배포 절차의 필수 파일과 참조용 추가 파일을 설치한다. fal_edit.py는 단가 검증·예약 계산에만 사용한다. 별도 편집 키를 읽지 않는다.
    운영자가 기존 서비스 키의 편집 모델·가격 조회 허용 여부, 원화 외부 처리 동의,
    LoRA 크기와 예산 여유를 확인한다. 키 값은 출력하지 않는다.
 2. 서비스 상태 디렉터리 아래 references 디렉터리(0700)에 서비스가 읽을 수 있는
@@ -389,7 +415,29 @@ unit_usd, estimated_usd, reserved_cents를 남긴다.
    부가 청크 없는 PNG, 최대 5 MiB다. 준비한 파일의 SHA-256을 계산하고
    IMAGE_REFERENCES에 ID(영숫자·밑줄·하이픈 1~64자)에서 소문자 64자리 해시로 가는
    JSON 객체를 설정한다. 변경 시 새 ID를 쓴다. 원화와 등록표는 저장소 밖에 둔다.
-3. IMAGE_REFERENCE_ENABLED=true 설정 후 재시작한다. 미등록 ID의 400을 먼저 확인한다.
+   DynamicUser의 숫자 UID를 고정하지 않는다. 기본 OFF로 먼저 기동해 만든 상태 디렉터리의 소유자·그룹을
+   그대로 적용한다. 아래는 승인된 운영자가 STATE에 실제 상태 디렉터리, SOURCE에 준비한 사본,
+   ID에 검증한 신규 ID를 지정한 뒤 실행할 예시다. 서비스가 읽을 수 있는지 재시작 후에도 확인한다.
+
+   ```sh
+   set -eu
+   : "${STATE:?}" "${SOURCE:?}" "${ID:?}"
+   case "$ID" in *[!A-Za-z0-9_-]*) exit 1 ;; esac
+   test "${#ID}" -le 64
+   dir="$STATE/references"
+   file="$dir/$ID.png"
+   sudo test ! -L "$dir"
+   sudo install -d -m 0700 "$dir"
+   sudo chown --reference="$STATE" "$dir"
+   sudo test ! -e "$file"
+   sudo test ! -L "$file"
+   sudo install -m 0600 "$SOURCE" "$file"
+   sudo chown --reference="$STATE" "$file"
+   sudo sha256sum "$file"
+   ```
+
+3. IMAGE_REFERENCES를 먼저 준비한다. IMAGE_REFERENCE_ENABLED=true인데 등록표가 없으면 문장 생성을 포함한 서비스 전체가 기동하지 않는다.
+   설정 검증 후 기능을 켜고 재시작한다. 미등록 ID의 400을 먼저 확인한다.
    hand-edit와 같이 검증한 바이트만 PNG 데이터 URI로 fal에 보내며 LoRA는 단기 서명한다.
    [큐 옵션](https://docs.fal.ai/model-apis/model-endpoints/queue)으로 입력·출력 본문 저장과
    자동 재시도를 끈다. HTTP 본문과 서명 URL은 로깅하지 않는다. 결과 미디어 보관은 별개다.

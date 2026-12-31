@@ -2,7 +2,11 @@ import base64
 import hashlib
 import io
 import json
+import shutil
 import struct
+import subprocess
+import sys
+import re
 import tempfile
 import threading
 import unittest
@@ -10,14 +14,16 @@ import zlib
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import urllib3
 
 import images
+import references
+from service import build_app
 from providers import Fal, MODEL, lora_label, parse_loras
 from test_queue import response, r2
-from test_service import ENV, PNG, request, service, ticket
+from test_service import ENV, PNG, TOKENS, request, service, ticket
 
 
 def square():
@@ -29,10 +35,10 @@ def square():
             + images._chunk(b"IDAT", zlib.compress(pixels)) + images._chunk(b"IEND", b""))
 
 
-def price(unit=0.021):
+def price(unit=0.021, name="processed megapixels"):
     return response(json.dumps({"prices": [{
         "endpoint_id": MODEL + "/edit", "currency": "USD",
-        "unit": "processed megapixels", "unit_price": unit,
+        "unit": name, "unit_price": unit,
     }]}).encode())
 
 
@@ -53,6 +59,92 @@ class ReferenceTests(unittest.TestCase):
         self.path.write_bytes(data)
         self.path.chmod(0o600)
         self.app.registry = {"sample": hashlib.sha256(data).hexdigest()}
+
+    def test_documented_install(self):
+        source = Path(__file__).resolve().parent
+        lines = (source / "README.md").read_text().splitlines()
+        target = self.app.root / "release"
+        target.mkdir()
+        for label, check in (
+            ("필수 Python 파일", "import service"),
+            ("참조 활성화 시 추가", "import references; references.edit_helpers()"),
+        ):
+            line, = [line for line in lines if line.startswith(f"- **{label}**")]
+            files = re.findall(r"`([a-z_]+[.]py)`", line)
+            self.assertTrue(files)
+            for name in files:
+                origin = source.parent / "hand-edit" if name == "fal_edit.py" else source
+                shutil.copyfile(origin / name, target / name)
+            subprocess.run([sys.executable, "-EsB", "-c", check], cwd=target,
+                           timeout=10, check=True)
+
+    def test_flag(self):
+        env = dict(ENV, STATE_DIRECTORY=str(self.app.root), IMAGE_CALLERS=json.dumps(TOKENS),
+                   IMAGE_BLOCKLIST=str(Path(__file__).with_name("blocklist.example.json")),
+                   IMAGE_REFERENCES=json.dumps(self.app.registry))
+        for flag in (None, "false", "1", "true"):
+            if flag is not None:
+                env["IMAGE_REFERENCE_ENABLED"] = flag
+            app = build_app(env)
+            self.assertEqual(app.registry, self.app.registry if flag == "true" else {})
+            if flag != "true":
+                self.assertEqual(request(app, reference_id="sample"),
+                                 (400, {"error": "unknown_reference"}))
+        del env["IMAGE_REFERENCES"]
+        with self.assertRaises(SystemExit):
+            build_app(env)
+
+    def assert_private_rejection(self):
+        self.assertEqual(request(self.app, reference_id="sample"),
+                         (503, {"error": "reference_unavailable"}))
+        self.http.assert_not_called()
+
+    def test_file_symlink(self):
+        original = self.path.rename(self.path.with_suffix(".original"))
+        self.path.symlink_to(original)
+        self.assert_private_rejection()
+
+    def test_hardlink(self):
+        self.path.with_suffix(".link").hardlink_to(self.path)
+        self.assert_private_rejection()
+
+    def test_file_mode(self):
+        self.path.chmod(0o640)
+        self.assert_private_rejection()
+
+    def test_directory_symlink(self):
+        directory = self.path.parent
+        original = directory.rename(directory.with_name("original"))
+        directory.symlink_to(original, target_is_directory=True)
+        self.assert_private_rejection()
+
+    def test_directory_mode(self):
+        self.path.parent.chmod(0o701)
+        self.assert_private_rejection()
+
+    def test_blend(self):
+        for scales in ("first:1+second:0.4", "first:0.9+second:0.3", "first"):
+            self.app.policy.lora_version = scales
+            self.assertEqual(request(self.app, reference_id="sample"),
+                             (503, {"error": "blend_unavailable"}))
+        self.http.assert_not_called()
+
+    def test_size_cap_before_decode(self):
+        self.register(b"x" * (5 * 1024**2 + 1))
+        with patch.object(references, "validate_png") as decode:
+            self.assert_private_rejection()
+            decode.assert_not_called()
+
+    def test_exact_price_unit(self):
+        # The shared parser accepts substring matches. Require the exact unit here.
+        self.http.side_effect = [price(name="per thousand megapixels")]
+        self.assertEqual(request(self.app, reference_id="sample"),
+                         (503, {"error": "price_unavailable"}))
+        self.assertEqual(self.http.call_count, 1)
+
+    def test_reference_output_size(self):
+        self.assertEqual(request(self.app, reference_id="sample", image_size="square")[0], 400)
+        self.http.assert_not_called()
 
     def test_loopback(self):
         received = []

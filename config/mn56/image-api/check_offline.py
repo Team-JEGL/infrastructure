@@ -8,6 +8,25 @@ from pathlib import Path
 
 # Keep this independent of discovery so a removed or renamed test cannot disappear silently.
 REQUIRED = (
+    "test_references.ReferenceTests.test_documented_install",
+    "test_references.ReferenceTests.test_flag",
+    "test_references.ReferenceTests.test_file_symlink",
+    "test_references.ReferenceTests.test_hardlink",
+    "test_references.ReferenceTests.test_file_mode",
+    "test_references.ReferenceTests.test_directory_symlink",
+    "test_references.ReferenceTests.test_directory_mode",
+    "test_references.ReferenceTests.test_blend",
+    "test_references.ReferenceTests.test_size_cap_before_decode",
+    "test_references.ReferenceTests.test_exact_price_unit",
+    "test_references.ReferenceTests.test_reference_output_size",
+    "test_references.ReferenceTests.test_loopback",
+    "test_references.ReferenceTests.test_blocked",
+    "test_references.ReferenceTests.test_edit",
+    "test_references.ReferenceTests.test_invalid_inputs",
+    "test_references.ReferenceTests.test_file",
+    "test_references.ReferenceTests.test_limits",
+    "test_references.ReferenceTests.test_unknown_price",
+    "test_references.ReferenceTests.test_timeout",
     "test_images.BlocklistTests.test_evasion",
     "test_images.BlocklistTests.test_invalid",
     "test_images.ParseTests.test_modes",
@@ -160,8 +179,8 @@ if __name__ in ("__main__", "__mp_main__"):
     sys.addaudithook(loopback_only)
 
 if __name__ == "__main__":
-    if len(REQUIRED) != 89 or len(set(REQUIRED)) != 89:
-        raise SystemExit("Expected 89 distinct baseline test IDs")
+    if len(REQUIRED) != 108 or len(set(REQUIRED)) != 108:
+        raise SystemExit("Expected 108 distinct baseline test IDs")
     check_definitions()
     suite = unittest.defaultTestLoader.discover(".")
     result = unittest.TextTestRunner(verbosity=2, resultclass=OfflineResult).run(suite)
