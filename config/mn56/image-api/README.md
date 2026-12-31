@@ -216,7 +216,7 @@ print("today_kst_total:", today, db.execute("SELECT count(*) FROM jobs WHERE day
 print("today_kst_by_caller:", db.execute("SELECT caller, count(*) FROM jobs WHERE day=? GROUP BY caller", (today,)).fetchall())
 print("by_state:", db.execute("SELECT state, count(*) FROM jobs GROUP BY state").fetchall())
 db.close()
-' "${STATE:?}"
+'
 ```
 
 - 남은 원장 예산은 `IMAGE_BUDGET_CENTS - reserved_cents`다.
@@ -275,12 +275,12 @@ python -EsB check_templates.py templates.json --blocklist blocklist.json
 2. **백업:** `sudo cp -p /etc/mn56-image/service.env /etc/mn56-image/service.env.bak-<날짜>-pre-templates`. 현재 설치 디렉터리(`readlink -f /opt/mn56-image`)를 기록한다.
 3. **파일 위치와 권한:** `sudo install -o root -g root -m 0644 <준비한 파일> /opt/mn56-image/templates.json`. 링크를 따라 현재 설치 디렉터리(`/opt/.mn56-image-<sha>`)에 들어간다. 비밀이 아니고 DynamicUser가 읽어야 하므로 /etc/mn56-image(0700)가 아니라 여기에 0644로 둔다. 다시 검사한다: `/opt/mn56-image/.venv/bin/python -EsB check_templates.py /opt/mn56-image/templates.json --blocklist /opt/mn56-image/blocklist.json`.
 4. **env 설정:** service.env에 `IMAGE_TEMPLATES=/opt/mn56-image/templates.json` 한 줄을 둔다(링크 경로만 쓴다). 이미 빈 IMAGE_TEMPLATES 줄이 있으면 그 줄을 바꾸고, 없으면 추가한다. 파일 내용을 화면에 출력하지 않는다. `sudo grep -c '^IMAGE_TEMPLATES=' /etc/mn56-image/service.env`가 1이어야 한다.
-5. **서비스가 읽는지 확인(무료):** 서비스와 같은 환경으로 로더만 실행한다. `sudo systemd-run --pipe --wait --collect -p LimitCORE=0 -p "EnvironmentFile=${SERVICE_ENV:?}" -p "WorkingDirectory=${APP:?}" "$APP/.venv/bin/python" -EsB -c 'import os, images; v, t = images.load_templates(os.environ["IMAGE_TEMPLATES"]); print(v, sorted(t))'`. version과 ID 목록만 출력된다.
+5. **서비스가 읽는지 확인(무료):** 서비스와 같은 환경으로 로더만 실행한다. `sudo systemd-run --pipe --wait --collect -p EnvironmentFile=/etc/mn56-image/service.env -p WorkingDirectory=/opt/mn56-image /opt/mn56-image/.venv/bin/python -EsB -c 'import os, images; v, t = images.load_templates(os.environ["IMAGE_TEMPLATES"]); print(v, sorted(t))'`. version과 ID 목록만 출력된다.
 6. **재시작:** `sudo systemctl restart mn56-image` 후 `systemctl is-active mn56-image`가 active이고, `systemctl show -p NRestarts mn56-image`가 늘지 않으며, `journalctl -u mn56-image -n 20`에 "Invalid service configuration"이 없어야 한다. `ss -ltn`에서 127.0.0.1:8787만 열려 있어야 한다.
 7. **확인용 무료 호출:** 파일에 **없는** ID로 템플릿 요청을 한 번 보낸다. 새 키라도 원장 행을 만들지 않고 fal을 부르지 않는다. 호출자 토큰은 환경에서만 읽고 출력하지 않는다.
 
     ```sh
-    sudo systemd-run --pipe --wait --collect -p LimitCORE=0 -p "EnvironmentFile=${SERVICE_ENV:?}" \
+    sudo systemd-run --pipe --wait --collect -p EnvironmentFile=/etc/mn56-image/service.env \
       /opt/mn56-image/.venv/bin/python -IB -c '
     import json, os, urllib.error, urllib.request
     token = next(iter(json.loads(os.environ["IMAGE_CALLERS"]).values()))
