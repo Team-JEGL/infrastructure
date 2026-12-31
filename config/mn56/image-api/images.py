@@ -67,9 +67,17 @@ class FreeRequest:
     image_size: str = "square_hd"
     look: str | None = None
 
+    reference_id: str | None = None
+
     mode = "free"
 
     def __post_init__(self):
+        if self.reference_id is not None and (
+            not isinstance(self.reference_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.reference_id)
+            or self.look is not None or self.image_size != "square_hd"
+        ):
+            raise Rejected("invalid")
         if self.look is not None and (not isinstance(self.look, str) or not LORA_LABEL.fullmatch(self.look)):
             raise Rejected("invalid")
         if (
@@ -111,12 +119,15 @@ def parse(body):
         raise Rejected("invalid")
     if "look" in body and body["look"] is None:
         raise Rejected("invalid")
+    if "reference_id" in body and body["reference_id"] is None:
+        raise Rejected("invalid")
     mode = body.get("mode", "free")
-    if mode == "free" and set(body) <= {"mode", "prompt", "image_size", "look"}:
+    if mode == "free" and set(body) <= {"mode", "prompt", "image_size", "look", "reference_id"}:
         return FreeRequest(
             _text(body.get("prompt"), PROMPT_BYTES, required=True),
             body.get("image_size", "square_hd"),
             body.get("look"),
+            body.get("reference_id"),
         )
     if mode == "template" and set(body) <= {"mode", "template", "text", "look"}:
         return TemplateRequest(
@@ -132,6 +143,8 @@ def digest(request):
     fields = {"mode": request.mode, **request.__dict__}
     if request.look is None:
         del fields["look"]
+    if fields.get("reference_id") is None:
+        fields.pop("reference_id", None)
     canonical = json.dumps(fields, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -298,6 +311,7 @@ class Plan:
     meta: dict = field(default_factory=dict)
     params: dict = field(default_factory=lambda: dict(GENERATION))
     selection: tuple | None = None
+    reference: bytes | None = field(default=None, repr=False)
 
 
 @dataclass

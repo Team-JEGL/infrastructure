@@ -7,17 +7,19 @@ import re
 import sqlite3
 import uuid
 from contextlib import closing
+from dataclasses import replace
 from http import HTTPStatus
 from pathlib import Path
 
 import images
+import references
 from providers import LORA_TTL, R2, TTL, Fal, GenerationFailed, UnsafeContent
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 
 
 class Service:
-    def __init__(self, root, fal, storage, tokens, budget=0, cost=0, policy=None):
+    def __init__(self, root, fal, storage, tokens, budget=0, cost=0, policy=None, registry=None):
         if (
             not tokens
             or len(set(tokens.values())) != len(tokens)
@@ -33,6 +35,13 @@ class Service:
         self.budget, self.cost = budget, cost
         # None closes generate() entirely (503 model_unavailable).
         self.policy = policy
+        self.registry = registry or {}
+        if not isinstance(self.registry, dict) or any(
+            not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            for name, digest in self.registry.items()
+        ):
+            raise ValueError
         with closing(self.connect()) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS jobs(
                 caller TEXT, idem TEXT, digest TEXT, id TEXT UNIQUE, cost INTEGER,
@@ -71,6 +80,30 @@ class Service:
             return 400, {"error": exc.code}
         digest = policy.digest(request)
         with closing(self.connect()) as db:
+            # Do file and pricing I/O outside the SQLite writer lock. Recheck
+            # the key under lock so concurrent requests can only submit once.
+            ref = getattr(request, "reference_id", None)
+            reference = None
+            cost = self.cost
+            if ref and not db.execute(
+                "SELECT 1 FROM jobs WHERE caller=? AND idem=?", (caller, key)
+            ).fetchone():
+                if ref not in self.registry:
+                    return 400, {"error": "unknown_reference"}
+                if not self.fal.ready() or not policy.ready():
+                    return 503, {"error": "model_unavailable"}
+                if list(policy.default_loras().values()) != [1.0, 0.3]:
+                    return 503, {"error": "blend_unavailable"}
+                try:
+                    reference = references.load(self.root, ref, self.registry[ref])
+                except Exception:
+                    return 503, {"error": "reference_unavailable"}
+                try:
+                    helpers = references.edit_helpers()
+                    quote = references.quote(self.fal, helpers)
+                    cost = quote["reserved_cents"]
+                except Exception:
+                    return 503, {"error": "price_unavailable"}
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT id,digest FROM jobs WHERE caller=? AND idem=?", (caller, key)
@@ -89,10 +122,15 @@ class Service:
                     if exc.code == "blocked":
                         print("blocked", caller, flush=True)
                     return 400, {"error": exc.code}
+                if ref:
+                    if reference is None:
+                        return 503, {"error": "reference_unavailable"}
+                    plan = replace(plan, reference=reference)
+                    plan.meta.update(reference_id=ref, model=helpers.ENDPOINT, **quote)
                 used = db.execute("SELECT coalesce(sum(cost),0) FROM jobs").fetchone()[
                     0
                 ]
-                if self.cost < 6 or used + self.cost > self.budget:
+                if cost < 6 or used + cost > self.budget:
                     return 403, {"error": "budget_denied"}
                 day = policy.day()
                 per_caller, total = policy.limits()
@@ -115,7 +153,7 @@ class Service:
                         key,
                         digest,
                         job,
-                        self.cost,
+                        cost,
                         day,
                         json.dumps(plan.meta, ensure_ascii=False),
                     ),
@@ -263,6 +301,8 @@ def build_app(env):
             int(env.get("IMAGE_BUDGET_CENTS", 0)),
             int(env.get("IMAGE_COST_CENTS", 0)),
             images.Policy.from_env(env),
+            json.loads(env["IMAGE_REFERENCES"], object_pairs_hook=images.unique_object)
+            if env.get("IMAGE_REFERENCE_ENABLED") == "true" else None,
         )
     except Exception:  # noqa: BLE001 - redact all provider and config errors
         raise SystemExit("Invalid service configuration") from None
