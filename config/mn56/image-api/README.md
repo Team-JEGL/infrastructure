@@ -175,6 +175,8 @@ curl -sS -X POST http://127.0.0.1:8787/v1/images \
 | `400` | `{"error":"unknown_template"}` | 없는 템플릿 ID이거나 `IMAGE_TEMPLATES` 미설정 (원장 미기록, fal 미호출) | 템플릿 ID 또는 운영 `IMAGE_TEMPLATES` 설정 확인 |
 | `400` | `{"error":"unknown_reference"}` | 기능 OFF 또는 미등록 ID | 활성화 상태와 등록 ID 확인 |
 | `503` | `{"error":"reference_unavailable"}` | 참조 파일 접근 또는 검증 실패 | 소유자·권한·링크·PNG 규격·해시 확인 |
+| `503` | `{"error":"edit_key_unavailable"}` | 참조 기능은 켜졌으나 `FAL_EDIT_KEY`가 없거나 비어 있음 (예약·외부 호출 없음, 문장 생성은 정상) | "편집 전용 키 배포" 절차 확인 |
+| `503` | `{"id":"...","state":"queued","error":"edit_key_unavailable"}` | 진행 중인 참조 작업을 조회할 `FAL_EDIT_KEY`가 없음 (외부 호출 없음) | 키를 복구하고 재시작한 뒤 동일 키·동일 본문으로 재호출 |
 | `503` | `{"error":"price_unavailable"}` | 편집 도우미 로드 또는 가격 확인 실패 | 설치 파일·가격 조회 권한·통화·단위·단가 확인 전 중단 |
 | `503` | `{"error":"blend_unavailable"}` | 기본 배합 불일치 | 기본 LoRA 순서와 강도 1.0 + 0.3 확인 |
 | `401` | `{}` | `Authorization: Bearer ...` 누락 또는 토큰 불일치 | 호출자 토큰 확인 |
@@ -214,7 +216,7 @@ print("today_kst_total:", today, db.execute("SELECT count(*) FROM jobs WHERE day
 print("today_kst_by_caller:", db.execute("SELECT caller, count(*) FROM jobs WHERE day=? GROUP BY caller", (today,)).fetchall())
 print("by_state:", db.execute("SELECT state, count(*) FROM jobs GROUP BY state").fetchall())
 db.close()
-'
+' "${STATE:?}"
 ```
 
 - 남은 원장 예산은 `IMAGE_BUDGET_CENTS - reserved_cents`다.
@@ -273,12 +275,12 @@ python -EsB check_templates.py templates.json --blocklist blocklist.json
 2. **백업:** `sudo cp -p /etc/mn56-image/service.env /etc/mn56-image/service.env.bak-<날짜>-pre-templates`. 현재 설치 디렉터리(`readlink -f /opt/mn56-image`)를 기록한다.
 3. **파일 위치와 권한:** `sudo install -o root -g root -m 0644 <준비한 파일> /opt/mn56-image/templates.json`. 링크를 따라 현재 설치 디렉터리(`/opt/.mn56-image-<sha>`)에 들어간다. 비밀이 아니고 DynamicUser가 읽어야 하므로 /etc/mn56-image(0700)가 아니라 여기에 0644로 둔다. 다시 검사한다: `/opt/mn56-image/.venv/bin/python -EsB check_templates.py /opt/mn56-image/templates.json --blocklist /opt/mn56-image/blocklist.json`.
 4. **env 설정:** service.env에 `IMAGE_TEMPLATES=/opt/mn56-image/templates.json` 한 줄을 둔다(링크 경로만 쓴다). 이미 빈 IMAGE_TEMPLATES 줄이 있으면 그 줄을 바꾸고, 없으면 추가한다. 파일 내용을 화면에 출력하지 않는다. `sudo grep -c '^IMAGE_TEMPLATES=' /etc/mn56-image/service.env`가 1이어야 한다.
-5. **서비스가 읽는지 확인(무료):** 서비스와 같은 환경으로 로더만 실행한다. `sudo systemd-run --pipe --wait --collect -p EnvironmentFile=/etc/mn56-image/service.env -p WorkingDirectory=/opt/mn56-image /opt/mn56-image/.venv/bin/python -EsB -c 'import os, images; v, t = images.load_templates(os.environ["IMAGE_TEMPLATES"]); print(v, sorted(t))'`. version과 ID 목록만 출력된다.
+5. **서비스가 읽는지 확인(무료):** 서비스와 같은 환경으로 로더만 실행한다. `sudo systemd-run --pipe --wait --collect -p LimitCORE=0 -p "EnvironmentFile=${SERVICE_ENV:?}" -p "WorkingDirectory=${APP:?}" "$APP/.venv/bin/python" -EsB -c 'import os, images; v, t = images.load_templates(os.environ["IMAGE_TEMPLATES"]); print(v, sorted(t))'`. version과 ID 목록만 출력된다.
 6. **재시작:** `sudo systemctl restart mn56-image` 후 `systemctl is-active mn56-image`가 active이고, `systemctl show -p NRestarts mn56-image`가 늘지 않으며, `journalctl -u mn56-image -n 20`에 "Invalid service configuration"이 없어야 한다. `ss -ltn`에서 127.0.0.1:8787만 열려 있어야 한다.
 7. **확인용 무료 호출:** 파일에 **없는** ID로 템플릿 요청을 한 번 보낸다. 새 키라도 원장 행을 만들지 않고 fal을 부르지 않는다. 호출자 토큰은 환경에서만 읽고 출력하지 않는다.
 
     ```sh
-    sudo systemd-run --pipe --wait --collect -p EnvironmentFile=/etc/mn56-image/service.env \
+    sudo systemd-run --pipe --wait --collect -p LimitCORE=0 -p "EnvironmentFile=${SERVICE_ENV:?}" \
       /opt/mn56-image/.venv/bin/python -IB -c '
     import json, os, urllib.error, urllib.request
     token = next(iter(json.loads(os.environ["IMAGE_CALLERS"]).values()))
@@ -410,7 +412,10 @@ unit_usd, estimated_usd, reserved_cents를 남긴다.
   큐 대기 시간과 파일 보관 시간은 다르다. 결과 CDN의 403·404·410은 큐 등록 후 1시간 미만이거나
   등록 시각이 없으면 503 queued로 응답한다. 같은 키로 다시 조회하고 403이면 권한도 확인한다.
   등록 후 1시간 이상 경과한 뒤 같은 오류를 받으면 실제 삭제 여부와 관계없이
-  최종 오류 HTTP 410 (`reference_output_gone`)으로 기록한다. 다른 전송 오류는 만료로 단정하지 않는다.
+  최종 오류 HTTP 410 (`reference_output_gone`)으로 기록한다. 큐 상태·결과 JSON 조회의 404는 시간이 지나도 503 queued다.
+  다운로드가 거부되면 `download_failed <작업 ID> <HTTP 상태>`만 기록한다. 상태가 200이면 크기 초과다.
+  URL, 본문, 인증정보는 남기지 않는다. 시간 초과처럼 응답이 없는 오류에는 상태 코드가 없다.
+  다른 전송 오류는 만료로 단정하지 않는다.
   예약액은 유지되며 기존 키로 다시 생성하지 않는다. 청구 확인 전 새 키로 재제출하지 않는다.
 - 작업 완료 후 운영자는 `DELETE https://api.fal.ai/v1/models/requests/{request_id}/payloads`로 요청 본문과 연결된 출력 CDN 파일을 삭제하고 결과를 확인한다.
   입력 CDN 파일은 제외된다. 본문 저장을 끈 경우에도 출력 연결이 유지되는지는 미확인이다.
@@ -420,9 +425,9 @@ unit_usd, estimated_usd, reserved_cents를 남긴다.
 
 ### 설치와 되돌리기
 
-1. 배포 승인 후 위 배포 절차의 필수 파일과 참조용 추가 파일을 설치한다. fal_edit.py는 단가 검증·예약 계산에만 사용한다. 별도 편집 키를 읽지 않는다.
-   운영자가 기존 서비스 키의 편집 모델·가격 조회 허용 여부, 원화 외부 처리 동의,
-   LoRA 크기와 예산 여유를 확인한다. 키 값은 출력하지 않는다.
+1. 배포 승인 후 위 배포 절차의 필수 파일과 참조용 추가 파일을 설치한다. 서비스는 fal_edit.py를 단가 검증·예약 계산에만 사용하고 그 안의 키 파일 함수는 호출하지 않는다.
+   편집 키는 아래 "편집 전용 키 배포"를 따른다. 운영자가 편집 키의 편집 모델·가격 조회 허용 여부,
+   입력 이미지 외부 처리 동의, LoRA 크기와 예산 여유를 확인한다. 키 값은 출력하지 않는다.
 2. 서비스 상태 디렉터리 아래 references 디렉터리(0700)에 서비스가 읽을 수 있는
    `<ID>.png`(0600, 링크 금지)를 준비한다. 1024² RGB 8비트, 비인터레이스,
    부가 청크 없는 PNG, 최대 5 MiB다. 준비한 파일의 SHA-256을 계산하고
@@ -453,7 +458,7 @@ unit_usd, estimated_usd, reserved_cents를 남긴다.
    서비스는 자동 수집하지 않는다. 제출 시간 초과로 큐 등록을 확인하지 못한 작업은 미수집 경고에서
    빠지므로 운영자가 fal 이력과 청구를 수동 대조한다.
    IMAGE_REFERENCES를 먼저 준비한다. IMAGE_REFERENCE_ENABLED=true인데 등록표가 없으면 문장 생성을 포함한 서비스 전체가 기동하지 않는다.
-   설정 검증 후 기능을 켜고 재시작한다. 미등록 ID의 400을 먼저 확인한다.
+   아래 무료 점검과 별도 활성화 승인 후 기능을 켜고 재시작한다. 미등록 ID의 400을 먼저 확인한다.
    hand-edit와 같이 검증한 바이트만 PNG 데이터 URI로 fal에 보내며 LoRA는 단기 서명한다.
    [큐 옵션](https://docs.fal.ai/model-apis/model-endpoints/queue)으로 입력·출력 본문 저장과
    자동 재시도를 끈다. HTTP 본문과 서명 URL은 로깅하지 않는다. 결과 미디어 보관은 별개다.
@@ -461,3 +466,112 @@ unit_usd, estimated_usd, reserved_cents를 남긴다.
 4. 중단하려면 IMAGE_REFERENCE_ENABLED를 제거하고 재시작한다. 신규 편집은 차단되고
    기존 키 조회는 유지된다. 진행 중인 작업을 정리한 뒤 필요하면 기존 릴리스로 복귀한다.
    원장과 상태 디렉터리는 보존한다.
+
+### 편집 전용 키 배포
+
+참조 생성의 가격 조회, 제출, 큐 상태와 결과 조회는 `FAL_EDIT_KEY`만, 문장 생성은 `FAL_KEY`만 사용한다.
+서로 대신 쓰지 않는다. 결과 파일 다운로드에는 어느 키도 보내지 않는다. 재시작 뒤에는 원장 metadata의
+`reference_id`로 참조 작업을 구분하므로 기능을 끈 뒤에도 진행 중인 참조 작업은 편집 키로 조회한다.
+기능이 꺼져 있으면 `FAL_EDIT_KEY` 없이도 기동한다. 켜져 있는데 키가 없으면 참조 요청만 503이다.
+
+승인된 운영자는 `APP`, `SERVICE_ENV`, `STATE`에 각각 신뢰할 수 있는 설치 디렉터리, 서비스 환경 파일,
+상태 디렉터리의 절대 경로만 지정한다. 설치 파일은 root만 변경할 수 있어야 하며 설정 디렉터리는 root 소유 0700으로 유지한다.
+환경 파일은 한 줄에 한 항목씩 `NAME=value` 형식으로 관리하고 동시에 수정하지 않는다. 셸 추적과 코어 덤프를 끈다.
+아래 단계는 순서대로 진행한다. 배포·키 이전, 무료 점검, 활성화는 각각 관리자 승인이 필요하다.
+
+**1단계. 기본 OFF로 재시작.** `IMAGE_REFERENCE_ENABLED`가 없는 상태에서 새 릴리스와 참조용 추가 파일을 설치하고
+재시작한다. 기존 문장 작업의 저장 결과 조회를 확인한다. 전환 전 구버전의 진행 중인 참조 작업은 먼저 수집하고 청구를 대조한다.
+
+**2단계. 편집 키만 옮기기.** hand-edit가 쓰는 기존 보관 파일에서 `FAL_EDIT_KEY` 한 줄만 service.env로 복사한다.
+원본은 hand-edit가 계속 쓰므로 그대로 둔다. 두 파일 모두 root 소유 0600 일반 파일이어야 하며 링크면 거부한다.
+다른 항목은 바꾸지 않는다. 키를 화면, 명령 인자, 셸 기록에 쓰지 않도록 편집기나 `cat`, `grep`, `echo` 대신 아래만 사용한다.
+
+```sh
+set -eu
+set +x
+ulimit -c 0
+cd "${APP:?}"
+sudo .venv/bin/python -EsB - "${SERVICE_ENV:?}" <<'PY'
+import os, re, stat, sys
+import fal_edit
+path = sys.argv[1]
+try:
+    key = fal_edit.edit_key()
+    if not re.fullmatch(r"[A-Za-z0-9._:/+=-]+", key):
+        raise ValueError
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        if (info.st_uid != os.geteuid() or info.st_nlink != 1
+                or info.st_mode != stat.S_IFREG | 0o600):
+            raise ValueError
+        lines = source.read().rstrip(b"\n").split(b"\n")
+    if any(line.endswith(b"\\") or (line.strip() and not line.startswith(b"#")
+            and not re.match(rb"[A-Z][A-Z0-9_]*=", line)) for line in lines):
+        raise ValueError
+    lines = [line for line in lines if not line.startswith(b"FAL_EDIT_KEY=")]
+    lines.append(b"FAL_EDIT_KEY=" + key.encode())
+    fal_edit.write_private(path + ".new", b"\n".join(lines) + b"\n")
+    os.rename(path + ".new", path)
+except Exception:
+    raise SystemExit("edit_key_not_installed") from None
+print("edit_key_installed")
+PY
+```
+
+`edit_key_not_installed`면 기존 service.env는 바뀌지 않는다. `service.env.new`가 남았다면
+키가 들어 있을 수 있으므로 내용을 열지 말고 보호 상태로 격리해 원인을 확인한다. 성공하면 기능은 끈 채로 다시 재시작한다.
+
+**3단계. 무료 가격 점검 1회.** 서비스와 같은 코드로 가격 API에 GET을 한 번만 보낸다. 재시도, 제출, 원장 기록은 없다.
+키는 환경 파일에서 프로세스로만 전달되고 명령줄과 출력에는 나타나지 않는다.
+
+```sh
+sudo systemd-run --pipe --wait --collect -p LimitCORE=0 -p "EnvironmentFile=${SERVICE_ENV:?}" \
+  -p "WorkingDirectory=${APP:?}" "$APP/.venv/bin/python" -EsB -c '
+import logging, os
+import references
+from providers import Fal
+logging.disable(logging.CRITICAL)
+try:
+    quote = references.quote(Fal(os.environ), references.edit_helpers())
+except Exception as error:
+    print("price_unavailable", getattr(error, "status", "-"))
+    raise SystemExit(1) from None
+print("price_ok", quote["unit_usd"], quote["reserved_cents"])
+'
+```
+
+`price_ok 0.021 21`만 통과다. `price_unavailable` 뒤의 숫자는 HTTP 상태이고, `-`는 키 누락, 연결 오류,
+단위·단가 불일치 중 하나다. 실패하면 활성화하지 않는다. 서비스도 단가를 확인하지 못하면 제출 전에 계속 막는다.
+**가격 조회 성공은 편집 모델의 실행 권한, 잔액, 큐 조회 권한을 보장하지 않는다.** 실행 권한은
+별도 승인된 첫 유료 요청에서만 확인된다. 권한이 없으면 예약이 남고 `submission_unknown`으로 멈춘다.
+
+**4단계. 별도 승인 후 활성화.** 참조 등록과 예산을 확인하고 `IMAGE_REFERENCE_ENABLED=true`를 설정해 재시작한다.
+
+**되돌리기.** `IMAGE_REFERENCE_ENABLED`를 제거하고 재시작해 새 참조 요청부터 막는다. 진행 중인 참조 작업이
+끝날 때까지 `FAL_EDIT_KEY`와 이 릴리스를 유지한다. 이전 릴리스는 참조 작업도 `FAL_KEY`로 조회하므로 먼저 되돌리지 않는다.
+다음 명령으로 상태별 건수만 확인한다.
+
+```sh
+sudo python3 -c '
+import sqlite3, sys
+from pathlib import Path
+db = sqlite3.connect(Path(sys.argv[1], "jobs.db").as_uri() + "?mode=ro", uri=True)
+print("open_references:", db.execute("""SELECT state, count(*) FROM jobs
+    WHERE json_extract(meta, ?) IS NOT NULL AND state IN (?, ?, ?)
+    GROUP BY state""", ("$.reference_id", "queued", "submission_unknown", "storage_pending")).fetchall())
+db.close()
+' "${STATE:?}"
+```
+
+`queued`와 `storage_pending`은 원래 키와 본문으로 재호출해 끝낸다. `submission_unknown`은 재호출로 끝나지 않으므로
+fal 이력·청구와 수동 대조한다. `queued`가 없으면 아래 명령으로 키 줄만 지우고 재시작할 수 있다. 원장은 지우지 않는다.
+
+```sh
+sudo sed -i '/^FAL_EDIT_KEY=/d' "${SERVICE_ENV:?}"
+```
+
+**키 교체.** 먼저 기능을 끄고 재시작한 뒤 위 방법으로 `queued`를 모두 끝낸다. 그다음 보관 파일의 키를 교체하고
+2~4단계를 다시 진행한다. 이전 키는 `queued`가 없어진 뒤 폐기한다. 유출 등으로 먼저 폐기해야 하면 진행 중 작업은
+503 queued로 남는다. 새 키로 이전 작업을 조회할 수 있는지는 확인되지 않았고 결과 보관도 1시간만 요청했으므로
+결과를 잃을 수 있다. 이때도 예약을 유지하고 새 멱등 키로 다시 제출하지 말고 fal 이력·청구와 대조한다.

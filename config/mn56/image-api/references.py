@@ -75,7 +75,7 @@ def load(root, ref, digest):
 
 
 def quote(fal, helpers):
-    response = fal.read(helpers.PRICING)
+    response = fal.read(helpers.PRICING, edit=True)
     rows = [p for p in response["prices"] if p["endpoint_id"] == helpers.ENDPOINT]
     if len(rows) != 1 or rows[0]["unit"].lower() not in ("megapixel", "megapixels", "processed megapixel", "processed megapixels"):
         raise ValueError
