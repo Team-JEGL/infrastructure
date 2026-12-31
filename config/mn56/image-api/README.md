@@ -359,3 +359,41 @@ IMAGE_LORA_R2_KEY는 버킷 상대 경로다. 운영자가 IMAGE_LORA와 동일�
 ### 별도 승인 범위
 
 fal_once.py는 MN56의 기존 보호 파일에서 FAL_KEY만 선택하여 인증 GET을 한 번 보낸다. 사전 익명 조회, 재시도, 리디렉션, 본문 읽기와 R2 접근은 없다. trainer_totals.report는 별도 승인된 기간의 학습 이력과 청구만 집계한다. 인증 점검을 반복하지 않는다. 두 파일은 운영 API에 설치하지 않는다. [계정 범위](https://fal.ai/docs/documentation/setting-up/authentication)는 키 발급 계정에 한정된다. [요청 이력](https://fal.ai/docs/platform-apis/v1/models/requests/by-endpoint)과 [청구 이벤트](https://fal.ai/docs/platform-apis/v1/models/billing-events)는 각각 독립된 권한이 필요하다. 전체 페이지를 확인하지 못하면 미확인으로 처리한다. 인증 성공만으로 모델별 조회나 비용 조회를 보증하지 않는다.
+
+## 비공개 원화 참조 (기본 OFF)
+
+기존 free 요청에만 `reference_id`를 추가한다. 예시는
+`{"mode":"free","prompt":"Keep the lighting, change the shapes","reference_id":"sample-01"}`이다.
+개별 원화가 있으면 그 ID와 유지할 특징을, 없으면 화풍용 ID와 바꿀 대상을 명시한다.
+화풍만 분리하거나 얼굴·세부 형태를 보존한다는 보장은 없다. 다른 원화의 특징이 섞일 수 있어
+비공개로 대조한 뒤 게시 여부를 결정한다. ID는 결과 PNG에도 기록되므로 개인 정보를 넣지 않는다.
+모든 기존 인증 호출자가 등록 ID를 사용할 수 있다. URL·업로드·look 변경은 받지 않는다.
+
+[fal 입력과 가격](https://fal.ai/models/fal-ai/flux-2/lora/edit/api) 기준 참조 최대 4장,
+LoRA 최대 3개(각 0~4), 정수 seed, 출력 각 변 512~2048 또는 프리셋을 지원한다.
+guidance_scale은 문장 반영 정도다. 별도 참조 유사도 조절 필드는 명시되지 않았다.
+여기서는 참조 1장, square_hd 출력 1장, 기존 기본 배합 1.0 + 0.3과 서버 난수를 사용한다.
+입출력 MP당 $0.021, 입력 1MP 조정, LoRA 합계 2GB 초과 시 최대 5GB까지 1.5~2.5배다.
+공식 예시에 따른 할증 전 예상액은 $0.042다. 예약은 hand-edit 방식으로 1024²를
+입출력 각각 2MP로 올리고 최대 할증을 적용해 21센트다. 실제 청구는 별도 대조한다.
+새 요청은 가격 API에서 해당 모델의 USD 단위와 단가가 일치해야 진행한다.
+기존 일일 한도와 누적 예산을 공유한다. 결과 metadata에 reference_id, loras, seed,
+unit_usd, estimated_usd, reserved_cents를 남긴다.
+
+1. 배포 승인 후 기존 설치 파일에 references.py와 같은 커밋의 hand-edit 모듈 fal_edit.py를
+   추가한다. 후자는 단가 검증·예약 계산에만 사용한다. 별도 편집 키를 읽지 않는다.
+   운영자가 기존 서비스 키의 편집 모델·가격 조회 허용 여부, 원화 외부 처리 동의,
+   LoRA 크기와 예산 여유를 확인한다. 키 값은 출력하지 않는다.
+2. 서비스 상태 디렉터리 아래 references 디렉터리(0700)에 서비스가 읽을 수 있는
+   `<ID>.png`(0600, 링크 금지)를 준비한다. 1024² RGB 8비트, 비인터레이스,
+   부가 청크 없는 PNG, 최대 5 MiB다. 준비한 파일의 SHA-256을 계산하고
+   IMAGE_REFERENCES에 ID(영숫자·밑줄·하이픈 1~64자)에서 소문자 64자리 해시로 가는
+   JSON 객체를 설정한다. 변경 시 새 ID를 쓴다. 원화와 등록표는 저장소 밖에 둔다.
+3. IMAGE_REFERENCE_ENABLED=true 설정 후 재시작한다. 미등록 ID의 400을 먼저 확인한다.
+   hand-edit와 같이 검증한 바이트만 PNG 데이터 URI로 fal에 보내며 LoRA는 단기 서명한다.
+   [큐 옵션](https://docs.fal.ai/model-apis/model-endpoints/queue)으로 입력·출력 본문 저장과
+   자동 재시도를 끈다. HTTP 본문과 서명 URL은 로깅하지 않는다. 결과 미디어 보관은 별개다.
+   제출 불명 시 예약을 유지하고 청구를 확인한다. 새 키로 재전송하지 않는다.
+4. 중단하려면 IMAGE_REFERENCE_ENABLED를 제거하고 재시작한다. 신규 편집은 차단되고
+   기존 키 조회는 유지된다. 진행 중인 작업을 정리한 뒤 필요하면 기존 릴리스로 복귀한다.
+   원장과 상태 디렉터리는 보존한다.

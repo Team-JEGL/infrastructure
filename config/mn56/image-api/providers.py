@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import re
@@ -203,6 +204,8 @@ class Fal:
 
     def read(self, url, payload=None, media=False):
         headers = {} if media else {"Authorization": "Key " + self.key}
+        if payload and url == QUEUE + MODEL + "/edit":
+            headers.update({"X-Fal-No-Retry": "1", "X-Fal-Store-IO": "0"})
         response = self.http.request(
             "POST" if payload else "GET",
             url,
@@ -229,8 +232,16 @@ class Fal:
             or not valid_generation(plan.params)
         ):
             raise ValueError
+        # Same inline PNG transport as hand-edit. Never persist input bytes.
+        extra = {}
+        endpoint = self.model
+        if plan.reference is not None:
+            endpoint = MODEL + "/edit"
+            extra["image_urls"] = [
+                "data:image/png;base64," + base64.b64encode(plan.reference).decode()
+            ]
         return queue_ticket(self.read(
-            QUEUE + self.model,
+            QUEUE + endpoint,
             {
                 "prompt": plan.prompt,
                 "loras": self.lora_list(plan.selection),
@@ -240,6 +251,7 @@ class Fal:
                 "output_format": "png",
                 "num_images": 1,
                 **plan.params,
+                **extra,
             },
         ))
 
