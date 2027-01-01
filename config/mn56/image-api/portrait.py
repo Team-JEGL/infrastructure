@@ -1,8 +1,11 @@
 """Private v1 simulation. No network, environment, credential or publication adapter."""
 import base64
+import json
 import re
+from uuid import UUID
 
-from portrait_ledger import Ledger, MODELS, parse, require
+from artwork import unique_object
+from portrait_ledger import Ledger, LimitExceeded, MODELS, parse, require
 from references import validate_png
 
 QUEUE = "https://queue.fal.run/"
@@ -16,6 +19,16 @@ CHECKS = {
     "crop": "귀와 모자가 잘리지 않게 해 주세요.", "text": "글자를 빼 주세요.",
     "frame": "원과 테두리를 빼 주세요.", "style": "참고 그림의 그림체를 지켜 주세요.",
 }
+DEFECTS = {
+    "hands": "HANDS", "face": "FACE", "crop": "CROPPED_EARS_OR_HAT",
+    "text": "TEXT", "frame": "CIRCLE_OR_FRAME", "style": "STYLE",
+}
+
+
+def failure(reason):
+    return {"status": "default_notify", "reason": reason}
+
+
 INTRO = ("첨부한 그림은 그림체 참고용이에요. 가는 선, 맑고 반투명한 애니메이션 채색, 머리카락 가장자리의 빛, "
          "섬세하게 반짝이는 장식, 은은하게 빛나는 배경까지 그림체를 그대로 따라 주세요. 참고 그림 속 인물, 옷, 자세, "
          "구도, 소품은 가져오지 말고 아래 인물을 새로 그려 주세요. 한 사람만 그려 주세요.")
@@ -97,33 +110,107 @@ class PortraitV1:
         self.provider = provider
         self.simulate = simulate
 
-    def generate(self, job):
+    def _generate(self, key):
         if self.simulate is not True or type(self.provider) is not MockProvider:
-            return "off"
+            return None, "REJECTED"
         try:
-            key = parse(job)
             parts, reference = self.inputs[key[-1]], self.reference
             validate_input(parts, reference)
             model, reason = Ledger().reserve(key)
+        except LimitExceeded:
+            return None, "LIMIT"
+        except (ValueError, KeyError, TypeError):
+            return None, "REJECTED"
         except Exception:
-            return "default_notify"
+            return None, "UNKNOWN"
         try:
             reply = self.provider._submit(model, parts, reference, reason)
             state = inspect_reply(reply, model)
-            Ledger().finish(key, state)
-            return "default_notify" if state == "refused" else state
+            original = None if state == "refused" else reply["images"][0]
+            Ledger().finish(key, state, original)
+            if state == "refused":
+                return None, "SAFETY" if "has_nsfw_concepts" in reply else "REJECTED"
+            return state, None
+        except TimeoutError:
+            return None, "TIMEOUT"
         except Exception:
-            # The durable unknown reservation survives a crash, timeout or malformed reply.
+            # Never retry or release an uncertain submission.
+            return None, "UNKNOWN"
+
+    def generate(self, job):
+        """Legacy two-step port, including the internal review/quarantine states."""
+        if self.simulate is not True or type(self.provider) is not MockProvider:
+            return "off"
+        try:
+            state, _ = self._generate(parse(job))
+            return state or "default_notify"
+        except Exception:
             return "default_notify"
 
+    @staticmethod
+    def _defect(safe, quality):
+        require(type(safe) is bool and type(quality) is dict and quality.keys() == CHECKS.keys()
+                and all(type(flag) is bool for flag in quality.values()))
+        return next((name for name in CHECKS if not quality[name]), None)
+
     def review(self, job, *, safe, quality):
-        """Trusted separate safety and quality verdicts. No art-review edit or publish."""
+        """Legacy separate trusted review. No art-review edit or publish."""
         try:
             require(self.simulate is True)
-            key = parse(job)
-            require(type(safe) is bool and type(quality) is dict and quality.keys() == CHECKS.keys()
-                    and all(type(flag) is bool for flag in quality.values()))
-            reason = next((name for name in CHECKS if not quality[name]), None)
-            return Ledger().review(key, safe, reason)
+            reason = self._defect(safe, quality)
+            state, _ = Ledger().review(parse(job), safe, reason)
+            return state
         except Exception:
             return "default_notify"
+
+
+class PortraitAdapterV1:
+    """Flat private port. Trusted mock verdicts and finished profiles never come from the job."""
+    def __init__(self, port, reviews):
+        self.port = port
+        self.reviews = reviews
+
+    def exchange(self, request):
+        """String-to-string counterpart of Kotlin PortraitContractV1, in memory only."""
+        try:
+            require(type(request) is str and len(request) <= 4096)
+            job = json.loads(request, object_pairs_hook=unique_object)
+        except (ValueError, RecursionError):
+            return json.dumps(failure("REJECTED"))
+        return json.dumps(self.prepare(job))
+
+    def prepare(self, job):
+        try:
+            require(type(self.port) is PortraitV1 and self.port.simulate is True
+                    and type(self.port.provider) is MockProvider)
+            key = parse(job)
+            for value in (key[0], key[3], key[4]):
+                require(str(UUID(value)) == value)
+        except (ValueError, TypeError):
+            return failure("REJECTED")
+        state, error = self.port._generate(key)
+        if error:
+            return failure(error)
+        if state != "review":
+            return failure("SAFETY")
+        try:
+            safe, quality, profile = self.reviews[key]
+            defect = self.port._defect(safe, quality)
+        except (KeyError, TypeError, ValueError):
+            return failure("SAFETY")
+        except TimeoutError:
+            return failure("TIMEOUT")
+        except Exception:
+            return failure("UNKNOWN")
+        try:
+            if safe and defect is None:
+                # A separate offline postprocessor fixture supplies the finished profile PNG.
+                png(profile, (1024, 1024))
+            state, refs = Ledger().review(key, safe, defect, profile)
+            if state == "private_preview":
+                return {"status": state, "original_ref": refs[0], "profile_ref": refs[1]}
+            if state == "redraw":
+                return {"status": state, "defect": DEFECTS[defect]}
+            return failure("REJECTED" if safe else "SAFETY")
+        except Exception:
+            return failure("UNKNOWN")

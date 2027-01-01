@@ -7,10 +7,15 @@ from time import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 KST = timezone(timedelta(hours=9))
 MODELS = ("openai/gpt-image-2.6/flare/edit", "openai/gpt-image-2.6/sunburst/edit")
 FIELDS = {"persona_id", "appearance_version", "attempt", "approval_id", "input_ref"}
+
+
+class LimitExceeded(ValueError):
+    """A verified count or amount would be exceeded."""
 
 
 def require(condition):
@@ -90,6 +95,7 @@ class Ledger:
                 WHERE id=? AND p=? AND v=? AND ref=? AND attempts>=?
                 AND active=1 AND starts<=? AND expires>?""", (g, p, v, ref, a, now, now)).fetchone()
             require(row)
+            require(not db.execute("SELECT 1 FROM jobs WHERE p=? AND v=? AND a=?", (p, v, a)).fetchone())
             pictures, amount, cost, model, person, monthly = row
             require(all(map(positive, (pictures, amount, cost, person, monthly))))
             reason = None
@@ -100,11 +106,13 @@ class Ledger:
                 reason = previous[0]
             count, spent = db.execute(
                 "SELECT count(*),coalesce(sum(cost),0) FROM jobs WHERE g=?", (g,)).fetchone()
-            require(count < pictures and spent + cost <= amount)
+            if count >= pictures or spent + cost > amount:
+                raise LimitExceeded
             for column, value, limit in (("p", p, person), ("month", month, monthly)):
                 used, = db.execute(f"SELECT coalesce(sum(cost),0) FROM jobs WHERE {column}=?",
                                    (value,)).fetchone()
-                require(used + cost <= limit)
+                if used + cost > limit:
+                    raise LimitExceeded
             db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,'unknown',NULL)",
                        (*key, month, cost))
         # Confirm the committed reservation through a fresh, pinned connection.
@@ -114,14 +122,18 @@ class Ledger:
                 AND ref=? AND state='unknown' AND cost=?""", (*key, cost)).fetchone())
         return model, reason
 
-    def finish(self, key, state):
+    def finish(self, key, state, original):
         require(state in ("review", "quarantine", "refused"))
         with closing(self.connect()) as db, db:
             require(db.execute("""UPDATE jobs SET state=?
                 WHERE p=? AND v=? AND a=? AND g=? AND ref=? AND state='unknown'""",
                                (state, *key)).rowcount == 1)
 
-    def review(self, key, safe, reason):
+            if state in ("review", "quarantine"):
+                db.execute("INSERT INTO originals VALUES(?,?,?,?,?)",
+                           (*key[:3], str(uuid4()), original))
+
+    def review(self, key, safe, reason, profile=None):
         p, v, a, g, ref = key
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -137,8 +149,15 @@ class Ledger:
                 WHERE p=? AND v=? AND a=? AND g=? AND ref=? AND state IN ('review','quarantine')""",
                                (state, reason if state == "redraw" else None, *key)).rowcount == 1)
             if state == "private_preview":
-                # Mock private object keys only. No R2 writes, URLs or public transition.
-                db.execute("INSERT INTO previews VALUES(?, ?, ?, ?, ?)",
+                # The original was captured at submission. The cutout is intermediate only.
+                original_ref, = db.execute(
+                    "SELECT ref FROM originals WHERE p=? AND v=? AND a=?", (p, v, a)
+                ).fetchone()
+                profile_ref = str(uuid4()) if profile is not None else None
+                require(original_ref != profile_ref)
+                db.execute("INSERT INTO previews VALUES(?,?,?,?,?,?,?,?)",
                            (p, v, a, f"private/portraits/{p}/{v}/{a}/cutout.png",
-                            f"private/portraits/{p}/{v}/{a}/circle-overflow.png"))
-            return state
+                            f"private/portraits/{p}/{v}/{a}/circle-overflow.png",
+                            original_ref, profile_ref, profile))
+                return state, (original_ref, profile_ref)
+            return state, None

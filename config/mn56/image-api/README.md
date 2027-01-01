@@ -42,7 +42,9 @@ look을 바꾸거나 등록 원화를 지정해도 동일하다. 기존 자유 �
 같은 inode에 같은 인스턴스의 과거 내용을 복원하거나 관리자 권한으로 식별 파일까지 함께
 되돌리는 상황은 이 검사만으로 검출할 수 없다.
 
-`portrait.PortraitV1.generate`는 비공개 Python 모의 포트다. 기본 OFF이며 합성 시험에서만
+`portrait.PortraitAdapterV1.exchange`는 Kotlin `PortraitContractV1`과 JSON 문자열을 주고받는
+비공개 모의 포트다. `prepare`는 같은 계약을 Python 사전으로 받는다.
+기존 `PortraitV1.generate`와 `review`는 단계별 문자열 반환을 유지한다. 기본 OFF이며 합성 시험에서만
 `simulate=True`와 정확히 `MockProvider`를 사용한다. HTTP 경로, 실제 키 로더, 결제 스위치,
 R2 쓰기, 공개 기능이 없다. 인물 키는 FAL_PORTRAIT_KEY 슬롯 이름으로만 표시한다.
 기존 키를 대체 사용하지 않는다. 큐 URL 모양과 보관 헤더는 모의 계약이며 실제 제공사와
@@ -52,9 +54,21 @@ AI 유저 저장 측이 비공개 외모 버전과 불변 입력 참조를 함�
 버전은 양의 정수이고 참조는 경로나 URL이 아닌 내부 ID다. 저장 측에서 기본 그림을 유지하며
 `default_notify`를 알림으로 처리한다. 실제 이벤트 구독과 알림 전송은 이 모듈 밖이다.
 
-```json
-{"persona_id":"p1","appearance_version":1,"attempt":1,"approval_id":"fixture","input_ref":"r1"}
-```
+공통 합성 사례 [portrait-v1.json](portrait-v1.json)은 ai-agent-service
+`35768d6f962d7243ec5ab2365070ac8e8855f58c`의 `agent/src/test/resources/portrait-v1.json`과 동일하다.
+`persona_id`, `approval_id`, `input_ref`는 소문자 표준 UUID 문자열 그대로 사전 등록한 범위와
+대조한다. `appearance_version`과 `attempt`는 정수다. 재그림은 같은 요청에서 `attempt`만
+1에서 2로 바꾼다. 내부 선점 ID와 호출자 한도는 받지 않는다.
+
+| status | 추가 필드와 의미 |
+| --- | --- |
+| `default_notify` | `reason`은 한도 초과 LIMIT, 범위·제출 거절 REJECTED, 안전 미확인·격리·불통과 SAFETY, 시간 초과 TIMEOUT, 불명 UNKNOWN 중 하나다. |
+| `redraw` | `defect`는 HANDS, FACE, CROPPED_EARS_OR_HAT, TEXT, CIRCLE_OR_FRAME, STYLE 중 하나다. |
+| `private_preview` | `original_ref`는 제출 결과 원본 PNG, `profile_ref`는 별도 후처리 모의 결과 PNG의 서로 다른 비공개 UUID다. 중간 cutout 경로나 서명 주소를 반환하지 않는다. |
+
+모의 검수 자료는 다섯 필드로 구성된 내부 키에 안전 판정, 품질 판정과 합성 프로필 PNG를 연결한다.
+검수 자료는 요청 본문에 포함하지 않는다. 격리 상태는 JSON 성공 응답으로 변환하지 않는다.
+원본과 검증된 프로필은 격리 시험 DB에만 저장하고 실제 배경 제거·공개·외부 저장은 실행하지 않는다.
 
 - 한 호스트의 모든 작업자가 같은 비공개 SQLite 파일을 사용한다. 파일이 없으면 예약이 실패한다.
   합성 시험 준비자만 새 파일을 한 번 초기화하고 승인 ID별로 모델, 인물·버전·참조, 허용 시도,
@@ -68,7 +82,6 @@ AI 유저 저장 측이 비공개 외모 버전과 불변 입력 참조를 함�
   손·얼굴·잘림·글자·테두리·화풍 판정이 모두 필요하다. 신뢰한 검수 측만 `review`를 호출한다.
   art-review의 판정만 받을 수 있고 보정 호출은 없다. 안전 통과 후 품질 탈락 시 허용된 경우에만
   같은 승인과 입력의 2차 시도를 새로 예약한다. 재그림 사유는 고정 문장으로만 추가한다.
-  통과하면 배경 제거와 원 밖 돌출 효과를 비공개 객체 경로 두 개로 모의한다. 실제 픽셀 처리와
   공개 승인 절차는 분리되어 있으며 이 포트에서 공개할 수 없다.
 
 ## 호출 계약

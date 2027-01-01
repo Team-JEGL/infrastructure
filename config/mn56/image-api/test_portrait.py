@@ -25,9 +25,9 @@ PARTS = ("synthetic", "pose", "expression", "background")
 GOOD = dict.fromkeys(CHECKS, True)
 
 
-def synthetic(width):
+def synthetic(width, pixel=0):
     header = struct.pack(">IIBBBBB", width, 1024, 8, 2, 0, 0, 0)
-    pixels = zlib.compress(bytes((1 + width * 3) * 1024))
+    pixels = zlib.compress((b"\0" + bytes([pixel]) * (width * 3)) * 1024)
     return (images.PNG_SIGNATURE + images._chunk(b"IHDR", header)
             + images._chunk(b"IDAT", pixels) + images._chunk(b"IEND", b""))
 
@@ -59,7 +59,12 @@ class FixtureAuthority(Ledger):
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
             db.executescript("""
                 CREATE TABLE authority(instance TEXT NOT NULL);
-                CREATE TABLE previews(p TEXT,v INTEGER,a INTEGER,cutout TEXT,avatar TEXT,PRIMARY KEY(p,v,a));
+                CREATE TABLE originals(p TEXT,v INTEGER,a INTEGER,ref TEXT UNIQUE NOT NULL,
+                    png BLOB NOT NULL, PRIMARY KEY(p,v,a));
+                CREATE TABLE previews(p TEXT,v INTEGER,a INTEGER,cutout TEXT,avatar TEXT,
+                    original_ref TEXT NOT NULL,profile_ref TEXT UNIQUE,profile_png BLOB,
+                    CHECK((profile_ref IS NULL) = (profile_png IS NULL)),
+                    PRIMARY KEY(p,v,a));
                 CREATE TABLE limits(person INTEGER, monthly INTEGER);
                 CREATE TABLE grants(id TEXT PRIMARY KEY, starts INTEGER, expires INTEGER,
                     pictures INTEGER, amount INTEGER, ceiling INTEGER, model TEXT, active INTEGER);
