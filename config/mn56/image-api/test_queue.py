@@ -1,5 +1,6 @@
 """Explicit FLUX.2 generation settings and fal-issued queue URLs."""
 
+import hashlib
 import io
 import json
 import sqlite3
@@ -79,7 +80,8 @@ class GenerationTests(unittest.TestCase):
             },
         )
         plan = images.Policy(
-            images.Blocklist((), ()), "s", "v", "t", generation=params
+            images.Blocklist((), ()), "s", "v", "t", generation=params,
+            artwork={hashlib.sha256(b"x").hexdigest(): "badge"}
         ).plan(images.FreeRequest("x"))
         self.assertEqual((plan.params, plan.meta["generation"]), (params, params))
         # The stored copy must not alias the policy's dict.

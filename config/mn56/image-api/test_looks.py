@@ -18,6 +18,7 @@ class Looks(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.env = dict(BLEND_ENV, STATE_DIRECTORY=str(self.root), IMAGE_CALLERS=json.dumps(TOKENS),
                         IMAGE_BLOCKLIST=str(Path(__file__).with_name("blocklist.example.json")),
+                        IMAGE_ARTWORK_SHA256=json.dumps({hashlib.sha256(b"secret prompt").hexdigest(): "badge"}),
                         IMAGE_STYLE_ID="example", IMAGE_LORA_TRIGGER="trigger",
                         IMAGE_DAILY_PER_CALLER="5", IMAGE_DAILY_TOTAL="5",
                         IMAGE_COST_CENTS="6", IMAGE_BUDGET_CENTS="6",
@@ -83,11 +84,18 @@ class Looks(unittest.TestCase):
 
     def test_template(self):
         self.env["IMAGE_TEMPLATES"] = str(Path(__file__).with_name("templates.example.json"))
+        path = self.root / "badge.json"
+        spec = json.loads(Path(self.env["IMAGE_TEMPLATES"]).read_text())
+        template = spec["templates"]["example-wide"]
+        template["conditions"] = ["small badge"]
+        spec["templates"] = {"badge": template}
+        path.write_text(json.dumps(spec))
+        self.env["IMAGE_TEMPLATES"] = str(path)
         app = self.app()
-        fields = dict(prompt=None, mode="template", template="example-profile")
+        fields = dict(prompt=None, mode="template", template="badge")
         self.assertEqual(request(app, look="missing", **fields)[0], 400)
         self.assertEqual(request(app, look="sample", **fields)[0], 200)
-        self.assertTrue(self.sent[0]["prompt"].startswith("trigger, single character"))
+        self.assertTrue(self.sent[0]["prompt"].startswith("trigger, small badge"))
         self.assertEqual(self.sent[0]["loras"][0]["scale"], 0.65)
         self.assertEqual(request(app, look="none", **fields)[0], 409)
 

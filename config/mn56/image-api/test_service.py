@@ -45,6 +45,12 @@ def ticket(rid, app="fal-ai/flux-2/lora"):
     }
 
 
+class LegacyFixturePolicy(images.Policy):
+    """Exercise historical transport and policy fixtures independently of the artwork gate."""
+    def permits_artwork(self, request):
+        return True
+
+
 def policy(**overrides):
     templates = {
         "T1": images.Template(
@@ -53,7 +59,7 @@ def policy(**overrides):
             {axis: (axis + "-a", axis + "-b") for axis in images.AXES},
         )
     }
-    defaults = images.Policy(
+    defaults = LegacyFixturePolicy(
         images.Blocklist(("forbidden",), (("child", "nude"),)),
         "starlit",
         "v2-test",
@@ -305,7 +311,7 @@ class Tests(unittest.TestCase):
             ),
             response(PNG),
         ]
-        plan = images.Plan("draw", "square_hd", 7)
+        plan = dataclasses.replace(policy().plan(images.FreeRequest("draw")), seed=7)
         self.assertEqual(fal.result(fal.submit(plan)), PNG)
         post, status, _result, media = fal.http.request.call_args_list
         self.assertEqual(
@@ -396,7 +402,7 @@ class Tests(unittest.TestCase):
 
     def test_failed_queue_is_terminal(self):
         fal = Fal(ENV)
-        fal.read = Mock(
+        fal._request = Mock(
             side_effect=[
                 ticket("fake"),
                 {"status": "COMPLETED", "error": "private"},
@@ -406,7 +412,7 @@ class Tests(unittest.TestCase):
         for app in (self.app, service(self.root, fal, self.r2, 12, 6)):
             code, body = request(app)
             self.assertEqual((code, body["state"]), (422, "failed"))
-        self.assertEqual(fal.read.call_count, 2)
+        self.assertEqual(fal._request.call_count, 2)
         self.assertEqual(self.rows(), [(6, "fake", "failed", None)])
         self.r2.store.assert_not_called()
 

@@ -24,7 +24,7 @@ def edit_helpers():
     return module
 
 
-def validate_png(data):
+def validate_png(data, *, size=SIZE):
     # Restrict to metadata-free, non-interlaced RGB8. Validate all scanlines
     # with bounded inflation, including filter bytes and the end of the stream.
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -39,7 +39,7 @@ def validate_png(data):
             raise ValueError
         chunk = data[pos + 8:end]
         if pos == 8:
-            if kind != b"IHDR" or chunk != struct.pack(">IIBBBBB", *SIZE, 8, 2, 0, 0, 0):
+            if kind != b"IHDR" or chunk != struct.pack(">IIBBBBB", *size, 8, 2, 0, 0, 0):
                 raise ValueError
         elif kind == b"IDAT":
             compressed.extend(chunk)
@@ -48,8 +48,8 @@ def validate_png(data):
         else:
             raise ValueError
         pos = end + 4
-    stride = 1 + SIZE[0] * 3
-    expected = stride * SIZE[1]
+    stride = 1 + size[0] * 3
+    expected = stride * size[1]
     decoder = zlib.decompressobj()
     raw = decoder.decompress(compressed, expected + 1)
     if (len(raw) != expected or not decoder.eof or decoder.unused_data

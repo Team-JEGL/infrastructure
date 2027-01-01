@@ -222,6 +222,11 @@ class Fal:
         )
 
     def read(self, url, payload=None, media=False, edit=False):
+        if payload is not None and not (self.model == "fal-ai/flux-2" and url == QUEUE + self.model):
+            raise ValueError
+        return self._request(url, payload, media, edit)
+
+    def _request(self, url, payload=None, media=False, edit=False):
         headers = {}
         if not media:
             key = self.edit_key if edit else self.key
@@ -258,7 +263,8 @@ class Fal:
     def submit(self, plan):
         edit = plan.reference is not None
         if (
-            not self.ready(edit)
+            plan.reviewed != (plan.prompt, edit)
+            or not self.ready(edit)
             or type(plan.seed) is not int
             or not isinstance(plan.image_size, str)
             or plan.image_size not in SIZES
@@ -273,7 +279,7 @@ class Fal:
             extra["image_urls"] = [
                 "data:image/png;base64," + base64.b64encode(plan.reference).decode()
             ]
-        return queue_ticket(self.read(
+        return queue_ticket(self._request(
             QUEUE + endpoint,
             {
                 "prompt": plan.prompt,

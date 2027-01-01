@@ -107,6 +107,9 @@ class Service:
             if policy.blocked(request):
                 raise images.Rejected("blocked")
         except images.Rejected as exc:
+            if (exc.code == "artwork_only" and getattr(request, "reference_id", None)
+                    and request.reference_id not in self.registry):
+                return 400, {"error": "unknown_reference"}
             if exc.code == "blocked":
                 print("blocked", caller, flush=True)
             return 400, {"error": exc.code}
