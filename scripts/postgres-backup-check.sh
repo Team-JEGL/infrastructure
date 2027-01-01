@@ -42,11 +42,11 @@ expect_fail() {
   mkdir "$work/age"
   cp scripts/age-archive.sh "$work/age/"
   cd "$work/age"
-  # shellcheck disable=SC2329 # Called by the child Bash process via export -f.
   uname() { echo "$machine"; }
   export -f uname
   export machine
   for machine in aarch64 x86_64; do
+    [[ $(uname -m) == "$machine" ]]
     if [[ $machine == aarch64 ]]; then arch=arm64; else arch=amd64; fi
     archive="age-v1.2.1-linux-$arch.tar.gz"
     [[ $(bash age-archive.sh) == "$archive" ]]
