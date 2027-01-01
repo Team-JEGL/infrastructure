@@ -16,8 +16,8 @@ pg_dumpall --roles-only --no-role-passwords로 역할과 멤버십을 저장한�
 - Python 3.12 가상환경에서
   `/opt/offsite/bin/pip install --require-hashes -r scripts/postgres-offsite-requirements.txt`로 설치한다.
   공개키 파일과 인증된 스트림 암호화를 지원해 무인 실행에 적합한 age를 사용한다.
-  Linux amd64에서 [고정 릴리스](https://github.com/FiloSottile/age/releases/tag/v1.2.1)의
-  age-v1.2.1-linux-amd64.tar.gz를 받아 `sha256sum -c scripts/age.sha256` 성공 후에만
+  Linux amd64·arm64에서 `bash scripts/age-archive.sh`가 출력한 파일만 [공식 고정 릴리스](https://github.com/FiloSottile/age/releases/tag/v1.2.1)에서 새 임시 폴더에 받는다.
+  `bash scripts/age-archive.sh "$work"`로 해당 아키텍처의 SHA-256 한 건을 검증한 뒤에만
   압축을 풀고 age와 age-keygen을 /usr/local/bin에 설치한다.
   격리된 복구 기기에서 umask 077 후 `age-keygen -o identity`, `age-keygen -y identity >recipient`.
   개인키는 암호화된 오프라인 매체 두 곳에 보관하고 이전 키도 보존 만료까지 유지한다.
