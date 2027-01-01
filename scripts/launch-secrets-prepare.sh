@@ -31,9 +31,8 @@ issue user user-service.internal
 issue notification notification-service.internal
 issue web-bff web-bff.internal
 issue client-jwks client-jwks.internal
-for name in bff-client-ca; do
-  openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=$name" -keyout "$name.key" -out "$name.crt" 2>/dev/null
-done
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj /CN=bff-client-ca \
+  -keyout bff-client-ca.key -out bff-client-ca.crt 2>/dev/null
 client() { # FILE CA NAME
   openssl req -newkey rsa:2048 -nodes -subj "/CN=$3" -keyout "$1.key" -out "$1.csr" 2>/dev/null
   openssl x509 -req -in "$1.csr" -CA "$2.crt" -CAkey "$2.key" -days 365 \
