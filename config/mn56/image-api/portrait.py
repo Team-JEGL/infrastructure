@@ -94,13 +94,15 @@ def inspect_reply(reply, model):
     outputs = reply["images"]
     require(type(outputs) is list and len(outputs) == 1)
     png(outputs[0], (1024, 1024))
-    safety = reply.get("has_nsfw_concepts")
+    if "has_nsfw_concepts" not in reply:
+        return "quarantine"
+    safety = reply["has_nsfw_concepts"]
     if type(safety) is list and len(safety) == 1:
         if safety[0] is True:
             return "refused"
         if safety[0] is False:
             return "review"
-    return "quarantine"
+    return "invalid_safety"
 
 
 class PortraitV1:
@@ -126,9 +128,9 @@ class PortraitV1:
         try:
             reply = self.provider._submit(model, parts, reference, reason)
             state = inspect_reply(reply, model)
-            original = None if state == "refused" else reply["images"][0]
+            original = reply["images"][0] if state in ("review", "quarantine") else None
             Ledger().finish(key, state, original)
-            if state == "refused":
+            if state in ("refused", "invalid_safety"):
                 return None, "SAFETY" if "has_nsfw_concepts" in reply else "REJECTED"
             return state, None
         except TimeoutError:
@@ -191,7 +193,7 @@ class PortraitAdapterV1:
         state, error = self.port._generate(key)
         if error:
             return failure(error)
-        if state != "review":
+        if state not in ("review", "quarantine"):
             return failure("SAFETY")
         try:
             safe, quality, profile = self.reviews[key]

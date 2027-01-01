@@ -32,6 +32,36 @@ class Looks(unittest.TestCase):
         app.storage.store = Mock()
         return app
 
+    def test_chronicle_registration_and_style(self):
+        prompt = "synthetic landscape"
+        self.env.update(IMAGE_ARTWORK_SHA256=json.dumps({
+            hashlib.sha256(prompt.encode()).hexdigest(): "chronicle-illustration"}),
+            IMAGE_LOOKS='{"weak":{"v0001":0.5,"v0002":0.15},"other":{"v0001":0.5}}')
+        app = self.app()
+        approved = dict(prompt=prompt, look="weak", image_size="landscape_16_9")
+        for override in (dict(prompt="profile"), dict(look="none"), dict(look="other"),
+                         dict(image_size="square_hd"), dict(purpose="chronicle-illustration")):
+            self.assertEqual(request(app, **{**approved, **override})[0], 400)
+        self.assertEqual(request(app, prompt=prompt, image_size="landscape_16_9")[0], 400)
+        self.assertEqual(request(app, prompt=None, mode="template", template="chronicle-illustration",
+                                 look="weak")[0], 400)
+        self.assertFalse(self.sent)
+        self.assertEqual(request(app, **approved)[0], 200)
+        self.assertEqual([entry["scale"] for entry in self.sent[0]["loras"]], [0.5, 0.15])
+        self.assertEqual(self.sent[0]["image_size"], "landscape_16_9")
+
+    def test_chronicle_weak_alias_is_not_enough(self):
+        self.env["IMAGE_ARTWORK_SHA256"] = json.dumps({
+            hashlib.sha256(b"synthetic").hexdigest(): "chronicle-illustration"})
+        for looks in ("{}", '{"weak":{"v0001":0.5}}', '{"weak":{"v0001":0.5,"v0002":0.3}}'):
+            self.env["IMAGE_LOOKS"] = looks
+            app = self.app()
+            self.assertEqual(request(app, prompt="synthetic", look="weak", image_size="landscape_16_9")[0], 400)
+            self.assertFalse(self.sent)
+        self.env["IMAGE_ARTWORK_SHA256"] = json.dumps({"a" * 64: "profile"})
+        with self.assertRaises(SystemExit):
+            self.app()
+
     def test_selection(self):
         app = self.app()
         code, result = request(app, look="sample")

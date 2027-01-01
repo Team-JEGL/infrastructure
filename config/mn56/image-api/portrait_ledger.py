@@ -123,11 +123,13 @@ class Ledger:
         return model, reason
 
     def finish(self, key, state, original):
-        require(state in ("review", "quarantine", "refused"))
+        require(state in ("review", "quarantine", "refused", "invalid_safety"))
+        # Older quarantine rows also included malformed signals. Never release those.
+        stored_state = "missing_signal" if state == "quarantine" else state
         with closing(self.connect()) as db, db:
             require(db.execute("""UPDATE jobs SET state=?
                 WHERE p=? AND v=? AND a=? AND g=? AND ref=? AND state='unknown'""",
-                               (state, *key)).rowcount == 1)
+                               (stored_state, *key)).rowcount == 1)
 
             if state in ("review", "quarantine"):
                 db.execute("INSERT INTO originals VALUES(?,?,?,?,?)",
@@ -146,7 +148,7 @@ class Ledger:
             ).fetchone():
                 state = "redraw"
             require(db.execute("""UPDATE jobs SET state=?,reason=?
-                WHERE p=? AND v=? AND a=? AND g=? AND ref=? AND state IN ('review','quarantine')""",
+                WHERE p=? AND v=? AND a=? AND g=? AND ref=? AND state IN ('review','missing_signal')""",
                                (state, reason if state == "redraw" else None, *key)).rowcount == 1)
             if state == "private_preview":
                 # The original was captured at submission. The cutout is intermediate only.

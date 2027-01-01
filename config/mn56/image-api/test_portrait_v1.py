@@ -108,12 +108,57 @@ class Contract(unittest.TestCase):
         self.assertFalse(self.query("SELECT * FROM jobs"))
         self.assertEqual(self.provider.submissions, 0)
 
-    def test_missing_or_unsafe_signal_never_previews(self):
+    def test_missing_signal_requires_independent_passes(self):
         self.grant()
         self.provider.reply = fixture()
-        self.assertEqual(self.adapter.prepare(JOB), verdict("SAFETY"))
-        self.assertEqual(self.query("SELECT state FROM jobs"), [("quarantine",)])
+        result = self.adapter.prepare(JOB)
+        self.assertEqual(result["status"], "private_preview")
+        self.assertEqual(self.query("SELECT png FROM originals WHERE ref=?", (result["original_ref"],)), [(OUTPUT,)])
+        self.assertEqual(self.query("SELECT profile_png FROM previews WHERE profile_ref=?",
+                                    (result["profile_ref"],)), [(PROFILE,)])
+        self.assertEqual(self.provider.submissions, 1)
+
+    def test_missing_signal_without_clear_verdicts(self):
+        for review in (None, (None, GOOD, PROFILE), (1, GOOD, PROFILE), (False, GOOD, PROFILE),
+                       (True, {}, PROFILE), (True, dict(GOOD, face=None), PROFILE),
+                       (True, dict(GOOD, hands=1), PROFILE)):
+            with self.subTest(review_type=type(review)):
+                self.setup_fixture()
+                self.grant()
+                self.provider.reply = fixture()
+                self.reviews.clear()
+                if review is not None:
+                    self.reviews[authority.parse(JOB)] = review
+                self.assertEqual(self.adapter.prepare(JOB), verdict("SAFETY"))
+                self.assertFalse(self.query("SELECT * FROM previews"))
+                self.assertEqual(self.provider.submissions, 1)
+
+    def test_missing_signal_quality_defect_is_not_a_preview(self):
+        self.grant()
+        self.provider.reply = fixture()
+        self.redraw("crop")
+
+    def test_ambiguous_legacy_quarantine_stays_closed(self):
+        self.grant()
+        self.provider.reply = fixture()
+        self.assertEqual(self.port.generate(JOB), "quarantine")
+        with self.db.connect() as db:
+            db.execute("UPDATE jobs SET state='quarantine' WHERE state='missing_signal'")
+        db.close()
+        self.assertEqual(self.port.review(JOB, safe=True, quality=GOOD), "default_notify")
         self.assertFalse(self.query("SELECT * FROM previews"))
+
+    def test_malformed_signal_cannot_be_released(self):
+        for value in (None, False, [], [0], [None], ["false"], [False, False], {}):
+            with self.subTest(value=value):
+                self.setup_fixture()
+                self.grant()
+                self.provider.reply = fixture(has_nsfw_concepts=value)
+                self.assertEqual(self.adapter.prepare(JOB), verdict("SAFETY"))
+                self.assertEqual(self.query("SELECT state FROM jobs"), [("invalid_safety",)])
+                self.assertEqual(self.port.review(JOB, safe=True, quality=GOOD), "default_notify")
+                self.assertFalse(self.query("SELECT * FROM previews"))
+                self.assertFalse(self.query("SELECT * FROM originals"))
 
     def test_explicit_unsafe_result(self):
         self.grant()

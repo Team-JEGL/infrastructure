@@ -334,7 +334,9 @@ class Policy:
         if type(request) is TemplateRequest:
             return artwork_scope.permits_template(request.template, request.text)
         return (type(request) is FreeRequest and request.reference_id is None
-                and artwork_scope.permits_prompt(request.prompt, self.artwork))
+                and artwork_scope.permits_prompt(
+                    request.prompt, self.artwork, look=request.look, image_size=request.image_size,
+                    weights=self.looks.get(request.look)))
 
     @classmethod
     def from_env(cls, env):

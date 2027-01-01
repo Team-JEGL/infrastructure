@@ -30,7 +30,7 @@ class Unknown(Exception):
     """The image API itself does not know whether fal took the job. It never submits that job again."""
 
 
-def check_body(body):
+def check_body(body, loras=None):
     # Local preflight only. The service independently checks its own registry.
     try:
         if body.get("mode") == "template" and set(body) <= {"mode", "template", "look"}:
@@ -38,8 +38,16 @@ def check_body(body):
                 return
         if body.get("mode") == "free" and set(body) <= {"mode", "prompt", "image_size", "look"}:
             entries = artwork.registry(os.environ.get("IMAGE_ARTWORK_SHA256", "{}"))
-            if artwork.permits_prompt(body.get("prompt"), entries):
-                return
+            # The wire body has no LoRA weights. Check the plan before sending,
+            # and let image-api verify its own resolved weights independently.
+            style = dict(look=body.get("look"), image_size=body.get("image_size"))
+            if loras is None:
+                if artwork.prompt_scope(body.get("prompt"), entries, **style):
+                    return
+            else:
+                weights = {item["version"]: item["scale"] for item in check_loras(loras)}
+                if artwork.permits_prompt(body.get("prompt"), entries, weights=weights, **style):
+                    return
     except (ValueError, TypeError, AttributeError):
         pass
     raise Stop("R-21: unregistered artwork")
@@ -54,7 +62,7 @@ def request_body(item):
         body = dict(mode="free", prompt=item["prompt"], image_size=item["image_size"])
     if "look" in item:
         body["look"] = item["look"]
-    check_body(body)
+    check_body(body, check_loras(item.get("loras", [])))
     return body
 
 

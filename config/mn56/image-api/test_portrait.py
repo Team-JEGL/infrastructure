@@ -260,7 +260,7 @@ class PortraitTests(unittest.TestCase):
         self.assertEqual(worker((self.path, 0))[1], 0)
         self.assertEqual(self.rows("SELECT sum(cost) FROM jobs"), [(90,)])
         self.provider.reply = fixture(has_nsfw_concepts=[0])
-        self.assertEqual(self.port.generate(job(9)), "quarantine")
+        self.assertEqual(self.port.generate(job(9)), "default_notify")
         self.assertEqual(self.port.review(job(9), safe=False, quality=GOOD), "default_notify")
         self.assertEqual(self.port.generate(job(9, attempt=2)), "default_notify")
 

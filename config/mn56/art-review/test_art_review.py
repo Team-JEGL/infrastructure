@@ -1964,6 +1964,19 @@ class ArtworkScope(unittest.TestCase):
             self.assertEqual(fal.edits, [])
             self.assertEqual(self.result("new")["status"], "person")
 
+    def test_chronicle_registered_landscape_only(self):
+        prompt = "synthetic landscape"
+        os.environ["IMAGE_ARTWORK_SHA256"] = json.dumps({
+            hashlib.sha256(prompt.encode()).hexdigest(): "chronicle-illustration"})
+        item = dict(prompt=prompt, look="weak", image_size="landscape_16_9",
+                    loras=[dict(version="v0001", scale=0.5), dict(version="v0002", scale=0.15)])
+        self.assertEqual(draw.request_body(item), dict(mode="free", prompt=prompt,
+                                                       look="weak", image_size="landscape_16_9"))
+        for change in (dict(look="none"), dict(image_size="square_hd"), dict(prompt="profile"),
+                       dict(loras=ONE), dict(template="chronicle-illustration")):
+            with self.assertRaises(Stop):
+                draw.request_body(dict(item, **change))
+
     def test_unapproved_batch_before_key_and_intent(self):
         for extra in (dict(prompt="person"), dict(template="portrait"), dict(template="badge", prompt="person"),
                       dict(template="profile-frame", text="person"), dict(prompt="badge", purpose="badge")):
