@@ -37,6 +37,29 @@ expect_fail() {
   fi
 }
 
+# Use synthetic files to test both architectures without fetching release assets.
+(
+  mkdir "$work/age"
+  cp scripts/age-archive.sh "$work/age/"
+  cd "$work/age"
+  # shellcheck disable=SC2329 # Called by the child Bash process via export -f.
+  uname() { echo "$machine"; }
+  export -f uname
+  export machine
+  for machine in aarch64 x86_64; do
+    if [[ $machine == aarch64 ]]; then arch=arm64; else arch=amd64; fi
+    archive="age-v1.2.1-linux-$arch.tar.gz"
+    [[ $(bash age-archive.sh) == "$archive" ]]
+    printf '%s' "$arch" >"$archive"
+    sha256sum "$archive" >>age.sha256
+    bash age-archive.sh .
+    echo damaged >>"$archive"
+    if bash age-archive.sh . >/dev/null 2>&1; then exit 1; fi
+  done
+  machine=unknown
+  expect_fail 1 "$work/unsupported" 'Unsupported age architecture' bash age-archive.sh
+)
+
 expect_restore_fail() {
   local expected_rc=$1 expected_calls=$2 out_file=$3 expected_msg=$4
   shift 4
