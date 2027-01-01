@@ -104,6 +104,13 @@ def load_plan(path):
             raise Stop("plan: picture name")
         names.add(item["name"])
         common = {"name", "prompt", "subject", "hands", "look"}
+        if "template" in item:
+            if set(item) - {"name", "template", "loras", "look", "subject", "hands"}:
+                raise Stop("plan: fixed artwork template only")
+            draw.check_body(dict(mode="template", template=item["template"]))
+            # A local label for historical metadata checks. No prompt goes on the wire.
+            item["prompt"] = item["template"]
+            common.add("template")
         stored = {"image", *STORED}
         if not {"name", "prompt"} <= set(item) or not (
                 {"loras"} <= set(item) <= common | {"image_size", "loras"} or stored <= set(item) <= common | stored):
@@ -289,6 +296,8 @@ class Picture:
             return None
         client = self.tools["client"]
         if last is None:
+            if step.startswith("edit-"):
+                fal_edit.require_new_artwork()
             if not self.tools["budget"].allows(self.ledger, usd + reserve):
                 raise NoBudget
             self.ledger.add(k=step, event="intent", usd_estimate=usd, **facts)
@@ -355,6 +364,7 @@ class Picture:
             facts = {k: self.item[k] for k in STORED}
         else:
             draw.check_style(self.item)
+            draw.request_body(self.item)
             if any(r["event"] == "style_mismatch" for r in self.ledger.attempts().get("draw", [])):
                 raise Halt("recorded image API LoRA mismatch; nothing sent")
             if self.ledger.attempts().get("draw"):
@@ -422,6 +432,8 @@ class Picture:
         """The composite, or None. Pixels outside the mask are checked to be unchanged."""
         import hands
         import parts
+        if step not in self.ledger.attempts():
+            fal_edit.require_new_artwork()
         alpha, box, record = parts.region(image, part, arms)
         size = (box[2] - box[0], box[3] - box[1])
         plan = edit_plan(self.plan, self.item, facts, reviewer.fix_text(part["kind"], issues, self.item["hands"]))
@@ -538,6 +550,9 @@ class Picture:
             if entry["state"] != "broken" or k == MAX_EDITS:
                 continue
             k += 1
+            # Existing tickets may still be collected. Never start another edit.
+            if not fal_edit.new_artwork_allowed() and f"edit-{k}" not in self.ledger.attempts():
+                return image
             try:
                 candidate = self.redraw(f"edit-{k}", k, image, facts, part, entry["before"]["issues"], arms)
             except NoBudget:
@@ -687,6 +702,8 @@ def cmd_look(args, models=None):
 
 def confirm_text(plan, budget, out):
     todo = [p for p in plan["pictures"] if "image" not in p and not (Path(out) / p["name"] / "source.json").exists()]
+    if not fal_edit.new_artwork_allowed():
+        return f"{len(todo)} approved artwork requests and review. No new edits. Budget ${budget.limit:.2f}."
     return (f"batch {plan['batch']}: {len(plan['pictures'])} picture(s), {len(todo)} to draw, reviewer {plan['reviewer']}\n"
             f"counted so far ${budget.total():.4f}; this batch stops at an estimated ${budget.limit:.2f} "
             f"(${MAX_PICTURE_USD:.2f} and {MAX_EDITS} redraws per picture)")
@@ -727,9 +744,14 @@ def cmd_run(args, confirm=tty_confirm, client_factory=reviewer.Client, models=No
             raise
         budget.check()
         budget.check_actual()
-        tools = dict(models=models or hands.Models(args.models), budget=budget, draw=drawing or {},
-                     r2=fal_edit.r2_credentials(args.r2_env) if any(p["loras"] for p in plan["pictures"]) else None)
-        if any("image" not in p for p in plan["pictures"]):
+        pending_draws = [p for p in plan["pictures"] if "image" not in p
+                         and not (out / p["name"] / "source.json").exists()]
+        for item in pending_draws:
+            draw.request_body(item)
+        tools = dict(models=models or hands.Models(args.models), budget=budget, draw=drawing or {}, r2=None)
+        if fal_edit.new_artwork_allowed() and any(p["loras"] for p in plan["pictures"]):
+            tools["r2"] = fal_edit.r2_credentials(args.r2_env)
+        if pending_draws:
             tools["token"] = fal_edit.read_env(args.token_env, ("IMAGE_TOKEN",))["IMAGE_TOKEN"]
         tools["client"] = client_factory(fal_edit.edit_key(args.edit_env))
         message = confirm_text(plan, budget, out)

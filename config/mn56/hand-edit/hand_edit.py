@@ -274,12 +274,14 @@ def finish(out, plan, ledger, fal, k, ticket, image):
 
 
 def cmd_run(args, confirm=tty_confirm, fal_factory=fal_edit.Fal):
+    fal_edit.require_new_artwork()
     out = private_folder(args.out)
     with folder_lock(out):
         return run_locked(out, args, confirm, fal_factory)
 
 
 def run_locked(out, args, confirm, fal_factory):
+    fal_edit.require_new_artwork()
     plan = load_plan(args.plan)
     image, sha = read_image(plan["image"], plan["image_sha256"])
     ledger = fal_edit.Ledger(str(out))

@@ -21,6 +21,8 @@ from test_starlit import chunk
 
 class Manual(unittest.TestCase):
     def setUp(self):
+        # Exercise historical receipt/recovery logic with the exchange mocked.
+        self.enterContext(patch("transfer.require_new_submission"))
         # Reuse the synthetic transport and private ledger, never a provider.
         test_training.Integration.setUp(self)
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1033,6 +1035,9 @@ class Manual(unittest.TestCase):
 
 
 class Diagnostics(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("transfer.require_new_submission"))
+
     def test_fal_reasons(self):
         for body, reason in [
                 (b'{"detail":"User is locked. Reason: Exhausted balance"}', "balance"),

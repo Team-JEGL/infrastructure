@@ -167,6 +167,9 @@ class Flow(unittest.TestCase):
     HAND = ((400, 600, 500, 700), 0.9)
 
     def setUp(self):
+        # Keep all legacy flow assertions against fake drawing/edit providers.
+        self.enterContext(mock.patch.object(fal_edit, "new_artwork_allowed", return_value=True))
+        self.enterContext(mock.patch.object(draw, "check_body"))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
@@ -1922,6 +1925,70 @@ class Pieces(unittest.TestCase):
         rows = [((20 + 120 * n, 300, 90 + 120 * n, 370 + n), 0.9) for n in range(8)]
         kept, left, _ = parts.find(FakeModels(rows), picture())
         self.assertEqual((len(kept), len(left)), (6, 2))
+
+
+class ArtworkScope(unittest.TestCase):
+    """Production admission checks with only the underlying I/O mocked."""
+    HAND = Flow.HAND
+    item, plan, run_, result, drawn = Flow.item, Flow.plan, Flow.run_, Flow.result, Flow.drawn
+
+    def setUp(self):
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.out = self.dir / "out"
+        self.data = png(picture())
+        self.confirmed = []
+        self.enterContext(mock.patch.dict(os.environ, {"IMAGE_ARTWORK_SHA256": "{}"}))
+        self.read = self.enterContext(mock.patch.object(fal_edit, "read_env", return_value={"IMAGE_TOKEN": TOKEN}))
+        self.key = self.enterContext(mock.patch.object(fal_edit, "edit_key", return_value=KEY))
+        self.enterContext(mock.patch.object(fal_edit, "r2_credentials", side_effect=AssertionError))
+
+    def test_templates_and_registered_prompt_only(self):
+        prompt = "small blue badge"
+        os.environ["IMAGE_ARTWORK_SHA256"] = json.dumps({hashlib.sha256(prompt.encode()).hexdigest(): "badge"})
+        for name in ("badge", "profile-frame", "registered"):
+            self.out = self.dir / name
+            item = dict(name="new", loras=ONE)
+            status, reply = self.drawn()
+            if name == "registered":
+                item["prompt"] = prompt
+                expected = dict(mode="free", prompt=prompt, image_size="square_hd")
+            else:
+                item["template"] = name
+                expected = dict(mode="template", template=name)
+                reply["metadata"]["template_id"] = name
+            call = mock.Mock(return_value=(status, reply))
+            fal = FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}])
+            self.assertEqual(self.run_(fal, item, drawing=dict(call=call, get=lambda _: self.data)), 0)
+            self.assertEqual(call.call_args.args[2], expected)
+            self.assertEqual(len(fal.reviews), 1)
+            self.assertEqual(fal.edits, [])
+            self.assertEqual(self.result("new")["status"], "person")
+
+    def test_unapproved_batch_before_key_and_intent(self):
+        for extra in (dict(prompt="person"), dict(template="portrait"), dict(template="badge", prompt="person"),
+                      dict(template="profile-frame", text="person"), dict(prompt="badge", purpose="badge")):
+            with self.assertRaises(Stop):
+                self.run_(FakeFal([]), dict(name="new", loras=ONE, **extra))
+        self.key.assert_not_called()
+        self.read.assert_not_called()
+        self.assertFalse(list(self.out.rglob("ledger.jsonl")))
+        with mock.patch.object(draw.http.client, "HTTPConnection") as connection:
+            with self.assertRaises(Stop):
+                draw.post("fixture", "k", dict(mode="free", prompt="portrait"))
+            connection.assert_not_called()
+
+    def test_existing_source_review_only(self):
+        fal = FakeFal([{"parts": {"hand-1": bad("melted")}, "whole": OK}])
+        self.assertEqual(self.run_(fal), 0)
+        self.assertEqual(len(fal.reviews), 1)
+        self.assertEqual(fal.edits, [])
+        self.assertEqual(self.result()["status"], "person")
+        self.assertEqual(self.run_(FakeFal([])), 0)
+        self.read.assert_not_called()
+        client = reviewer.Client("fixture", mock.Mock())
+        with self.assertRaises(Stop):
+            client.submit({})
+        client.transport.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,19 +1,22 @@
 import json
 import multiprocessing
+import os
+import secrets
 import sqlite3
 import struct
 import tempfile
 import unittest
 import zlib
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
 import images
+import portrait_ledger as authority
 from portrait import CHECKS, MockProvider, PortraitV1, QUEUE
-from portrait_ledger import KST, Ledger, MODELS
+from portrait_ledger import KST, Ledger, MODELS, identifier, positive, require
 from service import build_app
 from test_service import ENV, TOKENS, request
 
@@ -43,22 +46,81 @@ def fixture(model=MODELS[0], **changes):
                    response_url=url, images=[OUTPUT]), **changes}
 
 
+class FixtureAuthority(Ledger):
+    """Only synthetic tests can provision a new ledger or register grants."""
+    def initialize(self, person_usd_micro, month_usd_micro):
+        require(positive(person_usd_micro) and positive(month_usd_micro))
+        require(authority.DATABASE.is_relative_to(Path(tempfile.gettempdir()).resolve())
+                and authority.PIN.parent == authority.DATABASE.parent)
+        require(not authority.PIN.exists())
+        path = authority.DATABASE
+        path.touch(mode=0o600, exist_ok=False)
+        instance = secrets.token_hex(32)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+            db.executescript("""
+                CREATE TABLE authority(instance TEXT NOT NULL);
+                CREATE TABLE previews(p TEXT,v INTEGER,a INTEGER,cutout TEXT,avatar TEXT,PRIMARY KEY(p,v,a));
+                CREATE TABLE limits(person INTEGER, monthly INTEGER);
+                CREATE TABLE grants(id TEXT PRIMARY KEY, starts INTEGER, expires INTEGER,
+                    pictures INTEGER, amount INTEGER, ceiling INTEGER, model TEXT, active INTEGER);
+                CREATE TABLE scope(g TEXT, p TEXT, v INTEGER, ref TEXT, attempts INTEGER,
+                    PRIMARY KEY(g,p,v));
+                CREATE TABLE jobs(p TEXT, v INTEGER, a INTEGER, g TEXT, ref TEXT,
+                    month TEXT, cost INTEGER, state TEXT, reason TEXT,
+                    PRIMARY KEY(p,v,a));
+            """)
+            db.execute("INSERT INTO authority VALUES(?)", (instance,))
+            db.execute("INSERT INTO limits VALUES(?,?)", (person_usd_micro, month_usd_micro))
+
+        with authority.PIN.open("x") as target:
+            target.write(authority.identity() + instance)
+        authority.PIN.chmod(0o400)
+
+    def register(self, grant, scope, *, starts, expires, pictures, amount, ceiling,
+                 model=MODELS[0]):
+        """Trusted fixture setup only. No replace/upsert or implicit grant creation."""
+        require(identifier(grant) and model in MODELS and scope
+                and all(map(positive, (starts, expires, pictures, amount, ceiling)))
+                and starts < expires)
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT INTO grants VALUES(?,?,?,?,?,?,?,1)",
+                       (grant, starts, expires, pictures, amount, ceiling, model))
+            for p, v, ref, attempts in scope:
+                require(identifier(p) and positive(v) and identifier(ref)
+                        and positive(attempts) and attempts <= 2)
+                db.execute("INSERT INTO scope VALUES(?,?,?,?,?)", (grant, p, v, ref, attempts))
+
+    def revoke(self, grant):
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE grants SET active=0 WHERE id=?", (grant,))
+
+
+@contextmanager
+def isolated(path):
+    with (patch.object(authority, "DATABASE", path),
+          patch.object(authority, "PIN", path.parent / "pin"),
+          patch.object(authority, "PIN_OWNER", os.geteuid())):
+        yield
+
+
 def worker(args):
     path, i = args
     provider = MockProvider(fixture())
-    port = PortraitV1(Ledger(path), {"r": PARTS}, REF, provider, simulate=True, clock=lambda: NOW)
-    return port.generate(job(i)), provider.submissions
+    port = PortraitV1({"r": PARTS}, REF, provider, simulate=True)
+    with isolated(path), patch.object(authority, "time", return_value=NOW):
+        return port.generate(job(i)), provider.submissions
 
 
 class PortraitTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.root / "ledger.db"
-        self.db = Ledger(self.path)
+        self.enterContext(isolated(self.path))
+        self.db = FixtureAuthority()
         self.provider = MockProvider(fixture())
         self.now = NOW
-        self.port = PortraitV1(self.db, {"r": PARTS}, REF, self.provider,
-                               simulate=True, clock=lambda: self.now)
+        self.enterContext(patch.object(authority, "time", side_effect=lambda: self.now))
+        self.port = PortraitV1({"r": PARTS}, REF, self.provider, simulate=True)
 
     def grant(self, name="g", **changes):
         options = dict(starts=NOW-10, expires=NOW+10, pictures=6, amount=100, ceiling=10)
@@ -114,7 +176,7 @@ class PortraitTests(unittest.TestCase):
 
     def test_off_scope_expiry_and_invalid_limits(self):
         self.db.initialize(100, 100)
-        self.assertEqual(PortraitV1(self.db, {}, REF, self.provider).generate(job()), "off")
+        self.assertEqual(PortraitV1({}, REF, self.provider).generate(job()), "off")
         for value in (True, None, 0, -1, 1.1, 2**63):
             with self.assertRaises(ValueError):
                 self.grant(ceiling=value)
@@ -297,3 +359,99 @@ class PortraitTests(unittest.TestCase):
             self.assertEqual(self.port.generate(job()), "default_notify")
         self.assertEqual(captured.getvalue(), "")
         self.assertNotIn(b"synthetic", self.path.read_bytes())
+
+    def test_fixed_execution_authority(self):
+        self.db.initialize(100, 100)
+        self.grant(pictures=1)
+        self.assertEqual(self.port.generate(job()), "quarantine")
+        with self.assertRaises(TypeError):
+            Ledger(self.root / "other.db")
+        with self.assertRaises(TypeError):
+            PortraitV1({}, REF, self.provider, ledger=self.db)
+        self.assertFalse(hasattr(Ledger(), "initialize"))
+        self.assertFalse(hasattr(Ledger(), "register"))
+        with self.assertRaises(ValueError):
+            self.db.initialize(100, 100)
+        with patch.dict(os.environ, {"STATE_DIRECTORY": str(self.root / "other")}):
+            self.assertEqual(worker((self.path, 1))[1], 0)
+        self.assertEqual(self.port.generate(job(1, path="other")), "default_notify")
+        backup = self.root / "saved"
+        self.path.rename(backup)
+        self.assertEqual(worker((self.path, 1))[1], 0)
+        self.assertFalse(self.path.exists())
+        with self.assertRaises(ValueError):
+            self.db.initialize(100, 100)
+        self.path.symlink_to(backup)
+        self.assertEqual(worker((self.path, 1))[1], 0)
+        self.path.unlink()
+        backup.rename(self.path)
+        authority.PIN.unlink()
+        self.assertEqual(worker((self.path, 1))[1], 0)
+        self.assertFalse(authority.PIN.exists())
+
+    def test_replacement_rejected_even_after_restart(self):
+        self.db.initialize(100, 100)
+        self.grant(pictures=1)
+        self.assertEqual(self.port.generate(job()), "quarantine")
+        alternate = self.root / "other"
+        alternate.mkdir(mode=0o700)
+        other = alternate / self.path.name
+        with isolated(other):
+            self.db.initialize(100, 100)
+            self.grant()
+        with patch.object(authority, "DATABASE", other):
+            self.assertEqual(self.port.generate(job(1)), "default_notify")
+        # Same inode, different database instance.
+        self.path.write_bytes(other.read_bytes())
+        self.assertEqual(worker((self.path, 1))[1], 0)
+        other.replace(self.path)
+        self.assertEqual(worker((self.path, 1))[1], 0)
+        self.assertEqual(self.provider.submissions, 1)
+
+    def test_exact_legacy_result_lookup_never_creates_job(self):
+        app = build_app(dict(ENV, STATE_DIRECTORY=str(self.root), IMAGE_CALLERS=json.dumps(TOKENS),
+                             IMAGE_BLOCKLIST=str(Path(__file__).with_name("blocklist.example.json"))))
+        digest = images.digest(images.FreeRequest("old portrait"))
+        with closing(app.connect()) as db:
+            db.execute("INSERT INTO jobs(caller,idem,digest,id,state) VALUES(?,?,?,?,?)",
+                       ("backend", "one", digest, "fixture", "stored"))
+        with patch.object(app.storage, "sign", return_value="private"), patch.object(
+                app.fal, "submit") as submit, patch.object(app.fal, "read") as read:
+            self.assertEqual(request(app, prompt="old portrait")[0], 200)
+            self.assertEqual(request(app, prompt="old portrait", key="other")[0], 400)
+            self.assertEqual(request(app, prompt="different")[0], 400)
+            self.assertEqual(request(app, prompt="old portrait", token=TOKENS["system"])[0], 400)
+            submit.assert_not_called()
+            read.assert_not_called()
+        with closing(app.connect()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 1)
+
+    def test_pin_and_database_permissions(self):
+        self.db.initialize(100, 100)
+        self.grant()
+        for target, mode in ((self.path, 0o640), (authority.PIN, 0o600)):
+            old = target.stat().st_mode & 0o777
+            target.chmod(mode)
+            self.assertEqual(self.port.generate(job()), "default_notify")
+            target.chmod(old)
+        self.assertEqual(self.provider.submissions, 0)
+        self.assertEqual(self.rows(), [])
+
+    def test_lost_pin_after_reservation_stops_submission(self):
+        self.db.initialize(100, 100)
+        self.grant()
+        original = Ledger.connect
+        calls = 0
+
+        def lose_pin(ledger):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                authority.PIN.unlink()
+            return original(ledger)
+
+        with patch.object(Ledger, "connect", lose_pin):
+            self.assertEqual(self.port.generate(job()), "default_notify")
+        self.assertEqual(self.provider.submissions, 0)
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("SELECT cost,state FROM jobs").fetchall(), [(10, "unknown")])

@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import artwork as artwork_scope
+from artwork import unique_object
 from providers import GENERATION, LORA_LABEL, LORA_SCALE, MODEL, SIZES, generation, lora_label, parse_loras
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
@@ -280,13 +282,6 @@ def lora_version(env):
     return label if configured in ("", label) else ""
 
 
-def unique_object(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError
-    return result
-
-
 def load_looks(raw, defaults):
     # A subset of the existing files cannot increase the size surcharge.
     data = json.loads(raw or "{}", object_pairs_hook=unique_object)
@@ -337,9 +332,9 @@ class Policy:
 
     def permits_artwork(self, request):
         if type(request) is TemplateRequest:
-            return request.template in ("badge", "profile-frame") and not request.text
+            return artwork_scope.permits_template(request.template, request.text)
         return (type(request) is FreeRequest and request.reference_id is None
-                and hashlib.sha256(request.prompt.encode()).hexdigest() in self.artwork)
+                and artwork_scope.permits_prompt(request.prompt, self.artwork))
 
     @classmethod
     def from_env(cls, env):
@@ -359,13 +354,7 @@ class Policy:
             int(env.get("IMAGE_DAILY_TOTAL", 0)),
             generation(env),
         )
-        policy.artwork = json.loads(env.get("IMAGE_ARTWORK_SHA256", "{}"),
-                                    object_pairs_hook=unique_object)
-        if type(policy.artwork) is not dict or any(
-            not re.fullmatch("[0-9a-f]{64}", key) or value not in ("badge", "profile-frame")
-            for key, value in policy.artwork.items()
-        ):
-            raise ValueError
+        policy.artwork = artwork_scope.registry(env.get("IMAGE_ARTWORK_SHA256", "{}"))
         policy.looks = load_looks(env.get("IMAGE_LOOKS"), policy.default_loras())
         if policy.daily_caller < 0 or policy.daily_total < 0:
             raise ValueError

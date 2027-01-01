@@ -25,6 +25,8 @@ def clean_zip(files):
 
 class Integration(unittest.TestCase):
     def setUp(self):
+        # Exercise historical receipt/recovery logic with the exchange mocked.
+        self.enterContext(patch("transfer.require_new_submission"))
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (state / "ledger").mkdir()
         self.enterContext(patch("admin.state_directory", return_value=state))

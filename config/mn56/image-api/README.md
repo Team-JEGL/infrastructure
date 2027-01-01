@@ -16,8 +16,31 @@ timeout 60 .venv/bin/python -B -m unittest -v
 JSON 객체이며 기본값은 빈 객체다. 등록하지 않은 요청은 `400 artwork_only`로 막는다.
 look을 바꾸거나 등록 원화를 지정해도 동일하다. 기존 자유 문장과 다른 템플릿 ID는
 자동 이관되지 않는다. 설정 담당자가 템플릿의 모든 조건·후보와 문장을 검토해야 한다.
-이 정책은 생성 결과의 의미, 설정을 바꿀 수 있는 관리자, Python 내부 전송 함수 직접 호출,
-별도 illustrator 샘플·hand-edit·art-review 보정 도구나 다른 호스트의 요청을 통제하지 못한다.
+과거 작업은 기존 호출자·멱등 키·요청 지문이 모두 일치하고 차단 문구가 없을 때만 결과 조회를
+허용한다. 이 경우 새 생성 계획이나 가격 조회 없이 기존 상태를 사용한다.
+
+| 경로 | 유지 | 신규 차단 |
+| --- | --- | --- |
+| [art-review](../art-review/README.md) | 공통 `artwork.py`로 사전 검사한 뒤 image-api가 다시 승인 범위를 검사하는 배지·테두리, 저장 원본 검수 | 인물 생성, 손·얼굴 재그림 |
+| [illustrator](../illustrator/README.md) | 기존 결과 조회·수집 | 독립 학습, 생성, 샘플 제출 |
+| [hand-edit](../hand-edit/README.md) | 감지와 기존 티켓 수집 | 신규 원화 편집 |
+
+독립 도구에서 fal로 바로 보내는 요청은 image-api의 검토된 내용과 동일함을 입증할 수 없어 차단한다.
+새 배지·테두리는 image-api의 템플릿이나 등록 문장으로 요청한다. 용도 이름만으로 승인하지 않는다.
+서버 설정의 검토, 결과 그림의 의미 판별, 별도 설치본이나 다른 호스트의 통제는 이 코드 밖이다.
+
+### 모의 원장 경계
+
+실행 포트는 원장 객체·파일명·디렉터리를 받지 않는다. 고정 경로는
+`/var/lib/mn56-image/portrait-ledger.db`이고 별도 식별 파일은
+`/etc/mn56-image/portrait-ledger.pin`이다. 모의 시험에서만 두 경로를 격리된 임시 경로로
+대체한다. 초기화와 승인 등록은 `test_portrait.py`의 합성 시험 준비 코드에만 있다.
+실행 시 SQLite를 `mode=rw`로 열고 절대 경로, 장치·inode, DB 내부 인스턴스 ID를 식별 파일과
+대조한다. 누락·교체·링크·권한 오류나 불일치 시 복구나 초기화 없이 차단한다.
+운영 파일을 생성하거나 연결하는 절차는 포함하지 않는다. 상태 디렉터리가 심볼릭 링크로
+노출되는 환경도 차단하므로 실제 서비스의 파일 시스템 구성은 별도 확인이 필요하다.
+같은 inode에 같은 인스턴스의 과거 내용을 복원하거나 관리자 권한으로 식별 파일까지 함께
+되돌리는 상황은 이 검사만으로 검출할 수 없다.
 
 `portrait.PortraitV1.generate`는 비공개 Python 모의 포트다. 기본 OFF이며 합성 시험에서만
 `simulate=True`와 정확히 `MockProvider`를 사용한다. HTTP 경로, 실제 키 로더, 결제 스위치,
@@ -368,7 +391,7 @@ trial.py의 BaseTrial은 fal-ai/flux-2(LoRA 없는 기본 모델)를 호출한�
 ## 배포 절차 (MN56 실제 구조)
 
 - **설치 디렉터리** 커밋마다 기존 설치 링크와 같은 상위 디렉터리에 `.mn56-image-<sha>`(커밋 해시 앞 12자리)를 새로 만든다. requirements.txt, templates.json, blocklist.json과 전용 .venv를 준비한다. 설치 파일은 root 소유로 서비스가 읽을 수 있어야 한다. 별도 운영자 점검 환경에는 preflight.py도 포함한다.
-- **필수 Python 파일** `service.py`, `providers.py`, `images.py`, `references.py`를 항상 함께 설치한다. 참조가 꺼져 있어도 하나라도 빠지면 기동에 실패한다.
+- **필수 Python 파일** `artwork.py`, `service.py`, `providers.py`, `images.py`, `references.py`를 항상 함께 설치한다. 참조가 꺼져 있어도 하나라도 빠지면 기동에 실패한다.
 - **참조 활성화 시 추가** 같은 커밋의 hand-edit에서 `fal_edit.py`를 가져와 필수 파일 옆에 설치한다. 누락하면 가격 검증에 실패한다.
 - **링크:** `/opt/mn56-image`는 현재 디렉터리를 가리키는 심볼릭 링크다. 유닛 파일(WorkingDirectory, ExecStart)과 IMAGE_BLOCKLIST·IMAGE_TEMPLATES는 링크 경로만 쓴다. 새 버전은 새 디렉터리를 다 준비한 뒤 링크만 바꾸고 `systemctl restart mn56-image`로 적용한다. 이전 디렉터리는 코드 롤백용으로 남겨 두며, 링크를 되돌리고 재시작하면 이전 버전으로 돌아간다. blocklist.json과 templates.json은 저장소에 없으므로 새 디렉터리에 직접 복사한다.
 - **유닛:** 저장소의 mn56-image.service를 설치하고 `systemctl enable --now mn56-image`로 시작한다. 시작 후 `ss -ltn`에서 127.0.0.1:8787만 열렸는지 확인한다.

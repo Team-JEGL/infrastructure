@@ -1,6 +1,9 @@
 """Offline fixture authority. Only the private worker may reserve against it."""
+import os
 import re
 import sqlite3
+import stat
+from time import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,53 +35,53 @@ def parse(job):
     return p, v, a, g, ref
 
 
+# Neither the job nor the worker configuration selects a database. The pin
+# belongs to the provisioning authority, outside the writable state directory.
+DATABASE = Path("/var/lib/mn56-image/portrait-ledger.db")
+PIN = Path("/etc/mn56-image/portrait-ledger.pin")
+PIN_OWNER = 0
+
+
+def identity():
+    require(DATABASE.is_absolute() and DATABASE.resolve(strict=True) == DATABASE)
+    parent = DATABASE.parent.stat()
+    info = DATABASE.lstat()
+    require(parent.st_uid == os.geteuid() and not parent.st_mode & 0o077)
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600)
+    return f"{DATABASE}\n{info.st_dev}:{info.st_ino}\n"
+
+
 class Ledger:
-    def __init__(self, path):
-        self.path = Path(path).absolute()
+    """Execution only. Never create, migrate, register or repair on worker startup."""
+    __slots__ = ()
 
     def connect(self):
-        return sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10)
+        expected = identity()
+        require(PIN.resolve(strict=True) == PIN)
+        parent = PIN.parent.stat()
+        require(parent.st_uid == PIN_OWNER and not parent.st_mode & 0o022)
+        info = PIN.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size < 4096
+                and info.st_uid == PIN_OWNER and not info.st_mode & 0o222)
+        pin = PIN.read_text(encoding="utf-8")
+        require(pin.startswith(expected))
+        db = sqlite3.connect(DATABASE.as_uri() + "?mode=rw", uri=True, timeout=10)
+        try:
+            db.execute("PRAGMA synchronous=EXTRA")
+            rows = db.execute("SELECT instance FROM authority").fetchmany(2)
+            require(len(rows) == 1 and re.fullmatch("[0-9a-f]{64}", rows[0][0])
+                    and pin == expected + rows[0][0] and identity() == expected)
+            return db
+        except BaseException:
+            db.close()
+            raise
 
-    def initialize(self, person_usd_micro, month_usd_micro):
-        require(positive(person_usd_micro) and positive(month_usd_micro))
-        self.path.touch(mode=0o600, exist_ok=False)
-        with closing(self.connect()) as db, db:
-            db.executescript("""
-                CREATE TABLE previews(p TEXT,v INTEGER,a INTEGER,cutout TEXT,avatar TEXT,PRIMARY KEY(p,v,a));
-                CREATE TABLE limits(person INTEGER, monthly INTEGER);
-                CREATE TABLE grants(id TEXT PRIMARY KEY, starts INTEGER, expires INTEGER,
-                    pictures INTEGER, amount INTEGER, ceiling INTEGER, model TEXT, active INTEGER);
-                CREATE TABLE scope(g TEXT, p TEXT, v INTEGER, ref TEXT, attempts INTEGER,
-                    PRIMARY KEY(g,p,v));
-                CREATE TABLE jobs(p TEXT, v INTEGER, a INTEGER, g TEXT, ref TEXT,
-                    month TEXT, cost INTEGER, state TEXT, reason TEXT,
-                    PRIMARY KEY(p,v,a));
-            """)
-            db.execute("INSERT INTO limits VALUES(?,?)", (person_usd_micro, month_usd_micro))
-
-    def register(self, grant, scope, *, starts, expires, pictures, amount, ceiling,
-                 model=MODELS[0]):
-        """Trusted fixture setup only. No replace/upsert or implicit grant creation."""
-        require(identifier(grant) and model in MODELS and scope
-                and all(map(positive, (starts, expires, pictures, amount, ceiling)))
-                and starts < expires)
-        with closing(self.connect()) as db, db:
-            db.execute("INSERT INTO grants VALUES(?,?,?,?,?,?,?,1)",
-                       (grant, starts, expires, pictures, amount, ceiling, model))
-            for p, v, ref, attempts in scope:
-                require(identifier(p) and positive(v) and identifier(ref)
-                        and positive(attempts) and attempts <= 2)
-                db.execute("INSERT INTO scope VALUES(?,?,?,?,?)", (grant, p, v, ref, attempts))
-
-    def revoke(self, grant):
-        with closing(self.connect()) as db, db:
-            db.execute("UPDATE grants SET active=0 WHERE id=?", (grant,))
-
-    def reserve(self, key, clock):
+    def reserve(self, key):
         p, v, a, g, ref = key
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            now = clock()
+            now = int(time())
             require(positive(now))
             month = datetime.fromtimestamp(now, KST).strftime("%Y-%m")
             row = db.execute("""
@@ -104,7 +107,12 @@ class Ledger:
                 require(used + cost <= limit)
             db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,'unknown',NULL)",
                        (*key, month, cost))
-            return model, reason
+        # Confirm the committed reservation through a fresh, pinned connection.
+        # A failed check leaves the unknown charge consumed and sends nothing.
+        with closing(self.connect()) as db:
+            require(db.execute("""SELECT 1 FROM jobs WHERE p=? AND v=? AND a=? AND g=?
+                AND ref=? AND state='unknown' AND cost=?""", (*key, cost)).fetchone())
+        return model, reason
 
     def finish(self, key, state):
         require(state in ("review", "quarantine", "refused"))

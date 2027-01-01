@@ -11,6 +11,7 @@ from decimal import Decimal
 import admin
 import dataset
 import styles
+import transfer
 from starlit import digest, inventory, pixels, require, verify_copy
 from transfer import GENERATE, MAX_MODEL, TRAIN, TRAIN_V2, progress
 
@@ -228,6 +229,7 @@ class Run:
         return scope
 
     def submit(self, generation=False, *, v2=False):
+        transfer.require_new_submission()
         scope = self.scope()
         del scope["trigger"]
         if generation:

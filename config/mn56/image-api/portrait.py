@@ -1,9 +1,8 @@
 """Private v1 simulation. No network, environment, credential or publication adapter."""
 import base64
 import re
-import time
 
-from portrait_ledger import MODELS, parse, require
+from portrait_ledger import Ledger, MODELS, parse, require
 from references import validate_png
 
 QUEUE = "https://queue.fal.run/"
@@ -92,14 +91,11 @@ def inspect_reply(reply, model):
 
 
 class PortraitV1:
-    def __init__(self, ledger, inputs, reference, provider, *, simulate=False,
-                 clock=lambda: int(time.time())):
-        self.ledger = ledger
+    def __init__(self, inputs, reference, provider, *, simulate=False):
         self.inputs = inputs
         self.reference = reference
         self.provider = provider
         self.simulate = simulate
-        self.clock = clock
 
     def generate(self, job):
         if self.simulate is not True or type(self.provider) is not MockProvider:
@@ -108,13 +104,13 @@ class PortraitV1:
             key = parse(job)
             parts, reference = self.inputs[key[-1]], self.reference
             validate_input(parts, reference)
-            model, reason = self.ledger.reserve(key, self.clock)
+            model, reason = Ledger().reserve(key)
         except Exception:
             return "default_notify"
         try:
             reply = self.provider._submit(model, parts, reference, reason)
             state = inspect_reply(reply, model)
-            self.ledger.finish(key, state)
+            Ledger().finish(key, state)
             return "default_notify" if state == "refused" else state
         except Exception:
             # The durable unknown reservation survives a crash, timeout or malformed reply.
@@ -128,6 +124,6 @@ class PortraitV1:
             require(type(safe) is bool and type(quality) is dict and quality.keys() == CHECKS.keys()
                     and all(type(flag) is bool for flag in quality.values()))
             reason = next((name for name in CHECKS if not quality[name]), None)
-            return self.ledger.review(key, safe, reason)
+            return Ledger().review(key, safe, reason)
         except Exception:
             return "default_notify"

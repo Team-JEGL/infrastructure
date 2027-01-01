@@ -102,7 +102,15 @@ def fal_rejection(response):
     return {401: "auth"}.get(response.status, unknown)
 
 
+def require_new_submission():
+    # This standalone tool has no server-reviewed badge/frame registry.
+    # No local prompt, sample-set name or operator confirmation grants that scope.
+    raise ValueError("R-21: new standalone training and generation are closed")
+
+
 def exchange(method, url, headers, body, limit):
+    if method.upper() == "POST":
+        require_new_submission()
     parts = urlsplit(url)
     require(parts.scheme == "https" and parts.netloc == parts.hostname)
     conn = http.client.HTTPSConnection(parts.hostname, timeout=60)
@@ -220,6 +228,8 @@ class Queue:
         self.permit = permit
 
     def call(self, path, payload=None):
+        if payload is not None:
+            require_new_submission()
         method = "POST" if payload is not None else "GET"
         headers = {"Authorization": "Key " + self.key, "Content-Type": "application/json",
                    "X-Fal-No-Retry": "1", "X-Fal-Store-IO": "0",
