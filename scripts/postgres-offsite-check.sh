@@ -34,9 +34,10 @@ moto_pid=$!
 python3 -m venv "$work/venv"
 export PATH="$work/venv/bin:$work:$PATH"
 pip install -q --require-hashes -r scripts/postgres-offsite-requirements.txt
-archive=age-v1.2.1-linux-amd64.tar.gz
+archive=$(bash scripts/age-archive.sh)
 curl -fsSL --retry 3 "https://github.com/FiloSottile/age/releases/download/v1.2.1/$archive" -o "$work/$archive"
-(cd "$work" && sha256sum -c "$OLDPWD/scripts/age.sha256" && tar -xzf "$archive" --strip-components=1 age/age age/age-keygen)
+bash scripts/age-archive.sh "$work"
+(cd "$work" && tar -xzf "$archive" --strip-components=1 age/age age/age-keygen)
 wait "$db_pid"
 wait "$moto_pid"
 age-keygen -o "$work/id" 2>/dev/null

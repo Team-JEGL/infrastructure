@@ -37,6 +37,29 @@ expect_fail() {
   fi
 }
 
+# Use synthetic files to test both architectures without fetching release assets.
+(
+  mkdir "$work/age"
+  cp scripts/age-archive.sh "$work/age/"
+  cd "$work/age"
+  uname() { echo "$machine"; }
+  export -f uname
+  export machine
+  for machine in aarch64 x86_64; do
+    [[ $(uname -m) == "$machine" ]]
+    if [[ $machine == aarch64 ]]; then arch=arm64; else arch=amd64; fi
+    archive="age-v1.2.1-linux-$arch.tar.gz"
+    [[ $(bash age-archive.sh) == "$archive" ]]
+    printf '%s' "$arch" >"$archive"
+    sha256sum "$archive" >>age.sha256
+    bash age-archive.sh .
+    echo damaged >>"$archive"
+    if bash age-archive.sh . >/dev/null 2>&1; then exit 1; fi
+  done
+  machine=unknown
+  expect_fail 1 "$work/unsupported" 'Unsupported age architecture' bash age-archive.sh
+)
+
 expect_restore_fail() {
   local expected_rc=$1 expected_calls=$2 out_file=$3 expected_msg=$4
   shift 4
@@ -550,6 +573,6 @@ fi
 echo 'All PostgreSQL backup/restore offline checks passed.'
 
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-  shellcheck scripts/postgres-offsite-check.sh
+  shellcheck scripts/postgres-offsite-check.sh scripts/age-archive.sh
   timeout 360 bash scripts/postgres-offsite-check.sh
 fi
