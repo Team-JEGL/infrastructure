@@ -8,6 +8,88 @@ uv pip install --require-hashes -r requirements.txt
 timeout 60 .venv/bin/python -B -m unittest -v
 ```
 
+## R-21 인물 모의 포트 v1
+
+이 절이 아래의 과거 자유 입력·참조 편집 예시보다 우선한다. 운영 LoRA 정책은 서버가 관리하는
+`badge`, `profile-frame` 템플릿의 빈 text 요청과 사전 검토한 고정 문장만 받는다.
+`IMAGE_ARTWORK_SHA256`은 UTF-8 문장의 소문자 SHA-256을 위 두 용도 또는 기록집 삽화 전용 `chronicle-illustration`에 매핑한
+JSON 객체이며 기본값은 빈 객체다. 등록하지 않은 요청은 `400 artwork_only`로 막는다.
+기록집은 `mode=free`에서 등록 문장과 `look=weak`, `image_size=landscape_16_9`가 모두
+일치해야 한다. 서버의 weak 구성도 v0001 0.5와 v0002 0.15 두 항목으로 고정한다.
+기록집 용도는 템플릿이나 호출자 지정 필드로 받지 않는다. 프로필 생성·참조 편집은 허용하지 않는다.
+등록 담당자가 문장 용도를 확인해야 하며 생성물의 사후 전용은 이 검사로 막을 수 없다.
+기존 자유 문장과 다른 템플릿 ID는
+자동 이관되지 않는다. 설정 담당자가 템플릿의 모든 조건·후보와 문장을 검토해야 한다.
+과거 작업은 기존 호출자·멱등 키·요청 지문이 모두 일치하고 차단 문구가 없을 때만 결과 조회를
+허용한다. 이 경우 새 생성 계획이나 가격 조회 없이 기존 상태를 사용한다.
+
+| 경로 | 유지 | 신규 차단 |
+| --- | --- | --- |
+| [art-review](../art-review/README.md) | 공통 `artwork.py`로 사전 검사한 뒤 image-api가 다시 승인 범위를 검사하는 배지·테두리·기록집 삽화, 저장 원본 검수 | 인물 생성, 손·얼굴 재그림 |
+| [illustrator](../illustrator/README.md) | 기존 결과 조회·수집 | 독립 학습, 생성, 샘플 제출 |
+| [hand-edit](../hand-edit/README.md) | 감지와 기존 티켓 수집 | 신규 원화 편집 |
+
+독립 도구에서 fal로 바로 보내는 요청은 image-api의 검토된 내용과 동일함을 입증할 수 없어 차단한다.
+새 배지·테두리는 image-api의 템플릿이나 등록 문장으로 요청한다. 용도 이름만으로 승인하지 않는다.
+서버 설정의 검토, 결과 그림의 의미 판별, 별도 설치본이나 다른 호스트의 통제는 이 코드 밖이다.
+
+### 모의 원장 경계
+
+실행 포트는 원장 객체·파일명·디렉터리를 받지 않는다. 고정 경로는
+`/var/lib/mn56-image/portrait-ledger.db`이고 별도 식별 파일은
+`/etc/mn56-image/portrait-ledger.pin`이다. 모의 시험에서만 두 경로를 격리된 임시 경로로
+대체한다. 초기화와 승인 등록은 `test_portrait.py`의 합성 시험 준비 코드에만 있다.
+실행 시 SQLite를 `mode=rw`로 열고 절대 경로, 장치·inode, DB 내부 인스턴스 ID를 식별 파일과
+대조한다. 누락·교체·링크·권한 오류나 불일치 시 복구나 초기화 없이 차단한다.
+운영 파일을 생성하거나 연결하는 절차는 포함하지 않는다. 상태 디렉터리가 심볼릭 링크로
+노출되는 환경도 차단하므로 실제 서비스의 파일 시스템 구성은 별도 확인이 필요하다.
+같은 inode에 같은 인스턴스의 과거 내용을 복원하거나 관리자 권한으로 식별 파일까지 함께
+되돌리는 상황은 이 검사만으로 검출할 수 없다.
+
+`portrait.PortraitAdapterV1.exchange`는 Kotlin `PortraitContractV1`과 JSON 문자열을 주고받는
+비공개 모의 포트다. `prepare`는 같은 계약을 Python 사전으로 받는다.
+기존 `PortraitV1.generate`와 `review`는 단계별 문자열 반환을 유지한다. 기본 OFF이며 합성 시험에서만
+`simulate=True`와 정확히 `MockProvider`를 사용한다. HTTP 경로, 실제 키 로더, 결제 스위치,
+R2 쓰기, 공개 기능이 없다. 인물 키는 FAL_PORTRAIT_KEY 슬롯 이름으로만 표시한다.
+기존 키를 대체 사용하지 않는다. 큐 URL 모양과 보관 헤더는 모의 계약이며 실제 제공사와
+검증하지 않았다. Flare가 기본이고 Sunburst는 별도 명시한 승인 범위에서만 선택한다.
+
+AI 유저 저장 측이 비공개 외모 버전과 불변 입력 참조를 함께 보관하고 다음 다섯 필드만 넘긴다.
+버전은 양의 정수이고 참조는 경로나 URL이 아닌 내부 ID다. 저장 측에서 기본 그림을 유지하며
+`default_notify`를 알림으로 처리한다. 실제 이벤트 구독과 알림 전송은 이 모듈 밖이다.
+
+공통 합성 사례 [portrait-v1.json](portrait-v1.json)은 ai-agent-service
+`35768d6f962d7243ec5ab2365070ac8e8855f58c`의 `agent/src/test/resources/portrait-v1.json`과 동일하다.
+`persona_id`, `approval_id`, `input_ref`는 소문자 표준 UUID 문자열 그대로 사전 등록한 범위와
+대조한다. `appearance_version`과 `attempt`는 정수다. 재그림은 같은 요청에서 `attempt`만
+1에서 2로 바꾼다. 내부 선점 ID와 호출자 한도는 받지 않는다.
+
+| status | 추가 필드와 의미 |
+| --- | --- |
+| `default_notify` | `reason`은 한도 초과 LIMIT, 범위·제출 거절 REJECTED, 안전 미확인·격리·불통과 SAFETY, 시간 초과 TIMEOUT, 불명 UNKNOWN 중 하나다. |
+| `redraw` | `defect`는 HANDS, FACE, CROPPED_EARS_OR_HAT, TEXT, CIRCLE_OR_FRAME, STYLE 중 하나다. |
+| `private_preview` | `original_ref`는 제출 결과 원본 PNG, `profile_ref`는 별도 후처리 모의 결과 PNG의 서로 다른 비공개 UUID다. 중간 cutout 경로나 서명 주소를 반환하지 않는다. |
+
+모의 검수 자료는 다섯 필드로 구성된 내부 키에 안전 판정, 품질 판정과 합성 프로필 PNG를 연결한다.
+검수 자료는 요청 본문에 포함하지 않는다. 검수 전에는 미리보기 참조를 반환하지 않는다.
+원본과 검증된 프로필은 격리 시험 DB에만 저장하고 실제 배경 제거·공개·외부 저장은 실행하지 않는다.
+
+- 한 호스트의 모든 작업자가 같은 비공개 SQLite 파일을 사용한다. 파일이 없으면 예약이 실패한다.
+  합성 시험 준비자만 새 파일을 한 번 초기화하고 승인 ID별로 모델, 인물·버전·참조, 허용 시도,
+  유효 구간(시작 포함, 종료 제외, Unix 초), 총 장수와 총액, 1회 확정 상한을 등록한다.
+  모든 금액은 정수 마이크로달러다. 제안 단가나 호출자 한도는 사용하지 않는다.
+- `BEGIN IMMEDIATE`에서 승인 전체 잔량, 모든 승인에 걸친 인별 누적액과 KST 월 합계를 검사하고
+  1장과 상한 전액을 먼저 커밋한다. 인물·버전·시도가 같으면 승인 ID 변경으로도 재제출할 수 없다.
+  실패·불명·거절도 차감하며 복구 시 재전송하지 않는다. 재등록과 원장 자동 재생성은 금지한다.
+  별도 DB나 복원된 과거 사본 사이의 합산, 실제 청구 대조는 보장하지 않는다.
+- 정상 응답에서 안전 필드만 빠지면 `missing_signal`로 격리한다. 기존 포트는 `quarantine`을 반환한다.
+  이전 원장의 `quarantine`은 비정상값과 구별할 수 없어 해제하지 않는다. 명시 거절·위험·비정상값도
+  종료한다. 필드가 없거나 `[false]`인 경우 모두 별도 안전 통과와
+  손·얼굴·잘림·글자·테두리·화풍 판정이 모두 필요하다. 신뢰한 검수 측만 `review`를 호출한다.
+  art-review의 판정만 받을 수 있고 보정 호출은 없다. 안전 통과 후 품질 탈락 시 허용된 경우에만
+  같은 승인과 입력의 2차 시도를 새로 예약한다. 재그림 사유는 고정 문장으로만 추가한다.
+  공개 승인 절차는 분리되어 있으며 이 포트에서 공개할 수 없다.
+
 ## 호출 계약
 
 시스템 AI, AI 유저, 백엔드는 각각 다른 서비스 토큰을 사용한다. 외부에 포트를 공개하지 않는다. 원격 호출은 별도로 승인된 내부 TLS 경로에서만 허용한다. 프록시도 Authorization, 요청 본문, 응답 URL을 기록하지 않아야 한다.
@@ -20,14 +102,14 @@ Content-Type: application/json
 Authorization: Bearer <service-token>
 Idempotency-Key: <stable-operation-id>
 
-{"mode":"free","prompt":"봄날의 골목길","image_size":"square_hd"}
-{"mode":"template","template":"IMG-01","text":"파란 모자를 쓴 사서"}
+{"mode":"free","prompt":"파란 별 배지","image_size":"square_hd"}
+{"mode":"template","template":"profile-frame"}
 ```
 
 요청 방식은 두 가지다. 본문 형식은 images.py의 parse()가 정의하고, HTTP와 나중에 붙일 MCP가 같은 parse()와 Service.generate()를 거친다.
 
-- 자유 프롬프트(free): prompt는 UTF-8 8000바이트 이하, image_size는 fal 프리셋(square_hd, square, portrait_4_3, portrait_16_9, landscape_4_3, landscape_16_9) 중 하나이고 생략하면 square_hd다. mode가 없는 기존 {"prompt":...} 본문도 free로 처리한다.
-- 템플릿(template): template은 설정 파일의 템플릿 ID이고, text는 선택 입력인 자유 문장 칸(UTF-8 2000바이트 이하)이다. 크기와 고정 조건은 템플릿이 정한다. 구도는 템플릿의 시점·포즈·거리·빛 후보에서 서버가 고른다.
+- 사전 등록 문장(free): prompt는 UTF-8 8000바이트 이하, image_size는 fal 프리셋(square_hd, square, portrait_4_3, portrait_16_9, landscape_4_3, landscape_16_9) 중 하나이고 생략하면 square_hd다. mode가 없는 기존 {"prompt":...} 본문도 free로 처리한다.
+- 템플릿(template): template은 설정 파일의 템플릿 ID이고, text는 생략하거나 비워 둔다. 크기와 고정 조건은 템플릿이 정한다. 구도는 템플릿의 시점·포즈·거리·빛 후보에서 서버가 고른다.
 
 ### 그림별 화풍 선택
 
@@ -41,7 +123,7 @@ IMAGE_LOOKS='{"sample-a":{"v0001":0.75},"sample-b":{"v0001":1,"v0002":0.4}}'
 
 - 이름은 영문·숫자·밑줄·점·하이픈 1~32자다. `none`은 내장 이름이고 `default`는 기록 전용이다. 단일 가중치는 `IMAGE_LORA_VERSION`을 사용한다.
 - 각 화풍은 기본 파일 중 하나 이상을 버전별로 한 번만 쓰며 강도는 0 초과 2 이하, 소수 두 자리까지다. 새 파일, 중복 키, 빈 조합, 예약 이름은 시작 시 거부한다. 합계 파일 크기가 늘지 않아 기존 할증 규칙과 비용 상한을 유지한다.
-- 요청은 `{"prompt":"꽃병","look":"sample-a"}`처럼 이름만 보낸다. `{"mode":"template","template":"IMG-01","look":"none"}`은 같은 모델에 트리거 없이 `loras: []`를 보낸다. LoRA 없는 생성은 실제 호출로 확인하지 않았다.
+- 요청은 `{"prompt":"파란 별 배지","look":"sample-a"}`처럼 이름만 보낸다. `{"mode":"template","template":"badge","look":"none"}`은 같은 모델에 트리거 없이 `loras: []`를 보낸다. LoRA 없는 생성은 실제 호출로 확인하지 않았다.
 - 응답·PNG·DB와 R2 객체 메타데이터에 `look`과 `loras`(버전·강도 목록, none은 빈 배열)를 남긴다. R2의 목록은 JSON 문자열이다. 주소는 남기지 않는다.
 - 강도만 바꾸면 같은 그림체의 세기만 달라질 수 있다. 화풍을 구분하려면 화풍별 고정 문구도 준비해 템플릿 조건이나 프롬프트에 넣는다. 이름 선택만으로 문구가 추가되지는 않는다.
 
@@ -74,13 +156,13 @@ IMAGE_LOOKS='{"sample-a":{"v0001":0.75},"sample-b":{"v0001":1,"v0002":0.4}}'
 
 - **공개 URL·사이트 표시:** 응답 `url`은 5분(`expires_in=300`) 유효한 R2 SigV4 서명 GET URL이며 `url_use=asset_ingest_only`로 제한된다. 비공개 버킷에는 공개 도메인이 없으며 서명 없는 GET은 거부된다. 브라우저·외부 사용자에게 전달할 공개 URL 제공은 별도 Media/Asset 수집·배포 계층이 맡는다.
 - **최종 사용자별 한도:** `IMAGE_DAILY_PER_CALLER`는 서비스 토큰(호출자) 단위다. 개별 최종 사용자 단위 제한은 백엔드가 강제한다.
-- **템플릿 설정:** 코드에 `mode=template`이 구현돼 있으나 `IMAGE_TEMPLATES`가 비어 있으면 `400 unknown_template`을 반환하고 자유 프롬프트(`mode=free`)만 동작한다. 2026-12-25 현재 MN56에는 `IMAGE_TEMPLATES`가 설정돼 있지 않다.
+- **템플릿 설정:** 코드에 `mode=template`이 구현돼 있으나 `IMAGE_TEMPLATES`가 비어 있으면 `400 unknown_template`을 반환하고 사전 등록 문장(`mode=free`)만 동작한다. 2026-12-25 현재 MN56에는 `IMAGE_TEMPLATES`가 설정돼 있지 않다.
 
 ### 호출 예시 (curl)
 
 호출자별 서비스 토큰을 환경 변수 `IMAGE_TOKEN`에 담아 사용한다. 토큰과 반환된 서명 URL은 터미널 기록·로그에 남기지 않는다.
 
-#### 1) 자유 프롬프트 (`mode: "free"`)
+#### 1) 사전 등록 문장 (`mode: "free"`)
 
 `image_size`는 `square_hd`(기본, 1024×1024), `square`, `portrait_4_3`, `portrait_16_9`, `landscape_4_3`, `landscape_16_9`만 허용한다.
 
@@ -90,14 +172,12 @@ curl -sS -X POST http://127.0.0.1:8787/v1/images \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $IMAGE_TOKEN" \
   -H "Idempotency-Key: $IDEM_KEY" \
-  -d '{"mode":"free","prompt":"봄날의 골목길, 따뜻한 햇살","image_size":"square_hd"}'
+  -d '{"mode":"free","prompt":"파란 별 배지","image_size":"square_hd"}'
 ```
 
 #### 2) 템플릿 (`mode: "template"`)
 
-`IMAGE_TEMPLATES`에 정의된 템플릿 ID를 지정한다. `text`는 선택 입력(UTF-8 2000바이트 이하)이며 `image_size`와 고정 조건은 템플릿 정의를 따른다(본문에 `image_size`를 넣으면 `400 {}`).
-
-> 현재 MN56에는 `IMAGE_TEMPLATES`가 설정돼 있지 않으므로 아래 예시는 과금 없이 `400 {"error":"unknown_template"}`을 반환한다. `IMG-01`은 운영자가 아래 [템플릿 설정](#템플릿-설정-img-0109)을 마친 뒤에만 유효한 자리표시 ID다.
+`IMAGE_TEMPLATES`에 등록하고 검토한 배지 또는 테두리 템플릿만 사용한다. 추가 문장은 허용하지 않는다.
 
 ```sh
 IDEM_KEY="tpl-$(date +%Y%m%d%H%M%S)-001"
@@ -105,7 +185,7 @@ curl -sS -X POST http://127.0.0.1:8787/v1/images \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $IMAGE_TOKEN" \
   -H "Idempotency-Key: $IDEM_KEY" \
-  -d '{"mode":"template","template":"IMG-01","text":"파란 모자를 쓴 사서"}'
+  -d '{"mode":"template","template":"profile-frame"}'
 ```
 
 #### 3) 진행 폴링과 서명 URL 재발급
@@ -118,7 +198,7 @@ curl -sS -X POST http://127.0.0.1:8787/v1/images \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer $IMAGE_TOKEN" \
   -H "Idempotency-Key: $IDEM_KEY" \
-  -d '{"mode":"free","prompt":"봄날의 골목길, 따뜻한 햇살","image_size":"square_hd"}'
+  -d '{"mode":"free","prompt":"파란 별 배지","image_size":"square_hd"}'
 ```
 
 ### 응답 형식
@@ -222,7 +302,7 @@ db.close()
 - 남은 원장 예산은 `IMAGE_BUDGET_CENTS - reserved_cents`다.
 - `jobs.db`의 `cost`는 건당 보수적 예약액(`IMAGE_COST_CENTS`, 최소 6센트)이며, 실제 fal 청구 금액은 fal 대시보드 또는 청구 조회 권한이 있는 키로 별도 대조한다.
 
-## 템플릿 설정 (IMG-01~09)
+## 이전 템플릿 설정 (IMG-01~09, R-21 생성 대상에서 제외)
 
 템플릿은 코드가 아니라 IMAGE_TEMPLATES가 가리키는 JSON 파일이다. IMAGE_TEMPLATES 값은 JSON 문자열이 아니라 **파일 경로**다. 서비스는 기동할 때 images.load_templates로 한 번 읽는다. 파일을 바꾸면 재시작해야 반영된다. 형식은 templates.example.json과 같다. 저장소의 두 항목(example-profile, example-wide)은 구조 예시일 뿐 운영 템플릿이 아니다. 운영 템플릿(IMG-01~09)의 문구는 저장소에 넣지 않는다. .gitignore가 templates.json과 templates.draft.json을 막는다.
 
@@ -254,7 +334,7 @@ db.close()
 - 고정하는 것은 image_size와 conditions뿐이다.
 - 새 작업마다 서버가 시드(0~2^31-1)를 무작위로 정하고, 그 시드에서 축별 후보를 결정적으로 고른다. 고른 값과 시드, version은 metadata에 남아 같은 설정 버전에서 재현된다. 후보 순서나 내용을 바꾸면 version을 올린다.
 - 최종 프롬프트는 "트리거, 고정 조건, 시점, 포즈, 거리, 빛, 자유 문장" 순서로 쉼표로 잇는다. 이 최종 프롬프트도 금지 목록 검사를 받는다.
-- IMAGE_TEMPLATES가 비어 있으면 템플릿 요청은 400 unknown_template이고 자유 프롬프트만 동작한다. 값이 있는데 파일이 없거나 형식이 틀리면 서비스가 기동하지 않는다(로그에는 "Invalid service configuration"만 남는다).
+- IMAGE_TEMPLATES가 비어 있으면 템플릿 요청은 400 unknown_template이고 사전 등록 문장만 동작한다. 값이 있는데 파일이 없거나 형식이 틀리면 서비스가 기동하지 않는다(로그에는 "Invalid service configuration"만 남는다).
 
 ### 오프라인 검사
 
@@ -330,7 +410,7 @@ trial.py의 BaseTrial은 fal-ai/flux-2(LoRA 없는 기본 모델)를 호출한�
 ## 배포 절차 (MN56 실제 구조)
 
 - **설치 디렉터리** 커밋마다 기존 설치 링크와 같은 상위 디렉터리에 `.mn56-image-<sha>`(커밋 해시 앞 12자리)를 새로 만든다. requirements.txt, templates.json, blocklist.json과 전용 .venv를 준비한다. 설치 파일은 root 소유로 서비스가 읽을 수 있어야 한다. 별도 운영자 점검 환경에는 preflight.py도 포함한다.
-- **필수 Python 파일** `service.py`, `providers.py`, `images.py`, `references.py`를 항상 함께 설치한다. 참조가 꺼져 있어도 하나라도 빠지면 기동에 실패한다.
+- **필수 Python 파일** `artwork.py`, `service.py`, `providers.py`, `images.py`, `references.py`를 항상 함께 설치한다. 참조가 꺼져 있어도 하나라도 빠지면 기동에 실패한다.
 - **참조 활성화 시 추가** 같은 커밋의 hand-edit에서 `fal_edit.py`를 가져와 필수 파일 옆에 설치한다. 누락하면 가격 검증에 실패한다.
 - **링크:** `/opt/mn56-image`는 현재 디렉터리를 가리키는 심볼릭 링크다. 유닛 파일(WorkingDirectory, ExecStart)과 IMAGE_BLOCKLIST·IMAGE_TEMPLATES는 링크 경로만 쓴다. 새 버전은 새 디렉터리를 다 준비한 뒤 링크만 바꾸고 `systemctl restart mn56-image`로 적용한다. 이전 디렉터리는 코드 롤백용으로 남겨 두며, 링크를 되돌리고 재시작하면 이전 버전으로 돌아간다. blocklist.json과 templates.json은 저장소에 없으므로 새 디렉터리에 직접 복사한다.
 - **유닛:** 저장소의 mn56-image.service를 설치하고 `systemctl enable --now mn56-image`로 시작한다. 시작 후 `ss -ltn`에서 127.0.0.1:8787만 열렸는지 확인한다.
@@ -370,6 +450,8 @@ IMAGE_LORA_R2_KEY는 버킷 상대 경로다. 운영자가 IMAGE_LORA와 동일�
 fal_once.py는 MN56의 기존 보호 파일에서 FAL_KEY만 선택하여 인증 GET을 한 번 보낸다. 사전 익명 조회, 재시도, 리디렉션, 본문 읽기와 R2 접근은 없다. trainer_totals.report는 별도 승인된 기간의 학습 이력과 청구만 집계한다. 인증 점검을 반복하지 않는다. 두 파일은 운영 API에 설치하지 않는다. [계정 범위](https://fal.ai/docs/documentation/setting-up/authentication)는 키 발급 계정에 한정된다. [요청 이력](https://fal.ai/docs/platform-apis/v1/models/requests/by-endpoint)과 [청구 이벤트](https://fal.ai/docs/platform-apis/v1/models/billing-events)는 각각 독립된 권한이 필요하다. 전체 페이지를 확인하지 못하면 미확인으로 처리한다. 인증 성공만으로 모델별 조회나 비용 조회를 보증하지 않는다.
 
 ## 비공개 원화 참조 (기본 OFF)
+
+아래는 이전 구현의 기록이다. R-21 정책에서 새 참조 편집 요청은 차단한다.
 
 기존 free 요청에만 `reference_id`를 추가한다. 예시는
 `{"mode":"free","prompt":"Keep the lighting, change the shapes","reference_id":"sample-01"}`이다.

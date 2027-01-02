@@ -8,8 +8,13 @@ import http.client
 import json
 import re
 import time
+import os
+from pathlib import Path
+import sys
 from urllib.parse import urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "image-api"))
+import artwork
 import fal_edit
 from fal_edit import Stop
 from review_files import unique_keys
@@ -25,7 +30,44 @@ class Unknown(Exception):
     """The image API itself does not know whether fal took the job. It never submits that job again."""
 
 
+def check_body(body, loras=None):
+    # Local preflight only. The service independently checks its own registry.
+    try:
+        if body.get("mode") == "template" and set(body) <= {"mode", "template", "look"}:
+            if artwork.permits_template(body.get("template"), ""):
+                return
+        if body.get("mode") == "free" and set(body) <= {"mode", "prompt", "image_size", "look"}:
+            entries = artwork.registry(os.environ.get("IMAGE_ARTWORK_SHA256", "{}"))
+            # The wire body has no LoRA weights. Check the plan before sending,
+            # and let image-api verify its own resolved weights independently.
+            style = dict(look=body.get("look"), image_size=body.get("image_size"))
+            if loras is None:
+                if artwork.prompt_scope(body.get("prompt"), entries, **style):
+                    return
+            else:
+                weights = {item["version"]: item["scale"] for item in check_loras(loras)}
+                if artwork.permits_prompt(body.get("prompt"), entries, weights=weights, **style):
+                    return
+    except (ValueError, TypeError, AttributeError):
+        pass
+    raise Stop("R-21: unregistered artwork")
+
+
+def request_body(item):
+    if "template" in item:
+        if item.get("prompt", item["template"]) != item["template"] or "text" in item:
+            raise Stop("R-21: template has additional text")
+        body = dict(mode="template", template=item["template"])
+    else:
+        body = dict(mode="free", prompt=item["prompt"], image_size=item["image_size"])
+    if "look" in item:
+        body["look"] = item["look"]
+    check_body(body, check_loras(item.get("loras", [])))
+    return body
+
+
 def post(token, key, body):
+    check_body(body)
     conn = http.client.HTTPConnection(HOST, PORT, timeout=60)
     try:
         conn.request("POST", PATH, json.dumps(body).encode(), {
@@ -131,9 +173,7 @@ def picture(token, batch, item, call=post, get=fetch, sleep=time.sleep, clock=ti
     """(png, facts for the edit plan). Raises Unknown, or Stop with the API's own error word."""
     check_style(item)
     key = f"art-review:{batch}:{item['name']}"
-    body = dict(mode="free", prompt=item["prompt"], image_size=item["image_size"])
-    if "look" in item:
-        body["look"] = item["look"]
+    body = request_body(item)
     end = clock() + POLL_LIMIT
     while True:
         status, answer = call(token, key, body)
@@ -153,6 +193,8 @@ def picture(token, batch, item, call=post, get=fetch, sleep=time.sleep, clock=ti
     if type(answer.get("id")) is not str or not JOB.fullmatch(answer["id"]):
         raise Stop("image API returned an unexpected job id")
     meta = answer.get("metadata")
+    if "template" in item and (not isinstance(meta, dict) or meta.get("template_id") != item["template"]):
+        raise StyleMismatch("image API template differs from plan")
     entries = response_style(item, meta)
     try:
         url = answer["url"]

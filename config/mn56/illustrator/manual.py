@@ -26,6 +26,7 @@ if __name__ == "__main__":
 import admin
 import samples
 import styles
+import transfer
 import training
 from starlit import LIMIT, digest, require
 from training import (CHECKS, CONFIG_FILE, GENERATION_LIMIT, GENERATION_STEPS, MODEL,
@@ -180,6 +181,8 @@ def train_slot(attempt):
 
 
 def operator(action, *, reuse=False, attempt=1, rescue=False, local=False):
+    if action in (*TRAINERS, "generate"):
+        transfer.require_new_submission()
     require(action in ACTIONS and sys.stdin.isatty() and sys.stdout.isatty())
     warnings.simplefilter("error", getpass.GetPassWarning)
     require(not os.path.lexists(admin.BASE / ".installing") and not os.path.lexists(admin.RUN))
@@ -616,6 +619,8 @@ def sample_plan(set_id, definition, ledger):
 
 
 def sample_operator(set_id, *, reuse=False, collect=False):
+    if collect is not True:
+        transfer.require_new_submission()
     require(sys.stdin.isatty() and sys.stdout.isatty())
     warnings.simplefilter("error", getpass.GetPassWarning)
     require(not os.path.lexists(admin.BASE / ".installing") and not os.path.lexists(admin.RUN))
@@ -977,6 +982,8 @@ def host_check():
 
 
 def launch(action, *, reuse=False, attempt=1, rescue=False, local=False, sample=None):
+    if action in (*TRAINERS, "generate") or (action == "sample-set" and not (sample and sample[1] is True)):
+        transfer.require_new_submission()
     host_check()
     os.umask(0o077)
     with ExitStack() as stack:

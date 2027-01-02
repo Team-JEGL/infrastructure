@@ -232,8 +232,20 @@ def parse_price(data):
 
 # --- HTTP ---------------------------------------------------------------------------------
 
+def new_artwork_allowed():
+    # These standalone tools cannot attest to an approved badge or frame.
+    return False
+
+
+def require_new_artwork():
+    if not new_artwork_allowed():
+        raise Stop("R-21: standalone drawing and edits are closed")
+
+
 def https(method, url, headers, body, limit):
     """(status, bytes). No redirects, no retries. Raises Unsent only if nothing was sent."""
+    if method.upper() == "POST" and url != f"https://{QUEUE_HOST}/openrouter/router/vision":
+        require_new_artwork()
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.netloc != parts.hostname:
         raise Stop("refusing a non-https or user/port URL")
@@ -281,6 +293,7 @@ class Fal:
 
     def submit(self, body):
         """("submitted", ticket) | ("rejected", status) | ("unsent", None) | ("unknown", None)."""
+        require_new_artwork()
         try:
             status, data = self.transport("POST", f"https://{QUEUE_HOST}/{ENDPOINT}", self._headers(True),
                                           json.dumps(body).encode(), 1_000_000)

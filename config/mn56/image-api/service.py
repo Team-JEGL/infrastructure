@@ -103,13 +103,19 @@ class Service:
             or not IDENT.fullmatch(key)
         ):
             return 400, {}
+        lookup_only = False
         try:
             if policy.blocked(request):
                 raise images.Rejected("blocked")
         except images.Rejected as exc:
-            if exc.code == "blocked":
-                print("blocked", caller, flush=True)
-            return 400, {"error": exc.code}
+            if exc.code == "artwork_only" and not policy.blocklist.blocks(request.user_text()):
+                # Legacy jobs can be polled only by the original caller, key and digest.
+                # Do not load references, request pricing or plan a new job.
+                lookup_only = True
+            else:
+                if exc.code == "blocked":
+                    print("blocked", caller, flush=True)
+                return 400, {"error": exc.code}
         digest = policy.digest(request)
         with closing(self.connect()) as db:
             # Do file and pricing I/O outside the SQLite writer lock. Recheck
@@ -117,7 +123,7 @@ class Service:
             ref = getattr(request, "reference_id", None)
             reference = None
             cost = self.cost
-            if ref and not db.execute(
+            if not lookup_only and ref and not db.execute(
                 "SELECT 1 FROM jobs WHERE caller=? AND idem=?", (caller, key)
             ).fetchone():
                 if ref not in self.registry:
@@ -143,6 +149,9 @@ class Service:
                 "SELECT id,digest FROM jobs WHERE caller=? AND idem=?", (caller, key)
             ).fetchone()
             plan = None
+            if lookup_only and (not row or row["digest"] != digest):
+                code = "unknown_reference" if ref and ref not in self.registry else "artwork_only"
+                return 400, {"error": code}
             if row:
                 if row["digest"] != digest:
                     return 409, {"error": "key_conflict"}

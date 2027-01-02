@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import artwork as artwork_scope
+from artwork import unique_object
 from providers import GENERATION, LORA_LABEL, LORA_SCALE, MODEL, SIZES, generation, lora_label, parse_loras
 
 IDENT = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
@@ -280,13 +282,6 @@ def lora_version(env):
     return label if configured in ("", label) else ""
 
 
-def unique_object(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError
-    return result
-
-
 def load_looks(raw, defaults):
     # A subset of the existing files cannot increase the size surcharge.
     data = json.loads(raw or "{}", object_pairs_hook=unique_object)
@@ -312,6 +307,8 @@ class Plan:
     params: dict = field(default_factory=lambda: dict(GENERATION))
     selection: tuple | None = None
     reference: bytes | None = field(default=None, repr=False)
+    # Detect accidental raw submissions or prompt/reference changes after planning.
+    reviewed: tuple | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -329,6 +326,17 @@ class Policy:
     generation: dict = field(default_factory=lambda: dict(GENERATION))
 
     looks: dict = field(default_factory=dict)
+
+    # Installed policies accept only reviewed server templates or exact artwork briefs.
+    artwork: dict = field(default_factory=dict)
+
+    def permits_artwork(self, request):
+        if type(request) is TemplateRequest:
+            return artwork_scope.permits_template(request.template, request.text)
+        return (type(request) is FreeRequest and request.reference_id is None
+                and artwork_scope.permits_prompt(
+                    request.prompt, self.artwork, look=request.look, image_size=request.image_size,
+                    weights=self.looks.get(request.look)))
 
     @classmethod
     def from_env(cls, env):
@@ -348,6 +356,7 @@ class Policy:
             int(env.get("IMAGE_DAILY_TOTAL", 0)),
             generation(env),
         )
+        policy.artwork = artwork_scope.registry(env.get("IMAGE_ARTWORK_SHA256", "{}"))
         policy.looks = load_looks(env.get("IMAGE_LOOKS"), policy.default_loras())
         if policy.daily_caller < 0 or policy.daily_total < 0:
             raise ValueError
@@ -370,6 +379,8 @@ class Policy:
     def blocked(self, request):
         if type(request) not in (FreeRequest, TemplateRequest):
             raise Rejected("invalid")
+        if not self.permits_artwork(request):
+            raise Rejected("artwork_only")
         return self.blocklist.blocks(request.user_text())
 
     def limits(self):
@@ -381,7 +392,7 @@ class Policy:
 
     def plan(self, request):
         """Choose seed and composition once per job; stored for every retry."""
-        if type(request) not in (FreeRequest, TemplateRequest):
+        if type(request) not in (FreeRequest, TemplateRequest) or not self.permits_artwork(request):
             raise Rejected("invalid")
         defaults = self.default_loras()
         selection = None
@@ -428,7 +439,8 @@ class Policy:
         # Template conditions/picks + user text can form a blocked combination.
         if self.blocklist.blocks(prompt):
             raise Rejected("blocked")
-        return Plan(prompt, size, seed, meta, dict(self.generation), selection)
+        return Plan(prompt, size, seed, meta, dict(self.generation), selection,
+                    reviewed=(prompt, getattr(request, "reference_id", None) is not None))
 
     @staticmethod
     def finish(png, meta):

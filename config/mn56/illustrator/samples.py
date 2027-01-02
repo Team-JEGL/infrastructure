@@ -14,6 +14,7 @@ import struct
 import zlib
 
 import styles
+import transfer
 from starlit import digest, require
 from training import RAW_LIMIT, check_preview
 from transfer import GENERATE, Pending, progress
@@ -280,6 +281,7 @@ class Worker:
         self.deadline = self.started + POLL_BUDGET
 
     def submit(self, weights, unit, model):
+        transfer.require_new_submission()
         definition, done = self.definition, []
         for image in definition["images"]:
             nn = image["id"]

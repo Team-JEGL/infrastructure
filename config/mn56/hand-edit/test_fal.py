@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image, ImageOps
@@ -216,6 +217,8 @@ class Refusals(unittest.TestCase):
     """cmd_run refusals that need no models or sample images: nothing reaches fal."""
 
     def setUp(self):
+        # The fake provider still exercises the legacy accounting and masks.
+        self.enterContext(patch.object(fal_edit, "new_artwork_allowed", return_value=True))
         self.tmp = tempfile.TemporaryDirectory()
         d = self.tmp.name
         self.out = os.path.join(d, "run")
@@ -299,6 +302,8 @@ class RunFlow(unittest.TestCase):
             cls.sha = hashlib.sha256(f.read()).hexdigest()
 
     def setUp(self):
+        # The fake provider still exercises the legacy accounting and masks.
+        self.enterContext(patch.object(fal_edit, "new_artwork_allowed", return_value=True))
         self.tmp = tempfile.TemporaryDirectory()
         d = self.tmp.name
         self.out = os.path.join(d, "run")
@@ -469,6 +474,32 @@ class RunFlow(unittest.TestCase):
         code, text = self.run_once(FakeFal())
         self.assertEqual(code, 1)
         self.assertIn("sha256", text)
+
+
+class SyntheticRunFlow(RunFlow):
+    """Repeat the full legacy ledger/collect suite with generated pixels and detector outputs."""
+    @classmethod
+    def setUpClass(cls):
+        folder = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.image = str(folder / "synthetic.png")
+        canvas = Image.new("RGB", (1024, 1024), (30, 60, 90))
+        canvas.paste((220, 190, 160), (480, 480, 544, 544))
+        canvas.save(cls.image)
+        cls.sha = hashlib.sha256(Path(cls.image).read_bytes()).hexdigest()
+        cls.models = None
+
+    def setUp(self):
+        import numpy as np
+
+        class Detector:
+            def run(self, name, data):
+                output = np.zeros((1, 5, 1), dtype=np.float32)
+                if name == "hand":
+                    output[0, :, 0] = [320, 320, 50, 50, 0.95]
+                return [output]
+
+        super().setUp()
+        self.enterContext(patch("hands.Models", return_value=Detector()))
 
 
 if __name__ == "__main__":
