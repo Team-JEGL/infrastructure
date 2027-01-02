@@ -20,7 +20,7 @@ services:
       test: [CMD, curl, --silent, --max-time, "5", --output, /dev/null, "http://127.0.0.1:8080/"]
   mail-receiver:
     restart: unless-stopped
-    image: eclipse-temurin:25-jre-noble@sha256:04c0a4b8142d7076cdf29a1620086935887ecb45568a24fb881234863a94ef7a
+    image: eclipse-temurin:25-jre-noble@sha256:e1f573688f5faf6da5726c0edc3a52bfd8b160f512532ba3aa5a37a79d5c9ffb
     entrypoint: [java, -Xmx32m, -cp, /receiver, LaunchMailReceiver]
     user: "10006:10006"
     read_only: true
