@@ -237,7 +237,7 @@ services:
   # Owns the network namespace that cloudflared joins. Listens on its loopback only, so neither the
   # host nor another container can connect. The image is the one that web-edge-check.sh tests.
   nginx:
-    image: nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    image: nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     # The container log driver rotates the access log.
     entrypoint: [sh, -c, "ln -sf /dev/stdout /var/log/nginx/web-edge.log && exec nginx -c /launch/edge.conf -g 'daemon off;'"]
     restart: unless-stopped
