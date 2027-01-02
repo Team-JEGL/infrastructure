@@ -5,7 +5,7 @@
     "auth-service": "db9a0ce",
     "user-service": "8a33113",
     "notification-service": "a339747",
-    "web-bff": "bd36f16"
+    "web-bff": "719eaaa"
   },
   "principals": {
     "auth-service": "User:auth-service",
